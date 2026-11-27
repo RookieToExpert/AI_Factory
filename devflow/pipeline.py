@@ -358,7 +358,7 @@ class Orchestrator:
                         )
                 else:
                     prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
-                                               memory_context=self.memory.compose_for("supervisor", task.project_id))
+                                               memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt)
 
                 res = self.runner.run_structured(
                     task_id=task_id,
@@ -519,6 +519,7 @@ class Orchestrator:
                             review_feedback=task.last_review if attempt > 1 else None,
                             attempt=attempt,
                             memory_context=self.memory.compose_for("dev", task.project_id),
+                            bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
                         )
 
                     def _save_dev_sid(sid: str) -> None:
@@ -630,7 +631,7 @@ class Orchestrator:
                         f"- 实测：{test_report.summary}\n"
                         f"- Commit：`{head_sha[:8]}`\n"
                         f"- PR：{pr_url}\n"
-                        "移交「超严审计」独立审查。"
+                        "移交审计 Bot 独立审查。"
                     ),
                     dedup_key=f"dev-done-{attempt}-{head_sha[:8]}",
                 )
@@ -657,6 +658,7 @@ class Orchestrator:
                         test_report=last_test_report_text,
                         attempt=attempt,
                         memory_context=self.memory.compose_for("audit", task.project_id),
+                        bot_name=audit_role.display_name, custom_system_prompt=audit_role.system_prompt,
                     )
                     audit_res = self.runner.run_structured(
                         task_id=task_id,
@@ -700,7 +702,7 @@ class Orchestrator:
                         text=(
                             f"🔍 审核通过（LGTM · `{audit_res.model}` / `{audit_res.effort}`, {audit_res.duration_sec}s）\n"
                             f"- 结论：{audit_data.get('summary', '')}{note_str}\n"
-                            "移交「只管发布」合并并部署。"
+                            "移交发布 Bot 合并并部署。"
                         ),
                         dedup_key=f"audit-pass-{attempt}-{(task.head_sha or '')[:8]}",
                     )
@@ -730,7 +732,7 @@ class Orchestrator:
                         f"⚠️ 第 {attempt} 轮审查打回（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
                         f"- 摘要：{audit_data.get('summary', '')}\n"
                         f"- 阻塞项：\n{issues_md}\n"
-                        "退回「devRyder」修复。"
+                            "退回开发 Bot 修复。"
                     ),
                     dedup_key=f"audit-reject-{attempt}-{(task.head_sha or '')[:8]}",
                 )
@@ -750,6 +752,7 @@ class Orchestrator:
                     pr_url=task.pr_url,
                     test_passed=last_test_passed or (start_stage == "RELEASING"),
                     memory_context=self.memory.compose_for("release", task.project_id),
+                    bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
                 )
                 rel_res = self.runner.run_structured(
                     task_id=task_id,

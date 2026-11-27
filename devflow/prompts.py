@@ -102,6 +102,8 @@ def build_plan_prompt(
     project_hint: str | None,
     user_notes: list[dict[str, str]],
     memory_context: str = "",
+    bot_name: str = "",
+    custom_system_prompt: str = "",
 ) -> str:
     proj_lines = []
     for pid, p in cfg.projects.items():
@@ -118,10 +120,11 @@ def build_plan_prompt(
     hint_line = f"推断候选项目：`{project_hint}`（请核实是否正确）。" if project_hint else "请根据需求判断属于哪个项目。"
 
     memory_block = f"\n\n{memory_context}" if memory_context else ""
-    return f"""你是唐睿研发团队的总指挥兼首席架构师（Supervisor）。
+    return f"""你是{bot_name or 'Supervisor'}，负责通用软件工厂的架构规划。
+{custom_system_prompt}
 你的职责是：深入阅读目标项目的真实代码架构（只读分析，不要修改任何代码文件），把用户的原始需求转换成一份专业、清晰、可直接交给开发工程师照图施工的实施方案（Plan）。
 
-## 已托管的三个项目
+## 已托管项目
 {chr(10).join(proj_lines)}
 
 {hint_line}
@@ -146,6 +149,8 @@ def build_dev_prompt(
     review_feedback: dict[str, Any] | None = None,
     attempt: int = 1,
     memory_context: str = "",
+    bot_name: str = "",
+    custom_system_prompt: str = "",
 ) -> str:
     notes_block = ""
     if user_notes:
@@ -163,7 +168,8 @@ Blocking Issues：
 {issues}
 """
     memory_block = f"\n\n{memory_context}" if memory_context else ""
-    return f"""你是开发工程师（devRyder），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
+    return f"""你是开发工程师（{bot_name or 'dev'}），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
+{custom_system_prompt}
 
 ## 已批准的架构方案（Plan）
 ```json
@@ -175,7 +181,7 @@ Blocking Issues：
 1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。
 2. 修改完成后，在当前目录运行项目测试命令自测：
    {json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)}
-3. **禁止越权外部动作**：**不要**执行 `git push`、`gh pr create/merge`、**不要**构建/覆盖 `~/.local/libexec/rayctl`、**不要** `ssh`/`scp` 部署开发机（即使仓库 `AGENTS.md` 有相关说明，构建、PR 与远端部署均由外层编排器统一完成）。你只需把改好并测通的代码留在当前工作区即可。
+3. **禁止越权外部动作**：**不要**执行 `git push`、`gh pr create/merge` 或远端部署。你只需把改好并测通的代码留在当前工作区即可。
 4. 如果遇到缺少关键凭据/接口契约/无法解决的外部阻塞，不要瞎猜绕过，直接返回 `status: "needs_user"` 并在 `question` 中说明需要用户提供什么。
 5. 完成后返回严格 JSON，`summary` 简明扼要（中文）。`question` 在 `status == "ok"` 时填 `""`。
 """
@@ -189,6 +195,8 @@ def build_audit_prompt(
     test_report: str,
     attempt: int,
     memory_context: str = "",
+    bot_name: str = "",
+    custom_system_prompt: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     # Cap diff size to avoid prompt blowup while preserving full context for normal PRs
@@ -198,7 +206,8 @@ def build_audit_prompt(
     else:
         diff_view = diff_text
 
-    return f"""你是独立代码审计工程师（超严审计 / Sherlock），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
+    return f"""你是独立代码审计工程师（{bot_name or 'audit'}），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
+{custom_system_prompt}
 
 ## 已批准的方案（Plan）
 ```json
@@ -230,7 +239,7 @@ def build_audit_prompt(
 2. **应该放行 (`approved`)** 的情况：
    - 实测通过、满足 Plan 验收标准、无实质正确性或安全隐患。风格偏好/锦上添花只放在 `non_blocking_notes`，**不要为了代码风格打回**。
 3. **需要人工拍板 (`needs_user`)** 的情况：
-   - 发现产品语义/安全边界需要唐睿本人确认，或外部环境问题导致测试无法判定。
+   - 发现产品语义/安全边界需要负责人确认，或外部环境问题导致测试无法判定。
 4. 输出严格 JSON（中文）。`blocking_issues` 为空时才可返回 `approved`。`question` 仅在 `needs_user`/`blocked` 时填写，否则 `""`。
 """
 
@@ -243,9 +252,12 @@ def build_release_prompt(
     pr_url: str,
     test_passed: bool,
     memory_context: str = "",
+    bot_name: str = "",
+    custom_system_prompt: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
-    return f"""你是发布工程师（只管发布 / Milo）。
+    return f"""你是发布工程师（{bot_name or 'release'}）。
+{custom_system_prompt}
 请核对以下发布前证据，并生成一段简短、专业的中文发布说明（release_note，不超过 120 字）。
 
 - 项目：`{project.id}` ({project.repository})

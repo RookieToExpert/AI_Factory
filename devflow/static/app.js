@@ -7,6 +7,8 @@ const state = {
   memKey: "",
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
   projects: [],
+  bots: [],
+  workflows: [],
   drawerTaskId: null,
   drawerSub: "plan",
   sse: null,
@@ -18,6 +20,8 @@ const state = {
 const TAB_TITLES = {
   tasks: "任务看板",
   projects: "项目中心",
+  bots: "Bot 中心",
+  workflows: "工作流编排",
   memory: "记忆与规范",
   schedules: "定时任务",
   models: "模型与系统",
@@ -156,12 +160,39 @@ async function render() {
   try {
     if (state.tab === "tasks") await renderTasks(content);
     else if (state.tab === "projects") await renderProjects(content);
+    else if (state.tab === "bots") await renderBots(content);
+    else if (state.tab === "workflows") await renderWorkflows(content);
     else if (state.tab === "memory") await renderMemory(content);
     else if (state.tab === "schedules") await renderSchedules(content);
     else await renderModels(content);
   } catch (err) {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
   }
+}
+
+async function renderBots(container) {
+  const bots = await api("/api/bots");
+  state.bots = bots;
+  container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small">${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div><div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`).join("")}</div>`;
+  $("#btn-add-bot").onclick = () => openBotModal();
+  $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
+  $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message); } }; });
+}
+
+function openBotModal(bot = {}) {
+  openModal(bot.id ? "编辑 Bot" : "添加 Bot", `<form id="bot-form" class="form-grid"><label>ID<input name="id" value="${esc(bot.id || "")}" ${bot.id ? "readonly" : "required"}></label><label>名称<input name="name" value="${esc(bot.name || "")}"></label><label>CLI<select name="cli"><option ${bot.cli === "agy" ? "selected" : ""}>agy</option><option ${bot.cli === "codex" ? "selected" : ""}>codex</option><option ${bot.cli === "claude" ? "selected" : ""}>claude</option></select></label><label>模型<input name="model" value="${esc(bot.model || "")}" required></label><label>努力程度<input name="effort" value="${esc(bot.effort || "medium")}"></label><label>模式<select name="mode"><option value="read_only" ${bot.mode === "read_only" ? "selected" : ""}>read_only</option><option value="workspace_write" ${bot.mode === "workspace_write" ? "selected" : ""}>workspace_write</option></select></label><label class="full">描述<textarea name="description">${esc(bot.description || "")}</textarea></label><label class="full">系统提示词<textarea name="system_prompt">${esc(bot.system_prompt || "")}</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => { body.querySelector("form").onsubmit = async (e) => { e.preventDefault(); const data = Object.fromEntries(new FormData(e.target)); try { await api(bot.id ? `/api/bots/${encodeURIComponent(bot.id)}` : "/api/bots", { method: bot.id ? "PUT" : "POST", body: JSON.stringify(data) }); closeModal(); toast("Bot 已保存"); render(); } catch (err) { toast(err.message); } }; });
+}
+
+async function renderWorkflows(container) {
+  const workflows = await api("/api/workflows");
+  state.workflows = workflows;
+  container.innerHTML = `<div class="toolbar"><button id="btn-add-workflow" class="btn btn-primary">+ 新建工作流</button></div><div class="grid">${workflows.map((w) => `<article class="card"><div class="task-top"><h3>${esc(w.name)}</h3><span class="badge">${esc(w.id)}</span></div><p class="muted">${esc(w.description || "")}</p><div class="pipeline">${w.steps.map((s) => `<span class="badge">${esc(s.id)} · ${esc(s.kind)}${s.bot_id ? ` · ${esc(s.bot_id)}` : ""}</span>`).join(" → ")}</div>${w.builtin ? "" : `<button class="btn btn-sm btn-danger" data-delete-workflow="${esc(w.id)}">删除</button>`}</article>`).join("")}</div>`;
+  $("#btn-add-workflow").onclick = () => openWorkflowModal();
+  $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message); } }; });
+}
+
+function openWorkflowModal() {
+  openModal("新建工作流", `<form id="workflow-form" class="form-grid"><label>ID<input name="id" required pattern="[a-z0-9][a-z0-9_-]{0,63}"></label><label>名称<input name="name"></label><label class="full">描述<textarea name="description"></textarea></label><label class="full">步骤 JSON<textarea name="steps" required>[{"id":"implement","kind":"agent_code","bot_id":"dev"},{"id":"test","kind":"test_gate"}]</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => { body.querySelector("form").onsubmit = async (e) => { e.preventDefault(); const form = Object.fromEntries(new FormData(e.target)); try { form.steps = JSON.parse(form.steps); await api("/api/workflows", { method: "POST", body: JSON.stringify(form) }); closeModal(); render(); } catch (err) { toast(err.message); } }; });
 }
 
 /* ==================== TAB 1: TASKS ==================== */
@@ -530,6 +561,7 @@ async function renderProjects(container) {
           <div class="small"><strong>技术栈：</strong>${esc(p.stack || "-")}</div>
           <div class="small"><strong>别名：</strong>${esc((p.aliases || []).join(", ") || "-")}</div>
           <div class="small"><strong>测试：</strong><code>${esc((p.test_commands || []).map((c) => c.join(" ")).join(" && ") || "未配置")}</code></div>
+          <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
           <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           <div class="card-actions">
             <button class="btn btn-sm" data-sync="${esc(p.id)}">↻ 同步镜像</button>
@@ -578,7 +610,7 @@ async function renderProjects(container) {
 
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
-  const p = proj || { id: "", label: "", repository: "", default_branch: "main", aliases: [], stack: "", description: "", test_commands: [], deploy: { type: "none" } };
+  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], deploy: { type: "none" } };
   openModal(isEdit ? `编辑项目：${p.id}` : "添加新项目（支持自动探测）", `
     <form id="proj-form">
       <div class="field">
@@ -592,6 +624,7 @@ function openProjectModal(proj) {
         <div class="field"><label>项目 ID（小写字母/数字/-/_）</label><input name="id" value="${esc(p.id)}" ${isEdit ? "readonly" : ""} required></div>
         <div class="field"><label>显示名称</label><input name="label" value="${esc(p.label)}" required></div>
       </div>
+      <div class="field"><label>默认工作流</label><input name="default_workflow" value="${esc(p.default_workflow || "standard_delivery")}"></div>
       <div class="field-row">
         <div class="field"><label>默认分支</label><input name="default_branch" value="${esc(p.default_branch || "main")}"></div>
         <div class="field"><label>触发别名（逗号分隔）</label><input name="aliases" value="${esc((p.aliases || []).join(", "))}"></div>
@@ -642,6 +675,7 @@ function openProjectModal(proj) {
           label: form.label.value.trim(),
           repository: form.repository.value.trim(),
           default_branch: form.default_branch.value.trim() || "main",
+          default_workflow: form.default_workflow.value.trim() || "standard_delivery",
           aliases: form.aliases.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
           stack: form.stack.value.trim(),
           description: form.description.value.trim(),

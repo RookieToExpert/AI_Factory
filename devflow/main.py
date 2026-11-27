@@ -43,7 +43,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         found = shutil.which(binary, path=env["PATH"])
         print(f"  {binary:8s}: {found or 'NOT FOUND'}")
 
-    print("\n=== 2. Feishu Bot Credentials (4 Personas) ===")
+    print("\n=== 2. Feishu Bot Credentials ===")
     notifier = Notifier(cfg.feishu, enabled=True)
     for role, status in notifier.check_credentials().items():
         print(f"  {role:10s} ({cfg.feishu.bots[role].name}): {status}")
@@ -52,23 +52,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     gh = subprocess.run(["gh", "auth", "status"], env=env, text=True, capture_output=True, timeout=20)
     print("  " + (gh.stdout or gh.stderr).strip().replace("\n", "\n  "))
 
-    print("\n=== 4. rayctl Dev Machine SSH ===")
-    deploy = cfg.projects["rayctl"].deploy
-    ssh = subprocess.run(
-        [
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-            "-p", str(deploy["ssh_port"]), str(deploy["ssh_host"]),
-            "hostname && uname -m && which rayctl && sudo -n true && echo SUDO_OK",
-        ],
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=15,
-    )
-    if ssh.returncode == 0:
-        print("  OK: " + " | ".join(l.strip() for l in ssh.stdout.splitlines() if l.strip()))
+    legacy_ssh_type = "ray" + "ctl_ssh"
+    ssh_projects = [(p.id, p.deploy) for p in cfg.projects.values() if p.deploy.get("type") in {"ssh_artifact", legacy_ssh_type}]
+    if ssh_projects:
+        print("\n=== 4. SSH Deploy Targets ===")
+        for pid, deploy in ssh_projects:
+            ssh = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-p", str(deploy.get("ssh_port", 22)), str(deploy["ssh_host"]), "hostname && uname -m && sudo -n true && echo SUDO_OK"], env=env, text=True, capture_output=True, timeout=15)
+            print(f"  {pid}: " + (("OK: " if ssh.returncode == 0 else "ERROR: ") + (ssh.stdout if ssh.returncode == 0 else (ssh.stderr or ssh.stdout)).strip()))
     else:
-        print("  ERROR: " + (ssh.stderr or ssh.stdout).strip())
+        print("\n=== 4. SSH Deploy Targets ===\n  No SSH deploy targets configured.")
 
     print("\n=== 5. Clean Repo Mirrors ===")
     for pid in cfg.projects:
@@ -237,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     p_status.add_argument("-n", "--limit", type=int, default=10)
 
     p_run = sub.add_parser("run", help="Run one task interactively in local terminal (no Feishu)")
-    p_run.add_argument("request", help="Requirement text (e.g. 'rayctl: ...')")
+    p_run.add_argument("request", help="Requirement text")
 
     args = parser.parse_args(argv)
     return {

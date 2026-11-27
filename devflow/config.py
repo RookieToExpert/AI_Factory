@@ -41,6 +41,14 @@ class RoleConfig:
     idle_timeout_sec: int = 180
     heartbeat_sec: int = 180
     fallback: tuple["RoleConfig", ...] = ()
+    name: str = ""
+    description: str = ""
+    system_prompt: str = ""
+    mode: str = "read_only"
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.role
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,7 @@ class ProjectConfig:
     description: str
     test_commands: tuple[tuple[str, ...], ...]
     deploy: dict[str, Any] = field(default_factory=dict)
+    default_workflow: str = "standard_delivery"
 
 
 @dataclass(frozen=True)
@@ -116,6 +125,7 @@ class AppConfig:
     effort_presets: dict[str, dict[str, str]]
     pipeline: PipelineConfig
     projects: dict[str, ProjectConfig]
+    workflows: dict[str, Any] = field(default_factory=dict)
     web: WebConfig = field(default_factory=WebConfig)
     config_path: Path | None = None
 
@@ -155,6 +165,7 @@ class AppConfig:
                 idle_timeout_sec=base.idle_timeout_sec,
                 heartbeat_sec=base.heartbeat_sec,
                 fallback=base.fallback,
+                name=base.name, description=base.description, system_prompt=base.system_prompt, mode=base.mode,
             )
         return base
 
@@ -199,6 +210,8 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 timeout_sec=int(f.get("timeout_sec", t_sec)),
                 idle_timeout_sec=int(f.get("idle_timeout_sec", idle_sec)),
                 heartbeat_sec=int(f.get("heartbeat_sec", hb_sec)),
+                name=str(f.get("name", role)), description=str(f.get("description", "")),
+                system_prompt=str(f.get("system_prompt", "")), mode=str(f.get("mode", "read_only")),
             )
             for f in (r.get("fallback") or [])
         )
@@ -211,6 +224,8 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             idle_timeout_sec=idle_sec,
             heartbeat_sec=hb_sec,
             fallback=fb,
+            name=str(r.get("name", "")), description=str(r.get("description", "")),
+            system_prompt=str(r.get("system_prompt", "")), mode=str(r.get("mode", "workspace_write" if role == "dev" else "read_only")),
         )
     p_raw = raw.get("pipeline", {})
     pipeline = PipelineConfig(
@@ -231,6 +246,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             description=p.get("description", ""),
             test_commands=tuple(tuple(cmd) for cmd in p.get("test_commands", [])),
             deploy=dict(p.get("deploy", {"type": "none"})),
+            default_workflow=str(p.get("default_workflow", "standard_delivery")),
         )
         for pid, p in raw["projects"].items()
     }
@@ -250,6 +266,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         auth_token_file=_expand(str(token_file)) if token_file else None,
         require_auth_local=bool(web_raw.get("require_auth_local", False)),
     )
+    from .workflows import load_workflows
     return AppConfig(
         data_dir=_expand(raw.get("data_dir", str(cfg_path.parent))),
         env_path=raw.get("env_path", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
@@ -259,6 +276,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         effort_presets=dict(raw.get("effort_presets", {})),
         pipeline=pipeline,
         projects=projects,
+        workflows=load_workflows(raw.get("workflows")),
         web=web,
         config_path=cfg_path,
     )

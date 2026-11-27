@@ -1,35 +1,30 @@
-# DevFlow
+# AI Factory
 
-极简确定性多 CLI 研发流水线（Antigravity + Codex + 可随时切 Claude），飞书多 Bot 分角色播报。
+AI Factory 是一个通用、可配置的 AI 软件工厂。它通过 Bot 注册中心、项目配置、可插拔部署驱动和声明式工作流，将规划、编码、测试、审查、合并与部署编排为可审计的流水线。
 
-## 架构概览
-- **总指挥 (`supervisor`)**：`agy` (`gemini-4-neon-high`, `high`) — 唯一持飞书 WebSocket 长连接，只读分析架构并生成结构化 Plan。
-- **开发 (`devRyder`)**：`codex` (`gpt-6.2-astra`, `medium`) — 在独立 `git worktree` 开发、由编排器独立跑测试并提 PR。
-- **审核 (`超严审计`)**：`codex` (`gpt-6.2-sol`, `high`) — 审查 Plan + 真实 Diff + 独立实测日志，最多打回 2 轮。
-- **发布 (`只管发布`)**：`codex` (`gpt-6.1-terra`, `low`) — 核验通过后 `--match-head-commit` 锁 SHA 合并到 `main`；`rayctl` 自动交叉编译 `linux/arm64` 并原子替换开发机 `/usr/local/bin/rayctl`。
+## 快速开始
 
-## 飞书日常用法
-1. **提需求**：在群里 `@supervisor <项目名 + 需求>`（可加 `#heavy` 升档或 `#fast` 降档）。
-2. **确认方案**：总指挥在话题（Thread）里发 Plan 后，回复 **`go`** 开工；直接回复修改意见可重出 Plan。
-3. **遇到阻塞**：若任意阶段进入 `NEEDS_USER`（0 Token 挂起），在话题里回复你的决定即可从断点继续。
-4. **随时急停**：在话题里回复 **`stop`** 或 **`cancel`**，立即强杀子进程并清理 worktree。
-5. **查状态**：`@supervisor status` 或 `@supervisor help`。
-
-## 本地常用命令
 ```bash
-cd ~/dev/devflow
-.venv/bin/python -m devflow.main doctor       # 体检（CLI / 4 Bot / GitHub / SSH / 镜像）
-.venv/bin/python -m devflow.main status       # 查看最近任务
-.venv/bin/python -m devflow.main init-repos   # 刷新三个干净仓库镜像
-.venv/bin/python -m devflow.main run "rayctl: ..."  # 纯本地终端联调（不发飞书）
-.venv/bin/python -m pytest -v                 # 跑状态机与 6 道熔断单测
+cp config.example.yaml config.yaml
+.venv/bin/python -m devflow.main web --host 0.0.0.0 --port 8787
 ```
 
-## 切换某角色到 Claude Code（以后装好 `claude` 后）
-只需修改 `config.yaml` 中对应角色的 `cli: claude`、`model` 和 `effort`，然后重启 LaunchAgent：
+打开终端输出的局域网地址即可使用 Web Console。需要保护局域网访问时运行 `devflow web-token` 并在配置中启用 `require_auth_local`。Feishu 通道是可选的，在 `feishu.bots` 中为需要的 Bot 配置环境文件即可。
+
+## 配置模型
+
+- `roles` 定义任意数量的 Bot，可设置 CLI、模型、能力模式、回退模型和系统提示词。
+- `projects` 定义仓库、测试命令、默认工作流和部署驱动。
+- `workflows` 定义由 agent、测试、人审、合并和部署步骤组成的可复用链路。
+- `none`、`command`、`ssh_artifact` 提供无部署、命令部署和通用构建上传部署能力。
+
+## 常用命令
+
 ```bash
-launchctl kickstart -k gui/$(id -u)/local.devflow
+.venv/bin/python -m devflow.main doctor
+.venv/bin/python -m devflow.main init-repos
+.venv/bin/python -m devflow.main status
+.venv/bin/pytest -v
 ```
 
-## 回滚旧 Hermes 工程 Gateway
-被停用的 5 个 plist 备份在 `~/.hermes/disabled-launchagents/`，移回 `~/Library/LaunchAgents/` 并 `launchctl bootstrap` 即可恢复。`fresh`（火箭呆呆）和 `magpie` 全程未受影响。
+所有 Bot 和工作流也可以从 Web Console 的 Bot 中心与工作流编排页面动态维护，保存后立即热重载。

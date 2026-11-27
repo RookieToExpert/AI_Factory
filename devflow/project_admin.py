@@ -15,7 +15,7 @@ from .git_ops import ensure_clean_mirror
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
-_ROLES = {"supervisor", "dev", "audit", "release"}
+_BOT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 
 
 def _atomic_yaml(path: Path, raw: dict[str, Any]) -> None:
@@ -45,7 +45,7 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     item = {"label": str(payload.get("label", project_id)), "aliases": aliases, "repository": repo,
             "default_branch": str(payload.get("default_branch", "main")), "stack": str(payload.get("stack", "")),
             "description": str(payload.get("description", "")), "test_commands": commands,
-            "deploy": {**deploy, "type": deploy.get("type", "none")}}
+            "deploy": {**deploy, "type": deploy.get("type", "none")}, "default_workflow": str(payload.get("default_workflow", "standard_delivery"))}
     raw = _raw(cfg_path); raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
     return {"id": project_id, **item}
 
@@ -56,18 +56,39 @@ def delete_project(cfg_path: Path, project_id: str) -> bool:
     del projects[project_id]; _atomic_yaml(cfg_path, raw); return True
 
 
-def save_role_config(cfg_path: Path, role: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if role not in _ROLES: raise ValueError("invalid role")
+def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not _BOT_ID.fullmatch(bot_id): raise ValueError("invalid bot_id")
     cli = str(payload.get("cli", ""))
     if cli not in {"agy", "codex", "claude"}: raise ValueError("invalid cli")
+    mode = str(payload.get("mode", "workspace_write" if bot_id == "dev" else "read_only"))
+    if mode not in {"read_only", "workspace_write"}: raise ValueError("invalid mode")
     item = {"cli": cli, "model": str(payload.get("model", "")), "effort": str(payload.get("effort", "medium")),
             "timeout_sec": int(payload.get("timeout_sec", 1200)), "idle_timeout_sec": int(payload.get("idle_timeout_sec", 180)),
-            "heartbeat_sec": int(payload.get("heartbeat_sec", 180)), "fallback": payload.get("fallback", [])}
+            "heartbeat_sec": int(payload.get("heartbeat_sec", 180)), "fallback": payload.get("fallback", []), "name": str(payload.get("name", "")), "description": str(payload.get("description", "")), "system_prompt": str(payload.get("system_prompt", "")), "mode": mode}
     if not isinstance(item["fallback"], list): raise ValueError("invalid fallback")
     if not item["model"] or item["timeout_sec"] <= 0 or item["idle_timeout_sec"] <= 0 or item["heartbeat_sec"] <= 0: raise ValueError("invalid role values")
     for fallback in item["fallback"]:
         if not isinstance(fallback, dict) or fallback.get("cli") not in {"agy", "codex", "claude"} or not fallback.get("model"): raise ValueError("invalid fallback")
-    raw = _raw(cfg_path); raw.setdefault("roles", {})[role] = item; _atomic_yaml(cfg_path, raw); return {"role": role, **item}
+    raw = _raw(cfg_path); raw.setdefault("roles", {})[bot_id] = item
+    env_file = payload.get("feishu_env_file")
+    if env_file:
+        raw.setdefault("feishu", {}).setdefault("bots", {})[bot_id] = {"name": item["name"] or bot_id, "env_file": str(env_file)}
+    _atomic_yaml(cfg_path, raw); return {"id": bot_id, "role": bot_id, **item}
+
+def save_role_config(cfg_path: Path, role: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return save_bot_config(cfg_path, role, payload)
+
+def delete_bot_config(cfg_path: Path, bot_id: str) -> bool:
+    if bot_id == "supervisor": raise ValueError("cannot delete supervisor")
+    raw = _raw(cfg_path); roles = raw.setdefault("roles", {})
+    if bot_id not in roles: return False
+    from .workflows import load_workflows
+    for wf in load_workflows(raw.get("workflows")).values():
+        for step in wf.steps:
+            if step.bot_id == bot_id: raise ValueError("bot is referenced by workflow")
+    del roles[bot_id]
+    if bot_id in (raw.get("feishu", {}).get("bots", {}) or {}): del raw["feishu"]["bots"][bot_id]
+    _atomic_yaml(cfg_path, raw); return True
 
 
 def reload_config_into(orch, cfg_path: Path) -> AppConfig:

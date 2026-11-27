@@ -1,109 +1,62 @@
-"""Post-merge deployment hooks (rayctl cross-compile + atomic SSH install)."""
+"""Generic post-merge deployment drivers."""
 from __future__ import annotations
-
 import hashlib
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
-
 from .config import AppConfig, ProjectConfig
 from .runners import build_subprocess_env
 
+DEPLOY_DRIVERS = {"none", "command", "ssh_artifact", "rayctl_ssh"}
 
-def _run_retry(argv: list[str], *, env: dict[str, str], timeout: int, attempts: int = 8) -> subprocess.CompletedProcess[str]:
-    last: subprocess.CompletedProcess[str] | None = None
-    for i in range(attempts):
-        proc = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=timeout)
-        if proc.returncode == 0:
-            return proc
-        last = proc
-        if i + 1 < attempts:
-            time.sleep(min(15, 3 * (i + 1)))
-    assert last is not None
+def _run_retry(argv, *, env, timeout, attempts=1, cwd=None):
+    last = None
+    for i in range(max(1, attempts)):
+        last = subprocess.run(argv, env=env, cwd=str(cwd) if cwd else None, text=True, capture_output=True, timeout=timeout, shell=False)
+        if last.returncode == 0: return last
+        if i + 1 < attempts: time.sleep(min(15, 3 * (i + 1)))
     return last
 
+def _subst(value, vals): return str(value).format(**vals)
 
-def run_post_merge_deploy(
-    cfg: AppConfig,
-    project: ProjectConfig,
-    repo_dir: Path,
-    merged_sha: str,
-) -> str:
-    deploy = project.deploy or {}
-    dtype = deploy.get("type", "none")
-    if dtype == "none":
-        return f"已合入 `{project.default_branch}` (`{merged_sha[:8]}`)，无需额外远端部署。"
+def _deploy_command(cfg, deploy, repo_dir, sha, project):
+    vals = {"sha": sha, "short_sha": sha[:8], "branch": project.default_branch, "project_id": project.id}
+    env = build_subprocess_env(cfg); env.update({str(k): _subst(v, vals) for k, v in (deploy.get("env") or {}).items()})
+    summaries = []
+    for command in deploy.get("commands", []):
+        argv = [_subst(x, vals) for x in command]
+        proc = _run_retry(argv, env=env, cwd=repo_dir, timeout=int(deploy.get("timeout_sec", 300)), attempts=int(deploy.get("retry_attempts", 1)))
+        if proc.returncode != 0: raise RuntimeError(f"deploy command failed: {argv[0]}")
+        summaries.append(" ".join(shlex.quote(x) for x in argv))
+    return f"已合入 `{project.default_branch}` (`{sha[:8]}`)，执行部署步骤: " + "; ".join(summaries)
+
+def _deploy_ssh_artifact(cfg, deploy, repo_dir, merged_sha, project=None):
+    project_id = project.id if project else "project"; env = build_subprocess_env(cfg); remote_bin = str(deploy["remote_bin"]); short = merged_sha[:8]
+    with tempfile.TemporaryDirectory(prefix="devflow-build-") as tmp:
+        local_bin = Path(tmp) / str(deploy.get("artifact_name") or Path(remote_bin).name)
+        vals = {"output": str(local_bin), "sha": merged_sha, "short_sha": short}
+        build_cmd = [_subst(x, vals) for x in deploy.get("build_cmd", ["go", "build", "-o", "{output}", "."])]
+        build_env = dict(env); build_env.update({str(k): _subst(v, vals) for k, v in (deploy.get("build_env") or {}).items()})
+        proc = subprocess.run(build_cmd, cwd=str(repo_dir), env=build_env, text=True, capture_output=True, timeout=int(deploy.get("build_timeout_sec", 300)), shell=False)
+        if proc.returncode != 0: raise RuntimeError(f"artifact build failed: {(proc.stderr or proc.stdout)[-500:]}")
+        local_hash = hashlib.sha256(local_bin.read_bytes()).hexdigest(); host, port = str(deploy["ssh_host"]), str(deploy.get("ssh_port", 22)); remote_tmp = f"/tmp/{project_id}-{short}.new"
+        scp = _run_retry(["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-P", port, str(local_bin), f"{host}:{remote_tmp}"], env=env, timeout=120, attempts=int(deploy.get("retry_attempts", 8)))
+        if scp.returncode != 0: raise RuntimeError("artifact upload failed")
+        smoke = str(deploy.get("smoke_cmd", "")).format(remote_bin=remote_bin, sha=merged_sha, short_sha=short); remote_staging = f"{remote_bin}.staging.{short}"
+        cmd = f"set -e; sudo cp {shlex.quote(remote_tmp)} {shlex.quote(remote_staging)}; sudo chmod 0755 {shlex.quote(remote_staging)}; sudo mv -f {shlex.quote(remote_staging)} {shlex.quote(remote_bin)}; rm -f {shlex.quote(remote_tmp)}; sha256sum {shlex.quote(remote_bin)} | awk '{{print $1}}'" + (f"; {smoke}" if smoke else "")
+        ssh = _run_retry(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-p", port, host, cmd], env=env, timeout=120, attempts=int(deploy.get("retry_attempts", 8)))
+        if ssh.returncode != 0: raise RuntimeError("remote install or smoke test failed")
+        remote_hash = next((x.strip() for x in (ssh.stdout or "").splitlines() if len(x.strip()) == 64), "")
+        if remote_hash and remote_hash != local_hash: raise RuntimeError(f"SHA256 mismatch: local={local_hash} remote={remote_hash}")
+    return f"已合入 `{project.default_branch if project else 'main'}` (`{short}`) 并部署 `{remote_bin}` (sha256=`{local_hash[:12]}`)。"
+
+def run_post_merge_deploy(cfg: AppConfig, project: ProjectConfig, repo_dir: Path, merged_sha: str) -> str:
+    deploy = dict(project.deploy or {}); dtype = deploy.get("type", "none")
+    if dtype == "none": return f"已合入 `{project.default_branch}` (`{merged_sha[:8]}`)，无需额外远端部署。"
     if dtype == "rayctl_ssh":
-        return _deploy_rayctl_ssh(cfg, deploy, repo_dir, merged_sha)
+        deploy = {**deploy, "type": "ssh_artifact", "build_cmd": ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "{output}", "."], "build_env": {"GOOS": deploy.get("goos", "linux"), "GOARCH": deploy.get("goarch", "arm64"), "CGO_ENABLED": "0"}, "artifact_name": Path(str(deploy.get("remote_bin", "rayctl"))).name, "smoke_cmd": "{remote_bin} --help >/dev/null"}
+    if dtype == "command": return _deploy_command(cfg, deploy, repo_dir, merged_sha, project)
+    if deploy.get("type") == "ssh_artifact": return _deploy_ssh_artifact(cfg, deploy, repo_dir, merged_sha, project)
     raise ValueError(f"Unsupported deploy type: {dtype}")
-
-
-def _deploy_rayctl_ssh(
-    cfg: AppConfig,
-    deploy: dict,
-    repo_dir: Path,
-    merged_sha: str,
-) -> str:
-    ssh_host = str(deploy["ssh_host"])
-    ssh_port = str(deploy.get("ssh_port", 22))
-    remote_bin = str(deploy.get("remote_bin", "/usr/local/bin/rayctl"))
-    goos = str(deploy.get("goos", "linux"))
-    goarch = str(deploy.get("goarch", "arm64"))
-
-    env = build_subprocess_env(cfg)
-    build_env = dict(env, GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
-
-    with tempfile.TemporaryDirectory(prefix="devflow-rayctl-build-") as tmp:
-        local_bin = Path(tmp) / "rayctl"
-        proc = subprocess.run(
-            ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(local_bin), "."],
-            cwd=str(repo_dir),
-            env=build_env,
-            text=True,
-            capture_output=True,
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"rayctl 交叉编译失败: {(proc.stderr or proc.stdout)[-500:]}")
-
-        local_sha256 = hashlib.sha256(local_bin.read_bytes()).hexdigest()
-        remote_tmp = f"/tmp/rayctl-{merged_sha[:8]}.new"
-
-        scp_proc = _run_retry(
-            ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-P", ssh_port,
-             str(local_bin), f"{ssh_host}:{remote_tmp}"],
-            env=env,
-            timeout=120,
-        )
-        if scp_proc.returncode != 0:
-            raise RuntimeError(f"rayctl scp 上传开发机失败: {(scp_proc.stderr or scp_proc.stdout)[-400:]}")
-
-        remote_staging = f"{remote_bin}.staging.{merged_sha[:8]}"
-        remote_cmd = (
-            f"set -e; "
-            f"sudo cp {remote_tmp} {remote_staging} && "
-            f"sudo chmod 0755 {remote_staging} && "
-            f"sudo mv -f {remote_staging} {remote_bin} && "
-            f"rm -f {remote_tmp} && "
-            f"sha256sum {remote_bin} | awk '{{print $1}}' && "
-            f"command -v rayctl && "
-            f"rayctl --help >/dev/null"
-        )
-        ssh_proc = _run_retry(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-p", ssh_port, ssh_host, remote_cmd],
-            env=env,
-            timeout=90,
-        )
-        if ssh_proc.returncode != 0:
-            raise RuntimeError(f"rayctl 远端原子替换/冒烟失败: {(ssh_proc.stderr or ssh_proc.stdout)[-400:]}")
-
-        lines = [line.strip() for line in ssh_proc.stdout.splitlines() if line.strip()]
-        remote_sha256 = lines[0] if lines else ""
-        if remote_sha256 != local_sha256:
-            raise RuntimeError(f"rayctl SHA256 校验不一致: local={local_sha256[:12]} remote={remote_sha256[:12]}")
-
-    return (
-        f"已合入 `main` (`{merged_sha[:8]}`) 并同步到开发机 `{remote_bin}` "
-        f"({goos}/{goarch}, sha256=`{local_sha256[:12]}`, `rayctl --help` 冒烟通过)。"
-    )

@@ -28,13 +28,13 @@ feishu:
       name: supervisor
       env_file: ~/dev/devflow/bots/supervisor.env
     dev:
-      name: devRyder
+      name: dev
       env_file: ~/dev/devflow/bots/dev.env
     audit:
-      name: 超严审计
+      name: audit
       env_file: ~/dev/devflow/bots/audit.env
     release:
-      name: 只管发布
+      name: release
       env_file: ~/dev/devflow/bots/release.env
 
 roles:
@@ -123,3 +123,16 @@ projects:
       - [.venv/bin/pytest, -v]
     deploy:
       type: none
+
+workflows:
+  standard_delivery:
+    name: Standard delivery
+    description: Generic plan, implement, test, review, merge and deploy workflow
+    steps:
+      - {id: plan, kind: agent_readonly, bot_id: supervisor}
+      - {id: approve, kind: human_gate}
+      - {id: implement, kind: agent_code, bot_id: dev}
+      - {id: test, kind: test_gate}
+      - {id: review, kind: agent_readonly, bot_id: audit, max_loops: 2, on_reject: implement}
+      - {id: merge, kind: pr_merge, bot_id: release}
+      - {id: deploy, kind: deploy_hook}

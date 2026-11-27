@@ -8,7 +8,6 @@ import re
 from typing import Iterable
 
 _KEY = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_ROLES = ("supervisor", "dev", "audit", "release")
 _MAX = 64 * 1024
 
 
@@ -35,7 +34,7 @@ class MemoryStore:
         except FileNotFoundError:
             return ""
 
-    def list_entries(self, project_ids: Iterable[str]) -> dict:
+    def list_entries(self, project_ids: Iterable[str], bot_ids: Iterable[str] | None = None) -> dict:
         def entry(path: Path) -> dict:
             content = self._read(path)
             try:
@@ -53,7 +52,7 @@ class MemoryStore:
         return {
             "global": entry(self._path("global")),
             "projects": projects,
-            "roles": {role: entry(self._path("role", role)) for role in _ROLES},
+            "roles": {role: entry(self._path("role", role)) for role in (bot_ids or ("supervisor", "dev", "audit", "release"))},
         }
 
     def read(self, scope: str, key: str | None = None) -> str:
@@ -72,7 +71,7 @@ class MemoryStore:
         os.replace(tmp, path)
 
     def compose_for(self, role: str, project_id: str | None = None) -> str:
-        if role not in _ROLES:
+        if not _KEY.fullmatch(role):
             raise ValueError("invalid role")
         parts = []
         for title, scope, key in (("全局规范", "global", None), ("项目记忆", "project", project_id), (f"角色记忆：{role}", "role", role)):

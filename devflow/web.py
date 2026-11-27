@@ -18,7 +18,8 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from .feishu import IncomingMessage
-from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config
+from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
+from .workflows import save_workflow, delete_workflow
 from .scheduler import ScheduleRunner, validate_cron
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -36,6 +37,12 @@ def _task_dict(t, cfg):
     logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
     d["latest_log_file"] = logs[-1].name if logs else None
     return d
+
+def _bot_dict(bot_id, v, has_binding=False):
+    return {"id": bot_id, "role": bot_id, "name": v.display_name, "description": v.description, "system_prompt": v.system_prompt, "mode": v.mode, "cli": v.cli, "model": v.model, "effort": v.effort, "timeout_sec": v.timeout_sec, "idle_timeout_sec": v.idle_timeout_sec, "heartbeat_sec": v.heartbeat_sec, "fallback": [{"cli": x.cli, "model": x.model, "effort": x.effort} for x in v.fallback], "has_feishu_binding": bool(has_binding)}
+
+def _workflow_dict(w):
+    return {"id": w.id, "name": w.name, "description": w.description, "builtin": w.builtin, "steps": [{"id": s.id, "kind": s.kind, "bot_id": s.bot_id, "description": s.description, "max_loops": s.max_loops, "on_reject": s.on_reject} for s in w.steps]}
 
 
 def _token(cfg):
@@ -278,12 +285,14 @@ def make_handler(orch, scheduler):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
-            if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys()))
+            if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
             if path == "/api/schedules/runs": return self._send(200, orch.store.list_schedule_runs(qs.get("schedule_id",[None])[0]))
             if path == "/api/roles": return self._send(200,{r:{"role":r,"cli":v.cli,"model":v.model,"effort":v.effort,"timeout_sec":v.timeout_sec,"idle_timeout_sec":v.idle_timeout_sec,"heartbeat_sec":v.heartbeat_sec,"fallback":[{"cli":x.cli,"model":x.model,"effort":x.effort} for x in v.fallback]} for r,v in orch.cfg.roles.items()})
+            if path == "/api/bots": return self._send(200, [_bot_dict(r, v, r in orch.cfg.feishu.bots) for r, v in orch.cfg.roles.items()])
+            if path == "/api/workflows": return self._send(200, [_workflow_dict(w) for w in orch.cfg.workflows.values()])
             if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
             return self._send(404,{"error":"not found"})
         def do_POST(self):
@@ -347,6 +356,14 @@ def make_handler(orch, scheduler):
             if path == "/api/projects":
                 try:new=save_project(cfg.config_path or Path("config.yaml"),str(body.pop("id")),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
                 except Exception as e:return self._send(400,{"error":str(e)})
+            if path == "/api/bots":
+                try:
+                    bid = str(body.pop("id", body.pop("bot_id", ""))); new = save_bot_config(cfg.config_path or Path("config.yaml"), bid, body); reload_config_into(orch, cfg.config_path or Path("config.yaml")); return self._send(200, new)
+                except Exception as e:return self._send(400,{"error":str(e)})
+            if path == "/api/workflows":
+                try:
+                    wid = str(body.pop("id", body.pop("workflow_id", ""))); new = save_workflow(cfg.config_path or Path("config.yaml"), wid, body, orch.cfg.roles); reload_config_into(orch, cfg.config_path or Path("config.yaml")); return self._send(200, new)
+                except Exception as e:return self._send(400,{"error":str(e)})
             m=re.fullmatch(r"/api/schedules/([^/]+)/run",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -380,6 +397,14 @@ def make_handler(orch, scheduler):
                     return self._send(400, {"error": "invalid role"})
                 try:new=save_role_config(cfg.config_path or Path("config.yaml"),m.group(1),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
                 except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/bots/([^/]+)",path)
+            if m:
+                try:new=save_bot_config(cfg.config_path or Path("config.yaml"),m.group(1),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/workflows/([^/]+)",path)
+            if m:
+                try:new=save_workflow(cfg.config_path or Path("config.yaml"),m.group(1),body,orch.cfg.roles); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
+                except Exception as e:return self._send(400,{"error":str(e)})
             m=re.fullmatch(r"/api/schedules/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -396,6 +421,14 @@ def make_handler(orch, scheduler):
                 if not _SAFE.fullmatch(m.group(1)):
                     return self._send(400, {"error": "invalid project id"})
                 ok=delete_project(cfg.config_path or Path("config.yaml"),m.group(1)); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,{"deleted":ok})
+            m=re.fullmatch(r"/api/bots/([^/]+)",path)
+            if m:
+                try: ok=delete_bot_config(cfg.config_path or Path("config.yaml"),m.group(1)); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,{"deleted":ok})
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/workflows/([^/]+)",path)
+            if m:
+                try: ok=delete_workflow(cfg.config_path or Path("config.yaml"),m.group(1)); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,{"deleted":ok})
+                except Exception as e:return self._send(400,{"error":str(e)})
             m=re.fullmatch(r"/api/schedules/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
