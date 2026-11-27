@@ -228,6 +228,23 @@ def commit_worktree_changes(
     return head_sha, diff_text, diff_hash
 
 
+def get_diff_between(cfg: AppConfig, wt_path: Path, from_sha: str | None, to_sha: str | None) -> str:
+    """Return the committed diff between two revisions, or an empty string on failure."""
+    if not from_sha or not to_sha or from_sha == to_sha:
+        return ""
+    try:
+        proc = _run(
+            ["git", "diff", f"{from_sha}..{to_sha}"],
+            cwd=wt_path,
+            env=build_subprocess_env(cfg),
+            timeout=60,
+            check=False,
+        )
+    except Exception:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
 def run_project_tests(cfg: AppConfig, project: ProjectConfig, wt_path: Path) -> TestReport:
     """Independently run all configured test commands (never trust model self-reports)."""
     if not project.test_commands:

@@ -5,9 +5,11 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import platform
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -154,6 +156,29 @@ def build_subprocess_env(cfg: AppConfig) -> dict[str, str]:
     env.setdefault("XDG_CACHE_HOME", "/tmp/devflow-xdg-cache")
     env.update(cfg.proxy.as_env())
     return env
+
+
+def detect_host_capabilities(cfg: AppConfig) -> dict[str, Any]:
+    """Detect the host platform and common build/test tools available to the pipeline."""
+    env = build_subprocess_env(cfg)
+    path = env.get("PATH", "")
+    tools = ("git", "python3", "pytest", "go", "node", "npm", "swift", "xcodebuild", "docker", "podman", "cargo", "rustc", "make")
+    available = [tool for tool in tools if shutil.which(tool, path=path)]
+    return {
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "available": available,
+        "missing": [tool for tool in tools if tool not in available],
+    }
+
+
+def format_host_capabilities(caps: dict[str, Any]) -> str:
+    """Render host capability data as a concise Chinese summary for model prompts."""
+    os_name = caps.get("os", "unknown")
+    arch = caps.get("arch", "unknown")
+    available = ", ".join(str(x) for x in caps.get("available", [])) or "无"
+    missing = ", ".join(str(x) for x in caps.get("missing", [])) or "无"
+    return f"- 宿主机系统：{os_name} ({arch})\n- 可用工具：{available}\n- 未安装工具：{missing}"
 
 
 class CLIRunner:

@@ -6,6 +6,8 @@ state machine can deterministically route, pause for user input, or circuit-brea
 from __future__ import annotations
 
 import json
+import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from .config import AppConfig, ProjectConfig
@@ -96,6 +98,91 @@ RELEASE_SCHEMA: dict[str, Any] = {
 }
 
 
+def format_audit_diff(diff_text: str, max_chars: int = 80_000) -> str:
+    """Format a multi-file diff so primary source files remain visible under a budget."""
+    if not diff_text or "diff --git " not in diff_text:
+        if len(diff_text) > max_chars:
+            return diff_text[:max_chars] + f"\n\n... [diff truncated, total {len(diff_text)} chars] ..."
+        return diff_text
+
+    matches = list(re.finditer(r"(?m)^diff --git ", diff_text))
+    if not matches:
+        if len(diff_text) > max_chars:
+            return diff_text[:max_chars] + f"\n\n... [diff truncated, total {len(diff_text)} chars] ..."
+        return diff_text
+
+    files: list[tuple[str, str, bool]] = []
+    for idx, match in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(diff_text)
+        segment = diff_text[match.start():end]
+        first_line = segment.splitlines()[0] if segment.splitlines() else ""
+        path_match = re.match(r"diff --git a/(.+?) b/(.+)$", first_line)
+        path = path_match.group(2) if path_match else first_line.removeprefix("diff --git ").strip()
+        name = PurePosixPath(path).name
+        lower_path = path.lower()
+        suffix = PurePosixPath(path).suffix.lower()
+        bulk_suffixes = {".patch", ".diff", ".lock", ".min.js", ".min.css", ".map", ".svg", ".snap"}
+        bulk_names = {
+            "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock", "poetry.lock",
+            "uv.lock", "gemfile.lock", "composer.lock", "go.sum", "podfile.lock", "package.resolved",
+        }
+        is_bulk = suffix in bulk_suffixes or lower_path.endswith((".min.js", ".min.css")) or name.lower() in bulk_names
+        files.append((path, segment, is_bulk))
+
+    primary = [(path, segment) for path, segment, is_bulk in files if not is_bulk]
+    bulk = [(path, segment) for path, segment, is_bulk in files if is_bulk]
+    summary_lines = [
+        f"# Diff summary: {len(files)} files ({len(primary)} primary, {len(bulk)} bulk/lock/patch)",
+        *[f"- `{path}`: {len(segment)} chars" for path, segment, _ in files],
+        "",
+    ]
+    summary = "\n".join(summary_lines)
+    if len(summary) >= max_chars:
+        return summary[:max_chars]
+    remaining = max_chars - len(summary)
+
+    selected: list[str] = []
+    primary_total = sum(len(segment) for _, segment in primary)
+    if primary_total <= remaining:
+        selected.extend(segment for _, segment in primary)
+        remaining -= primary_total
+    elif primary:
+        # Give every primary file its diff header first, then split the rest fairly.
+        headers = [segment.split("\n", 1)[0] + "\n" for _, segment in primary]
+        header_budget = sum(len(header) for header in headers)
+        if header_budget >= remaining:
+            # This only occurs with an unusually large number of files. Keep each header visible.
+            each = max(1, remaining // len(headers))
+            selected.extend(header[:each] for header in headers)
+            remaining = 0
+        else:
+            body_budget = remaining - header_budget
+            base, extra = divmod(body_budget, len(primary))
+            for idx, ((path, segment), header) in enumerate(zip(primary, headers)):
+                allocation = base + (1 if idx < extra else 0)
+                body = segment[len(header):len(header) + allocation]
+                selected.append(header + body)
+            remaining = 0
+
+    omitted_bulk: list[tuple[str, int]] = []
+    for path, segment in bulk:
+        if len(segment) <= remaining:
+            selected.append(segment)
+            remaining -= len(segment)
+        else:
+            omitted_bulk.append((path, len(segment)))
+    for path, length in omitted_bulk:
+        placeholder = (
+            f"diff --git a/{path} b/{path}\n"
+            f"... [bulk/lock/patch file omitted from inline prompt: {length} chars; "
+            "inspect directly in worktree if needed] ...\n"
+        )
+        if len(placeholder) <= remaining:
+            selected.append(placeholder)
+            remaining -= len(placeholder)
+    return (summary + "\n".join(selected))[:max_chars]
+
+
 def build_plan_prompt(
     cfg: AppConfig,
     request_text: str,
@@ -104,6 +191,7 @@ def build_plan_prompt(
     memory_context: str = "",
     bot_name: str = "",
     custom_system_prompt: str = "",
+    host_capabilities: str = "",
 ) -> str:
     proj_lines = []
     for pid, p in cfg.projects.items():
@@ -120,6 +208,7 @@ def build_plan_prompt(
     hint_line = f"推断候选项目：`{project_hint}`（请核实是否正确）。" if project_hint else "请根据需求判断属于哪个项目。"
 
     memory_block = f"\n\n{memory_context}" if memory_context else ""
+    host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
     return f"""你是{bot_name or 'Supervisor'}，负责通用软件工厂的架构规划。
 {custom_system_prompt}
 你的职责是：深入阅读目标项目的真实代码架构（只读分析，不要修改任何代码文件），把用户的原始需求转换成一份专业、清晰、可直接交给开发工程师照图施工的实施方案（Plan）。
@@ -130,7 +219,7 @@ def build_plan_prompt(
 {hint_line}
 
 ## 用户需求
-{request_text}{notes_block}{memory_block}
+{request_text}{notes_block}{memory_block}{host_block}
 
 ## 硬性纪律
 1. 只读分析代码，**严禁修改任何文件或提交代码**。
@@ -139,6 +228,7 @@ def build_plan_prompt(
 4. **Plan 范围限制**：`implementation_steps` 只写代码实现与单元测试步骤；**严禁**写入本机安装覆盖 `~/.local/libexec`、SSH 部署开发机、`git push`、创建/合并 PR 或 GitHub Release 步骤（即使目标仓库的 `AGENTS.md` 里写了安装/部署说明，这些均由外层发布阶段自动执行）。
 5. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
 6. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`。
+7. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
 """
 
 
@@ -208,14 +298,22 @@ def build_audit_prompt(
     memory_context: str = "",
     bot_name: str = "",
     custom_system_prompt: str = "",
+    previous_reviews: list[dict[str, Any]] | None = None,
+    incremental_diff: str = "",
+    host_capabilities: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
-    # Cap diff size to avoid prompt blowup while preserving full context for normal PRs
-    max_diff = 80_000
-    if len(diff_text) > max_diff:
-        diff_view = diff_text[:max_diff] + f"\n\n... [diff truncated, total {len(diff_text)} chars] ..."
-    else:
-        diff_view = diff_text
+    diff_view = format_audit_diff(diff_text, max_chars=80_000)
+    reviews_block = ""
+    if previous_reviews:
+        reviews_block = "\n\n## 历史审核记录（必须保持标准一致，严禁推翻或前后矛盾）\n" + "\n".join(
+            f"### 第 {idx} 轮\n- status：{review.get('status', '')}\n- summary：{review.get('summary', '')}\n- blocking_issues：{json.dumps(review.get('blocking_issues') or [], ensure_ascii=False)}"
+            for idx, review in enumerate(previous_reviews[-5:], 1)
+        )
+    incremental_block = ""
+    if attempt > 1 and incremental_diff.strip():
+        incremental_block = "\n\n## 本轮返工增量 Diff（上轮提交 -> 本轮提交）\n```diff\n" + format_audit_diff(incremental_diff, max_chars=30_000) + "\n```"
+    host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
 
     return f"""你是独立代码审计工程师（{bot_name or 'audit'}），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
 {custom_system_prompt}
@@ -240,7 +338,7 @@ def build_audit_prompt(
 {diff_view}
 ```
 
-{memory_block}
+{reviews_block}{incremental_block}{host_block}{memory_block}
 
 ## 审核原则（严格但务实，绝不吹毛求疵踢皮球）
 1. **必须打回 (`changes_requested`)** 的情况：
@@ -252,6 +350,8 @@ def build_audit_prompt(
 3. **需要人工拍板 (`needs_user`)** 的情况：
    - 发现产品语义/安全边界需要负责人确认，或外部环境问题导致测试无法判定。
 4. 输出严格 JSON（中文）。`blocking_issues` 为空时才可返回 `approved`。`question` 仅在 `needs_user`/`blocked` 时填写，否则 `""`。
+5. **收敛纪律**：第 1 轮（全量首审）必须一次性全面通读所有主源码改动，将全部阻塞问题一次性完整列出，严禁“挤牙膏”留到后续轮次再提。第 2 轮及以后（返工复审）必须以收敛为原则，聚焦核验：(a) 历史审核记录中列出的阻塞项是否已彻底修复；(b) 本轮增量 Diff 是否引入新的正确性/安全回归。严禁推翻上一轮自己提出的要求，严禁不断加码新增低优先级历史挑刺；仅当新发现会导致崩溃、数据丢失或安全漏洞的高危漏网缺陷时，才允许新增阻塞项。
+6. **宿主机能力边界**：对于宿主机环境明确缺失的工具链（如无 Docker 或异构平台构建），不得以此阻断放行，应归类到 `non_blocking_notes`。
 """
 
 

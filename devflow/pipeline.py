@@ -24,6 +24,7 @@ from .git_ops import (
     commit_worktree_changes,
     create_worktree,
     ensure_clean_mirror,
+    get_diff_between,
     merge_pr_locked,
     push_and_upsert_pr,
     remove_worktree,
@@ -39,7 +40,7 @@ from .prompts import (
     build_plan_prompt,
     build_release_prompt,
 )
-from .runners import CLIRunner, CancelledError, ProcessRegistry
+from .runners import CLIRunner, CancelledError, ProcessRegistry, detect_host_capabilities, format_host_capabilities
 from .store import ACTIVE_STATES, TERMINAL_STATES, Task, TaskStore
 from .memory import MemoryStore
 
@@ -102,6 +103,25 @@ class Orchestrator:
     def _task_lock(self, task_id: str) -> threading.Lock:
         with self._task_locks_guard:
             return self._task_locks.setdefault(task_id, threading.Lock())
+
+    def _collect_previous_reviews(self, task_id: str) -> list[dict[str, Any]]:
+        """Load audit verdicts from SQLite so review standards survive restarts and pauses."""
+        reviews: list[dict[str, Any]] = []
+        for event in self.store.list_events(task_id):
+            if event.get("stage") != "AUDITING" or event.get("kind") not in {"changes_requested", "approved", "needs_user", "blocked"}:
+                continue
+            try:
+                payload = json.loads(event.get("payload_json") or "")
+                if not isinstance(payload, dict):
+                    raise ValueError("event payload is not an object")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                payload = {
+                    "status": event.get("kind", ""),
+                    "summary": event.get("summary", ""),
+                    "blocking_issues": [],
+                }
+            reviews.append(payload)
+        return reviews
 
     # ------------------------------------------------------------------
     # Feishu / CLI message entrypoint
@@ -358,7 +378,8 @@ class Orchestrator:
                         )
                 else:
                     prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
-                                               memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt)
+                                               memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt,
+                                               host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)))
 
                 res = self.runner.run_structured(
                     task_id=task_id,
@@ -481,6 +502,8 @@ class Orchestrator:
         last_test_report_text = ""
         last_test_passed = False
         last_failed_test_output = ""
+        prev_commit_sha: str | None = task.head_sha
+        last_incremental_diff = ""
 
         # -------- Stage 2 & 3 bounded loop (Hard Circuit Breaker #1 & #3) --------
         while stage in ("DEVELOPING", "AUDITING"):
@@ -568,9 +591,13 @@ class Orchestrator:
                 # Commit worktree & check Hard Circuit Breaker #3 (empty / identical diff)
                 try:
                     commit_msg = f"{task_id}: {plan.get('title', 'update')} (r{attempt})"
+                    commit_prev_sha = prev_commit_sha
                     head_sha, diff_text, diff_hash = commit_worktree_changes(
                         self.cfg, wt_path, base_sha, commit_msg
                     )
+                    if commit_prev_sha and commit_prev_sha != head_sha:
+                        last_incremental_diff = get_diff_between(self.cfg, wt_path, commit_prev_sha, head_sha)
+                    prev_commit_sha = head_sha
                 except Exception as exc:
                     self._pause_for_user(task_id, "DEVELOPING", "dev", f"提交代码失败：{exc}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -709,6 +736,9 @@ class Orchestrator:
                         attempt=attempt,
                         memory_context=self.memory.compose_for("audit", task.project_id),
                         bot_name=audit_role.display_name, custom_system_prompt=audit_role.system_prompt,
+                        previous_reviews=self._collect_previous_reviews(task_id),
+                        incremental_diff=last_incremental_diff if attempt > 1 else "",
+                        host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
                     )
                     audit_res = self.runner.run_structured(
                         task_id=task_id,
