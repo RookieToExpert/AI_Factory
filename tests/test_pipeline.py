@@ -1,0 +1,596 @@
+"""Unit tests covering the deterministic state machine and all 6 anti-ping-pong circuit breakers."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+import pytest
+
+from devflow.config import (
+    AppConfig,
+    BotConfig,
+    FeishuConfig,
+    PipelineConfig,
+    ProjectConfig,
+    ProxyConfig,
+    RoleConfig,
+)
+from devflow.feishu import IncomingMessage, Notifier, _split_feishu_chunks, parse_message_text
+from devflow.git_ops import TestReport
+from devflow.pipeline import Orchestrator, _eligible_warm_dev_session, extract_preset
+from devflow.runners import CLIRunner, ModelCapacityError, ProcessRegistry, RunResult
+from devflow.store import TaskStore
+
+
+class FakeNotifier(Notifier):
+    def __init__(self, feishu_cfg: FeishuConfig) -> None:
+        super().__init__(feishu_cfg, enabled=False)
+        self.posts: list[dict] = []
+
+    def post(self, *, role: str, parent_message_id: str, text: str, dedup_key: str, mention_owner: bool = False) -> None:
+        self.posts.append({
+            "role": role,
+            "parent_message_id": parent_message_id,
+            "text": text,
+            "dedup_key": dedup_key,
+            "mention_owner": mention_owner,
+        })
+
+
+class ScriptedRunner:
+    def __init__(self, responses: list[dict]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    def run_structured(
+        self,
+        *,
+        task_id,
+        stage,
+        role_cfg,
+        prompt,
+        schema,
+        cwd,
+        add_dirs=None,
+        read_only=False,
+        on_failover=None,
+        resume_session_id=None,
+        on_session_id=None,
+        on_heartbeat=None,
+    ):
+        self.calls.append({
+            "task_id": task_id,
+            "stage": stage,
+            "cli": role_cfg.cli,
+            "effort": role_cfg.effort,
+            "resume_session_id": resume_session_id,
+        })
+        if on_session_id and not resume_session_id:
+            on_session_id("sess-123")
+        data = self.responses.pop(0)
+        return RunResult(
+            data=data,
+            raw_output="{}",
+            duration_sec=0.1,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id=resume_session_id or "sess-123",
+        )
+
+
+def _make_cfg(tmp_path: Path) -> AppConfig:
+    bots = {
+        r: BotConfig(role=r, name=r, env_file=tmp_path / f"{r}.env")
+        for r in ("supervisor", "dev", "audit", "release")
+    }
+    return AppConfig(
+        data_dir=tmp_path,
+        env_path="/usr/bin:/bin",
+        proxy=ProxyConfig(),
+        feishu=FeishuConfig(chat_id="chat-1", owner_open_id="owner-1", require_mention=True, bots=bots),
+        roles={
+            "supervisor": RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60),
+            "dev": RoleConfig("dev", "codex", "gpt-6.2-astra", "medium", 60),
+            "audit": RoleConfig("audit", "codex", "gpt-6.2-sol", "high", 60),
+            "release": RoleConfig("release", "codex", "gpt-6.1-terra", "low", 60),
+        },
+        effort_presets={"heavy": {"supervisor": "xhigh", "dev": "high"}},
+        pipeline=PipelineConfig(require_plan_approval=True, max_rework=2, merge_method="squash"),
+        projects={
+            "rayctl": ProjectConfig(
+                id="rayctl",
+                label="rayctl",
+                aliases=("rayctl",),
+                repository="RookieToExpert/rayctl",
+                default_branch="main",
+                stack="Go",
+                description="test",
+                test_commands=(("go", "test", "./..."),),
+                deploy={"type": "rayctl_ssh"},
+            )
+        },
+    )
+
+
+def _msg(mid: str, text: str, *, root_id=None, thread_id=None, mentioned=True) -> IncomingMessage:
+    return IncomingMessage(
+        message_id=mid,
+        chat_id="chat-1",
+        root_id=root_id,
+        parent_id=root_id,
+        thread_id=thread_id,
+        sender_open_id="owner-1",
+        text=text,
+        mentioned_bot=mentioned,
+    )
+
+
+def _ok_plan(pid: str = "rayctl") -> dict:
+    return {
+        "status": "ok",
+        "project_id": pid,
+        "title": "Add health flag",
+        "summary": "Add flag",
+        "architecture_notes": "cmd/node.go",
+        "files_to_change": ["cmd/node.go"],
+        "implementation_steps": ["Add flag"],
+        "acceptance_criteria": ["go test passes"],
+        "risks": [],
+        "question": "",
+    }
+
+
+def test_extract_preset():
+    assert extract_preset("#heavy rayctl fix bug") == ("heavy", "rayctl fix bug")
+    assert extract_preset("tudoulist add icon #fast") == ("fast", "tudoulist add icon")
+    assert extract_preset("不支持的。#fast [图片]") == ("fast", "不支持的。 [图片]")
+    assert extract_preset("rayctl list") == (None, "rayctl list")
+
+
+def test_parse_post_rich_text_message():
+    payload = (
+        '{"title":"rayctl bug","content":[[{"tag":"at","user_id":"ou_1","text":"@supervisor"},'
+        '{"tag":"text","text":"@_user_1 修复一下 "},{"tag":"a","text":"链接","href":"https://example.com"},'
+        '{"tag":"img","image_key":"img_1"}]]}'
+    )
+    parsed = parse_message_text(payload, "post")
+    assert "rayctl bug" in parsed
+    assert "修复一下" in parsed
+    assert "https://example.com" in parsed
+    assert "[图片]" in parsed
+
+
+def test_happy_path_plan_go_dev_audit_release(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        _ok_plan(),
+        {"status": "ok", "summary": "done", "changed_files": ["cmd/node.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+        {"status": "ok", "release_note": "Added health flag", "risk_check": "ok", "question": ""},
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+
+    wt = tmp_path / "wt1"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t1", "base111")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head222", "diff --git a b", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "✅ go test", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(42, "https://github.com/x/y/pull/42")),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged333") as mock_merge,
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("m1", "#heavy rayctl add health flag"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="m1", parent_id=None)
+        assert task is not None
+        assert task.status == "AWAITING_GO"
+        assert runner.calls[0]["effort"] == "xhigh"
+
+        # User approves with `go`
+        orch.handle_incoming(_msg("m2", "go", root_id="m1", mentioned=False))
+        task = store.get_task(task.id)
+        assert task is not None
+        assert task.status == "DONE"
+        mock_merge.assert_called_once()
+        # Verify all 4 personas spoke in the thread
+        roles_posted = {p["role"] for p in notifier.posts}
+        assert roles_posted == {"supervisor", "dev", "audit", "release"}
+
+
+def test_circuit_breaker_max_rework_stops_ping_pong(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        _ok_plan(),
+        # Attempt 1
+        {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "changes_requested", "summary": "bug1", "blocking_issues": ["fix bug1"], "non_blocking_notes": [], "question": ""},
+        # Attempt 2 (rework 1)
+        {"status": "ok", "summary": "r2", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "changes_requested", "summary": "bug2", "blocking_issues": ["fix bug2"], "non_blocking_notes": [], "question": ""},
+        # Attempt 3 (rework 2 -> hits max_rework=2 -> MUST STOP)
+        {"status": "ok", "summary": "r3", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "changes_requested", "summary": "bug3", "blocking_issues": ["still broken"], "non_blocking_notes": [], "question": ""},
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    wt = tmp_path / "wt2"
+    wt.mkdir()
+    diff_seq = [("h1", "diff1", "hash1"), ("h2", "diff2", "hash2"), ("h3", "diff3", "hash3")]
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t2", "base111")),
+        patch("devflow.pipeline.commit_worktree_changes", side_effect=diff_seq),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(7, "https://github.com/x/y/pull/7")),
+    ):
+        orch.handle_incoming(_msg("m10", "rayctl fix x"))
+        orch.handle_incoming(_msg("m11", "go", root_id="m10"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="m10", parent_id=None)
+        assert task is not None
+        assert task.status == "NEEDS_USER"
+        assert task.rework_count == 2
+        assert "最大返工上限" in (task.last_question or "")
+        assert notifier.posts[-1]["mention_owner"] is True
+
+
+def test_circuit_breaker_identical_diff_aborts_immediately(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        _ok_plan(),
+        {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "changes_requested", "summary": "fix it", "blocking_issues": ["bug"], "non_blocking_notes": [], "question": ""},
+        {"status": "ok", "summary": "r2 same", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    wt = tmp_path / "wt3"
+    wt.mkdir()
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t3", "base111")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("h1", "same diff", "samehash")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(8, "https://github.com/x/y/pull/8")),
+    ):
+        orch.handle_incoming(_msg("m20", "rayctl fix y"))
+        orch.handle_incoming(_msg("m21", "go", root_id="m20"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="m20", parent_id=None)
+        assert task is not None
+        assert task.status == "NEEDS_USER"
+        assert "重复改动熔断" in (task.last_question or "")
+        # Audit should NOT have been called a 2nd time!
+        assert len(runner.calls) == 4
+
+
+def test_needs_user_pauses_and_resumes_with_answer(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        {**_ok_plan(), "status": "needs_user", "question": "请问目标环境是 d 还是 pt？"},
+        _ok_plan(),
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("m30", "rayctl check cluster"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="m30", parent_id=None)
+        assert task is not None
+        assert task.status == "NEEDS_USER"
+        assert task.paused_stage == "PLANNING"
+
+        # User answers -> resumes planning and lands in AWAITING_GO
+        orch.handle_incoming(_msg("m31", "只查 d 环境", root_id="m30"))
+        task = store.get_task(task.id)
+        assert task is not None
+        assert task.status == "AWAITING_GO"
+        assert task.plan_session_id == "sess-123"
+        assert runner.calls[1]["resume_session_id"] == "sess-123"
+        assert len(task.user_notes) == 1
+        assert task.user_notes[0]["text"] == "只查 d 环境"
+
+
+def test_failed_tests_block_audit_approval(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    # Even if audit mistakenly returns approved, failing tests must force changes_requested
+    runner = ScriptedRunner([
+        _ok_plan(),
+        {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "approved", "summary": "looks ok", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+        {"status": "ok", "summary": "r2", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+        {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+        {"status": "ok", "release_note": "done", "risk_check": "ok", "question": ""},
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    wt = tmp_path / "wt4"
+    wt.mkdir()
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t4", "base111")),
+        patch("devflow.pipeline.commit_worktree_changes", side_effect=[("h1", "d1", "hash1"), ("h2", "d2", "hash2")]),
+        patch("devflow.pipeline.run_project_tests", side_effect=[TestReport(False, "FAIL", "fail log"), TestReport(True, "PASS", "ok")]),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(9, "https://github.com/x/y/pull/9")),
+        patch("devflow.pipeline.merge_pr_locked", return_value="m999"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("m40", "rayctl fix test"))
+        orch.handle_incoming(_msg("m41", "go", root_id="m40"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="m40", parent_id=None)
+        assert task is not None
+        assert task.status == "DONE"
+        assert task.rework_count == 1
+
+
+def test_failover_notification_posts_to_feishu(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    orch = Orchestrator(cfg, store, notifier, runner=ScriptedRunner([]))
+    task = store.create_task(
+        chat_id="chat-1",
+        root_message_id="m99",
+        thread_id="t99",
+        project_id="rayctl",
+        request_text="test failover",
+        preset=None,
+    )
+    cb = orch._make_failover_notifier(task, "dev", "dev-r1")
+    cb(
+        RoleConfig("dev", "codex", "gpt-6.2-astra", "medium", 60),
+        RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60),
+        "capacity",
+    )
+    assert len(notifier.posts) == 1
+    assert notifier.posts[0]["role"] == "dev"
+    assert "gpt-6.2-astra" in notifier.posts[0]["text"]
+    assert "gpt-6.2-sol" in notifier.posts[0]["text"]
+
+
+def test_codex_same_model_cooldown_resume_before_failover(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+    role = RoleConfig(
+        "dev", "codex", "gpt-6.2-astra", "medium", 60, 30, 30,
+        fallback=(RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60, 30, 30),),
+    )
+    seen_calls: list[tuple[str, str | None]] = []
+
+    def fake_run_once(*, role_cfg, resume_session_id=None, **kwargs):
+        seen_calls.append((role_cfg.model, resume_session_id))
+        if len(seen_calls) == 1:
+            # First turn made real progress then hit capacity -> MUST resume SAME model & session!
+            raise ModelCapacityError("at capacity", session_id="11111111-1111-1111-1111-111111111111", had_progress=True)
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli="codex",
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id=resume_session_id,
+        )
+
+    failovers: list[tuple[str, str]] = []
+    with (
+        patch.object(runner, "_run_once", side_effect=fake_run_once),
+        patch("devflow.runners.time.sleep") as mock_sleep,
+    ):
+        res = runner.run_structured(
+            task_id="T-RES",
+            stage="dev-r1",
+            role_cfg=role,
+            prompt="do work",
+            schema={"type": "object"},
+            cwd=tmp_path,
+            on_failover=lambda a, b, _: failovers.append((a.model, b.model)),
+        )
+    assert res.model == "gpt-6.2-astra"
+    assert seen_calls == [
+        ("gpt-6.2-astra", None),
+        ("gpt-6.2-astra", "11111111-1111-1111-1111-111111111111"),
+    ]
+    assert failovers == []
+    mock_sleep.assert_called_once_with(8)
+
+
+def test_codex_five_stepped_retries_and_primary_comeback(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+    role = RoleConfig(
+        "dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30,
+        fallback=(RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60, 30, 30),),
+    )
+    seen_calls: list[tuple[str, str, str | None]] = []
+
+    def fake_run_once(*, stage, role_cfg, resume_session_id=None, **kwargs):
+        seen_calls.append((stage, role_cfg.model, resume_session_id))
+        # First 5 misses on primary (gpt-6.2-astra), next 5 misses on fallback (gpt-6.2-sol),
+        # then comeback on primary succeeds!
+        if len(seen_calls) <= 5:
+            raise ModelCapacityError("at capacity", session_id="sid-primary", had_progress=False)
+        if len(seen_calls) <= 10:
+            raise ModelCapacityError("at capacity", session_id="sid-fallback", had_progress=False)
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli="codex",
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id="sid-comeback",
+        )
+
+    failovers: list[tuple[str, str]] = []
+    with (
+        patch.object(runner, "_run_once", side_effect=fake_run_once),
+        patch("devflow.runners.time.sleep") as mock_sleep,
+    ):
+        res = runner.run_structured(
+            task_id="T-COMEBACK",
+            stage="dev-r1",
+            role_cfg=role,
+            prompt="do work",
+            schema={"type": "object"},
+            cwd=tmp_path,
+            on_failover=lambda a, b, _: failovers.append((a.model, b.model)),
+        )
+
+    assert res.model == "gpt-6.2-astra"
+    assert len(seen_calls) == 11
+    assert [m for _, m, _ in seen_calls[:5]] == ["gpt-6.2-astra"] * 5
+    assert [m for _, m, _ in seen_calls[5:10]] == ["gpt-6.2-sol"] * 5
+    assert seen_calls[10] == ("dev-r1-comeback", "gpt-6.2-astra", None)
+    assert failovers == [("gpt-6.2-astra", "gpt-6.2-sol"), ("gpt-6.2-sol", "gpt-6.2-astra")]
+    sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
+    assert sleep_args == [10, 15, 25, 40, 10, 15, 25, 40, 60]
+
+
+def test_warm_dev_session_ttl_and_model_guard(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    task = store.create_task(
+        chat_id="c1", root_message_id="m_warm", thread_id="t_warm",
+        project_id="rayctl", request_text="test", preset=None,
+    )
+    role = cfg.roles["dev"]
+    now = datetime.now(timezone.utc)
+
+    # Fresh (2 min ago) + same model -> reuse warm session
+    t_warm = store.update_task(
+        task.id,
+        dev_session_id="sid-warm",
+        dev_session_model=role.model,
+        dev_session_at=(now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert _eligible_warm_dev_session(t_warm, role) == "sid-warm"
+
+    # Stale (15 min ago) -> start clean fresh session
+    t_cold = store.update_task(
+        task.id,
+        dev_session_at=(now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert _eligible_warm_dev_session(t_cold, role) is None
+
+    # Different model -> start clean fresh session
+    t_diff = store.update_task(
+        task.id,
+        dev_session_model="gpt-6.1-sol",
+        dev_session_at=(now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert _eligible_warm_dev_session(t_diff, role) is None
+
+
+def test_codex_resume_writer_lock_falls_back_to_fresh_session(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+    role = RoleConfig("dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30)
+    seen_sids: list[str | None] = []
+
+    def fake_run_once(*, role_cfg, resume_session_id=None, **kwargs):
+        seen_sids.append(resume_session_id)
+        if resume_session_id is not None:
+            raise RuntimeError("Error: thread/resume: thread/resume failed: thread X already has an active writer (code -32600)")
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli="codex",
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id="sid-fresh",
+        )
+
+    with patch.object(runner, "_run_once", side_effect=fake_run_once):
+        res = runner.run_structured(
+            task_id="T-LOCK",
+            stage="dev-r2",
+            role_cfg=role,
+            prompt="finish work",
+            schema={"type": "object"},
+            cwd=tmp_path,
+            resume_session_id="sid-locked",
+        )
+    assert res.session_id == "sid-fresh"
+    assert seen_sids == ["sid-locked", None]
+
+
+def test_split_feishu_chunks_handles_long_plan():
+    long_text = "\n".join(f"{i}. 这是一段很长的方案说明，覆盖容器版、macOS 版和 Windows 版同步更新。" for i in range(1, 220))
+    assert len(long_text) > 7000
+    chunks = _split_feishu_chunks(long_text, max_chars=3200)
+    assert len(chunks) >= 3
+    for idx, ch in enumerate(chunks, 1):
+        assert ch.startswith(f"({idx}/{len(chunks)})\n")
+        assert len(ch) <= 3220
+    assert _split_feishu_chunks("short msg", max_chars=3200) == ["short msg"]
+
+
+def test_feishu_notifier_retries_transient_but_not_audit_230028(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    notifier = Notifier(cfg.feishu, enabled=True)
+    calls: list[str] = []
+
+    def flaky_reply(parent_id, text, key):
+        calls.append(key)
+        if len(calls) < 3:
+            raise RuntimeError("Feishu API /im/v1/messages/m1/reply HTTP 502: bad gateway")
+        return "om_ok"
+
+    with (
+        patch.object(notifier._bots["supervisor"], "reply_thread", side_effect=flaky_reply),
+        patch("devflow.feishu.time.sleep") as mock_sleep,
+    ):
+        notifier.post(role="supervisor", parent_message_id="m1", text="hello", dedup_key="k1")
+    assert calls == ["k1", "k1", "k1"]
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [1, 3]
+
+    # Deterministic 230028 must NOT sleep/retry; it posts the concise fallback once
+    audit_calls: list[tuple[str, str]] = []
+
+    def audit_reject(parent_id, text, key):
+        audit_calls.append((key, text))
+        if key == "k2":
+            raise RuntimeError('Feishu API /im/v1/messages/m1/reply HTTP 400: {"code":230028,"msg":"audit"}')
+        return "om_fb"
+
+    with (
+        patch.object(notifier._bots["supervisor"], "reply_thread", side_effect=audit_reject),
+        patch("devflow.feishu.time.sleep") as mock_sleep2,
+    ):
+        notifier.post(role="supervisor", parent_message_id="m1", text="sensitive", dedup_key="k2")
+    assert [k for k, _ in audit_calls] == ["k2", "k2-audit-fallback"]
+    mock_sleep2.assert_not_called()
+
+
+def test_brief_plan_card_is_concise(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=ScriptedRunner([]))
+    task = store.create_task(
+        chat_id="c1", root_message_id="m_p", thread_id="t_p",
+        project_id="rayctl", request_text="test", preset=None,
+    )
+    huge_plan = {
+        **_ok_plan(),
+        "architecture_notes": "内部细节 X-Relay-Token=abc " * 300,
+        "implementation_steps": [f"{i}. 第一句概括步骤 {i}。" + "冗长代码细节" * 40 for i in range(1, 12)],
+        "acceptance_criteria": [f"验收 {i}。" + "细节" * 40 for i in range(1, 8)],
+        "risks": [f"风险 {i}。" + "细节" * 40 for i in range(1, 6)],
+    }
+    brief = orch._format_plan_card_brief(task, huge_plan, 12.3, "claude-opus-5-5-high", "high")
+    assert len(brief) < 2000
+    assert "X-Relay-Token" not in brief
+    assert "plan.md" in brief

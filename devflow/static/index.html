@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AI Factory · DevFlow 总控台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">◆</span>
+        <div>
+          <div class="brand-title">AI Factory</div>
+          <div class="brand-sub">DevFlow Control</div>
+        </div>
+      </div>
+      <nav id="nav">
+        <button data-tab="tasks" class="active">📋 任务看板</button>
+        <button data-tab="projects">📦 项目中心</button>
+        <button data-tab="memory">🧠 记忆与规范</button>
+        <button data-tab="schedules">⏰ 定时任务</button>
+        <button data-tab="models">🤖 模型与系统</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="lan-box" class="lan-box"></div>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title">任务看板</h1>
+          <span id="health-badge" class="badge badge-ok">连接中…</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-refresh" class="btn btn-ghost">↻ 刷新</button>
+          <button id="btn-theme" class="btn btn-ghost" title="切换深浅色主题">◐ 主题</button>
+          <button id="btn-logout" class="btn btn-ghost hidden">退出</button>
+        </div>
+      </header>
+      <section id="content" class="content"></section>
+    </main>
+  </div>
+
+  <!-- Slide-over Task Detail Drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="drawer" class="drawer hidden" aria-label="任务详情">
+    <div class="drawer-header">
+      <div>
+        <div id="drawer-title" class="drawer-title"></div>
+        <div id="drawer-meta" class="muted small"></div>
+      </div>
+      <button id="drawer-close" class="btn btn-ghost">✕</button>
+    </div>
+    <div id="drawer-actions" class="drawer-actions"></div>
+    <div class="subtabs" id="drawer-tabs">
+      <button data-sub="plan" class="active">方案 Plan</button>
+      <button data-sub="logs">实时日志</button>
+      <button data-sub="diff">代码变更</button>
+      <button data-sub="events">时间线</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Generic Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="modal-title"></h2>
+        <button id="modal-close" class="btn btn-ghost">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- LAN Login Overlay -->
+  <div id="login-overlay" class="login-overlay hidden">
+    <form id="login-form" class="login-card">
+      <div class="brand-mark large">◆</div>
+      <h2>AI Factory · DevFlow</h2>
+      <p class="muted">局域网访问需要输入访问令牌（在宿主机运行 <code>devflow web-token</code> 查看）</p>
+      <input id="login-token" type="password" placeholder="粘贴访问令牌…" autocomplete="current-password" required>
+      <div id="login-error" class="error-text hidden"></div>
+      <button type="submit" class="btn btn-primary full">登录总控台</button>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

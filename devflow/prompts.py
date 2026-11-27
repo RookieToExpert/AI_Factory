@@ -1,0 +1,261 @@
+"""Structured prompts and strict JSON schemas for each pipeline stage.
+
+Every stage MUST return a strict JSON object with a `status` field so the Python
+state machine can deterministically route, pause for user input, or circuit-break.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .config import AppConfig, ProjectConfig
+
+
+PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {"type": "string", "enum": ["ok", "needs_user", "blocked"]},
+        "project_id": {"type": "string"},
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "architecture_notes": {"type": "string"},
+        "files_to_change": {"type": "array", "items": {"type": "string"}},
+        "implementation_steps": {"type": "array", "items": {"type": "string"}},
+        "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+        "risks": {"type": "array", "items": {"type": "string"}},
+        "question": {"type": "string"},
+    },
+    "required": [
+        "status",
+        "project_id",
+        "title",
+        "summary",
+        "architecture_notes",
+        "files_to_change",
+        "implementation_steps",
+        "acceptance_criteria",
+        "risks",
+        "question",
+    ],
+}
+
+DEV_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {"type": "string", "enum": ["ok", "needs_user", "blocked"]},
+        "summary": {"type": "string"},
+        "changed_files": {"type": "array", "items": {"type": "string"}},
+        "tests_run": {"type": "string"},
+        "notes_for_reviewer": {"type": "string"},
+        "question": {"type": "string"},
+    },
+    "required": [
+        "status",
+        "summary",
+        "changed_files",
+        "tests_run",
+        "notes_for_reviewer",
+        "question",
+    ],
+}
+
+AUDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {
+            "type": "string",
+            "enum": ["approved", "changes_requested", "needs_user", "blocked"],
+        },
+        "summary": {"type": "string"},
+        "blocking_issues": {"type": "array", "items": {"type": "string"}},
+        "non_blocking_notes": {"type": "array", "items": {"type": "string"}},
+        "question": {"type": "string"},
+    },
+    "required": [
+        "status",
+        "summary",
+        "blocking_issues",
+        "non_blocking_notes",
+        "question",
+    ],
+}
+
+RELEASE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {"type": "string", "enum": ["ok", "needs_user", "blocked"]},
+        "release_note": {"type": "string"},
+        "risk_check": {"type": "string"},
+        "question": {"type": "string"},
+    },
+    "required": ["status", "release_note", "risk_check", "question"],
+}
+
+
+def build_plan_prompt(
+    cfg: AppConfig,
+    request_text: str,
+    project_hint: str | None,
+    user_notes: list[dict[str, str]],
+    memory_context: str = "",
+) -> str:
+    proj_lines = []
+    for pid, p in cfg.projects.items():
+        repo_dir = cfg.repos_dir / pid
+        proj_lines.append(
+            f"- `{pid}` ({p.label}): repo={p.repository}, stack={p.stack}, "
+            f"local_mirror={repo_dir}, desc={p.description}"
+        )
+    notes_block = ""
+    if user_notes:
+        notes_block = "\n\n## 用户补充意见/历史澄清\n" + "\n".join(
+            f"- [{n['stage']}] {n['text']}" for n in user_notes
+        )
+    hint_line = f"推断候选项目：`{project_hint}`（请核实是否正确）。" if project_hint else "请根据需求判断属于哪个项目。"
+
+    memory_block = f"\n\n{memory_context}" if memory_context else ""
+    return f"""你是唐睿研发团队的总指挥兼首席架构师（Supervisor）。
+你的职责是：深入阅读目标项目的真实代码架构（只读分析，不要修改任何代码文件），把用户的原始需求转换成一份专业、清晰、可直接交给开发工程师照图施工的实施方案（Plan）。
+
+## 已托管的三个项目
+{chr(10).join(proj_lines)}
+
+{hint_line}
+
+## 用户需求
+{request_text}{notes_block}{memory_block}
+
+## 硬性纪律
+1. 只读分析代码，**严禁修改任何文件或提交代码**。
+2. 如果需求存在重大歧义、无法判断属于哪个项目、缺少关键业务/接口契约，请直接返回 `status: "needs_user"`，并在 `question` 中用简洁中文列出需要用户拍板的具体问题和建议选项。不要瞎猜。
+3. 如果需求清晰，返回 `status: "ok"`，`project_id` 必须是 `{" | ".join(cfg.projects.keys())}` 之一，`title` 不超过 60 字，`implementation_steps` 和 `acceptance_criteria` 必须具体、可验证。
+4. **Plan 范围限制**：`implementation_steps` 只写代码实现与单元测试步骤；**严禁**写入本机安装覆盖 `~/.local/libexec`、SSH 部署开发机、`git push`、创建/合并 PR 或 GitHub Release 步骤（即使目标仓库的 `AGENTS.md` 里写了安装/部署说明，这些均由外层发布阶段自动执行）。
+5. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
+6. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`。
+"""
+
+
+def build_dev_prompt(
+    project: ProjectConfig,
+    plan: dict[str, Any],
+    user_notes: list[dict[str, str]],
+    review_feedback: dict[str, Any] | None = None,
+    attempt: int = 1,
+    memory_context: str = "",
+) -> str:
+    notes_block = ""
+    if user_notes:
+        notes_block = "\n\n## 用户最新补充\n" + "\n".join(
+            f"- [{n['stage']}] {n['text']}" for n in user_notes
+        )
+    rework_block = ""
+    if review_feedback:
+        issues = "\n".join(f"- {i}" for i in review_feedback.get("blocking_issues", []))
+        rework_block = f"""
+
+## 审核打回意见（第 {attempt} 轮修复，必须逐条解决）
+审核摘要：{review_feedback.get("summary", "")}
+Blocking Issues：
+{issues}
+"""
+    memory_block = f"\n\n{memory_context}" if memory_context else ""
+    return f"""你是开发工程师（devRyder），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
+
+## 已批准的架构方案（Plan）
+```json
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+```
+{notes_block}{rework_block}{memory_block}
+
+## 开发与验证要求
+1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。
+2. 修改完成后，在当前目录运行项目测试命令自测：
+   {json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)}
+3. **禁止越权外部动作**：**不要**执行 `git push`、`gh pr create/merge`、**不要**构建/覆盖 `~/.local/libexec/rayctl`、**不要** `ssh`/`scp` 部署开发机（即使仓库 `AGENTS.md` 有相关说明，构建、PR 与远端部署均由外层编排器统一完成）。你只需把改好并测通的代码留在当前工作区即可。
+4. 如果遇到缺少关键凭据/接口契约/无法解决的外部阻塞，不要瞎猜绕过，直接返回 `status: "needs_user"` 并在 `question` 中说明需要用户提供什么。
+5. 完成后返回严格 JSON，`summary` 简明扼要（中文）。`question` 在 `status == "ok"` 时填 `""`。
+"""
+
+
+def build_audit_prompt(
+    project: ProjectConfig,
+    plan: dict[str, Any],
+    dev_result: dict[str, Any],
+    diff_text: str,
+    test_report: str,
+    attempt: int,
+    memory_context: str = "",
+) -> str:
+    memory_block = f"\n\n{memory_context}" if memory_context else ""
+    # Cap diff size to avoid prompt blowup while preserving full context for normal PRs
+    max_diff = 80_000
+    if len(diff_text) > max_diff:
+        diff_view = diff_text[:max_diff] + f"\n\n... [diff truncated, total {len(diff_text)} chars] ..."
+    else:
+        diff_view = diff_text
+
+    return f"""你是独立代码审计工程师（超严审计 / Sherlock），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
+
+## 已批准的方案（Plan）
+```json
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+```
+
+## 开发自述（仅供参考，以真实 Diff 和实测输出为准）
+```json
+{json.dumps(dev_result, ensure_ascii=False, indent=2)}
+```
+
+## 编排器独立执行的实测结果
+```
+{test_report[-12000:]}
+```
+
+## 真实 Git Diff
+```diff
+{diff_view}
+```
+
+{memory_block}
+
+## 审核原则（严格但务实，绝不吹毛求疵踢皮球）
+1. **必须打回 (`changes_requested`)** 的情况：
+   - 编排器实测失败、编译失败、破坏既有行为；
+   - 漏掉 Plan 中的核心验收项；
+   - 存在明确逻辑 Bug、并发竞争、资源泄漏、安全/越权/凭据泄露风险。
+2. **应该放行 (`approved`)** 的情况：
+   - 实测通过、满足 Plan 验收标准、无实质正确性或安全隐患。风格偏好/锦上添花只放在 `non_blocking_notes`，**不要为了代码风格打回**。
+3. **需要人工拍板 (`needs_user`)** 的情况：
+   - 发现产品语义/安全边界需要唐睿本人确认，或外部环境问题导致测试无法判定。
+4. 输出严格 JSON（中文）。`blocking_issues` 为空时才可返回 `approved`。`question` 仅在 `needs_user`/`blocked` 时填写，否则 `""`。
+"""
+
+
+def build_release_prompt(
+    project: ProjectConfig,
+    plan: dict[str, Any],
+    audit_result: dict[str, Any],
+    head_sha: str,
+    pr_url: str,
+    test_passed: bool,
+    memory_context: str = "",
+) -> str:
+    memory_block = f"\n\n{memory_context}" if memory_context else ""
+    return f"""你是发布工程师（只管发布 / Milo）。
+请核对以下发布前证据，并生成一段简短、专业的中文发布说明（release_note，不超过 120 字）。
+
+- 项目：`{project.id}` ({project.repository})
+- 标题：{plan.get("title", "")}
+- 审核通过 Commit SHA：`{head_sha}`
+- PR：{pr_url}
+- 独立测试结果：{"PASSED" if test_passed else "FAILED"}
+- 审核结论：{audit_result.get("status")} — {audit_result.get("summary", "")}
+- 部署策略：{json.dumps(project.deploy, ensure_ascii=False)}{memory_block}
+
+注意：实际 `gh pr merge` 和部署脚本由编排器以确定性代码执行，你只负责核验证据完整性和撰写简短发布摘要。
+若证据完整且审核通过且测试通过，返回 `status: "ok"`；否则返回 `status: "blocked"` 并在 `question` 说明原因。
+"""

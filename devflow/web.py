@@ -1,0 +1,412 @@
+"""Embedded zero-dependency HTTP console and JSON API."""
+from __future__ import annotations
+
+import hmac
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+import uuid
+
+from .feishu import IncomingMessage
+from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config
+from .scheduler import ScheduleRunner, validate_cron
+
+_SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _json_default(value):
+    if isinstance(value, Path): return str(value)
+    return str(value)
+
+
+def _task_dict(t, cfg):
+    d = {k: getattr(t, k) for k in t.__dataclass_fields__}
+    d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
+    d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
+    logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
+    d["latest_log_file"] = logs[-1].name if logs else None
+    return d
+
+
+def _token(cfg):
+    p = cfg.web_token_path; p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists() or not p.read_text(encoding="utf-8").strip():
+        p.write_text(secrets.token_urlsafe(32), encoding="utf-8"); os.chmod(p, 0o600)
+    else:
+        os.chmod(p, 0o600)
+    return p.read_text(encoding="utf-8").strip()
+
+
+def _lan_urls(host, port):
+    urls = [f"http://127.0.0.1:{port}"]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 80)); ip = s.getsockname()[0]; s.close()
+        urls.append(f"http://{ip}:{port}")
+    except OSError: pass
+    return urls
+
+
+def _model_metrics(orch, cfg) -> dict:
+    """Return bounded aggregate counters without exposing event payloads or logs."""
+    metrics: dict[str, dict[str, int]] = {}
+    for role_cfg in orch.cfg.roles.values():
+        metrics.setdefault(role_cfg.model, {"capacity_hits": 0, "failovers": 0, "resumes": 0, "completions": 0})
+        for fb in role_cfg.fallback:
+            metrics.setdefault(fb.model, {"capacity_hits": 0, "failovers": 0, "resumes": 0, "completions": 0})
+    for event in orch.store.list_recent_events(5000):
+        summary = str(event.get("summary") or "")
+        kind = str(event.get("kind") or "")
+        if kind == "model_failover":
+            for model in metrics:
+                if f"/{model} ->" in summary or summary.startswith(f"{model} "):
+                    metrics[model]["failovers"] += 1
+        if kind in {"done", "dev_done", "approved"}:
+            payload = event.get("payload_json") or ""
+            for model in metrics:
+                if model in payload:
+                    metrics[model]["completions"] += 1
+    log_file = cfg.logs_dir / "devflow.log"
+    if log_file.is_file():
+        try:
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
+            for line in lines:
+                low = line.lower()
+                is_cap = "transient capacity hit" in low or "model capacity exhausted" in low
+                is_res = "resuming session" in low
+                if not is_cap and not is_res:
+                    continue
+                for model in metrics:
+                    if f"/{model}" in line:
+                        if is_cap:
+                            metrics[model]["capacity_hits"] += 1
+                        if is_res:
+                            metrics[model]["resumes"] += 1
+        except OSError:
+            pass
+    return metrics
+
+
+def _cleanup_terminal_worktrees(orch) -> list[str]:
+    allowed = orch.cfg.worktrees_dir.resolve()
+    cleaned: list[str] = []
+    for task in orch.store.list_tasks(1000):
+        if task.status not in {"DONE", "FAILED", "CANCELLED"} or not task.worktree_path:
+            continue
+        path = Path(task.worktree_path).resolve()
+        if path == allowed or allowed not in path.parents or not path.exists():
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            orch.store.update_task(task.id, worktree_path=None)
+            cleaned.append(task.id)
+    return cleaned
+
+
+class WebServerHandle:
+    def __init__(self, server, thread): self.server, self.thread = server, thread
+    @property
+    def url(self):
+        host = self.server.server_address[0]
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        return f"http://{host}:{self.server.server_address[1]}"
+    def stop(self): self.server.shutdown(); self.thread.join(timeout=2); self.server.server_close()
+
+
+def make_handler(orch, scheduler):
+    cfg = orch.cfg
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "DevFlowWeb/1.0"
+        def log_message(self, fmt, *args): return
+        def _send(self, code, body, content_type="application/json; charset=utf-8", headers=None):
+            raw = body if isinstance(body, bytes) else (json.dumps(body, ensure_ascii=False, default=_json_default).encode() if isinstance(body, (dict,list)) else str(body).encode())
+            self.send_response(code); self.send_header("Content-Type", content_type); self.send_header("Content-Length", str(len(raw)))
+            for k,v in (headers or {}).items(): self.send_header(k,v)
+            self.end_headers(); self.wfile.write(raw)
+        def _body(self):
+            try:
+                value = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0") or 0)) or b"{}")
+                return value if isinstance(value, dict) else {}
+            except Exception: return {}
+        def _auth(self):
+            cfg = orch.cfg
+            local = self.client_address[0] in {"127.0.0.1", "::1"}
+            required = cfg.web.require_auth_local or not local
+            if not required: return True, required, local
+            token = _token(cfg)
+            bearer = self.headers.get("Authorization", "")
+            if bearer.startswith("Bearer ") and hmac.compare_digest(bearer[7:], token): return True, required, local
+            cookie = self.headers.get("Cookie", "")
+            val = next((x.split("=",1)[1] for x in cookie.split("; ") if x.startswith("devflow_session=")), "")
+            expected = hmac.new(token.encode(), b"devflow-session", hashlib.sha256).hexdigest()
+            return bool(val and hmac.compare_digest(val, expected)), required, local
+        def _guard(self):
+            ok, required, local = self._auth()
+            if not ok: self._send(401, {"error":"authentication required"}); return False
+            return True
+        def do_GET(self):
+            cfg = orch.cfg
+            u = urlparse(self.path); path = u.path
+            if path == "/api/auth/status":
+                ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
+            if path == "/" or path.startswith("/static/"):
+                name = "index.html" if path == "/" else path.removeprefix("/static/")
+                if name not in {"index.html","styles.css","app.js"}: return self._send(404,{"error":"not found"})
+                data = (Path(__file__).parent / "static" / name).read_bytes(); return self._send(200,data,"text/html; charset=utf-8" if name.endswith("html") else "text/css; charset=utf-8" if name.endswith("css") else "text/javascript; charset=utf-8")
+            if not self._guard(): return
+            qs = parse_qs(u.query)
+            if path == "/api/overview":
+                tasks = orch.store.list_tasks(1000); counts = {}
+                for t in tasks: counts[t.status] = counts.get(t.status,0)+1
+                usage = shutil.disk_usage(cfg.data_dir)
+                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":sum(1 for t in tasks if t.worktree_path)})
+            if path == "/api/tasks":
+                try:
+                    limit = min(max(int(qs.get("limit", [50])[0]), 1), 200)
+                except ValueError:
+                    return self._send(400, {"error": "invalid limit"})
+                tasks=orch.store.list_tasks(limit); status=qs.get("status",[None])[0]; pid=qs.get("project_id",[None])[0]
+                return self._send(200,[ _task_dict(t,cfg) for t in tasks if (not status or t.status==status) and (not pid or t.project_id==pid)])
+            m = re.fullmatch(r"/api/tasks/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid task id"})
+                t=orch.store.get_task(m.group(1))
+                if not t:
+                    return self._send(404,{"error":"not found"})
+                task_dir = cfg.logs_dir / t.id
+                logs = sorted(p.name for p in task_dir.glob("*.log")) if task_dir.is_dir() else []
+                plan_file = task_dir / "plan.md"
+                plan_md = plan_file.read_text(encoding="utf-8", errors="replace") if plan_file.is_file() else ""
+                return self._send(200,{**_task_dict(t,cfg),"events":orch.store.list_events(t.id),"log_files":logs,"plan_md":plan_md})
+            m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid task id"})
+                t = orch.store.get_task(m.group(1))
+                if not t or not t.worktree_path: return self._send(404, {"error": "worktree not found"})
+                try:
+                    root = Path(t.worktree_path).resolve()
+                    allowed = cfg.worktrees_dir.resolve()
+                    if root != allowed and allowed not in root.parents: return self._send(400, {"error": "invalid worktree path"})
+                    status = subprocess.run(["git", "-C", str(root), "status", "-sb"], capture_output=True, text=True, timeout=10).stdout
+                    diff = subprocess.run(["git", "-C", str(root), "diff"], capture_output=True, text=True, timeout=10).stdout
+                    return self._send(200, {"status": status, "diff": (status + "\n" + diff)[:100_000]})
+                except Exception as e: return self._send(400, {"error": str(e)})
+            m = re.fullmatch(r"/api/tasks/([^/]+)/logs/stream", path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid task id"})
+                tdir = cfg.logs_dir / m.group(1)
+                requested = qs.get("file", [None])[0]
+                if requested and (not _SAFE.fullmatch(requested) or Path(requested).name != requested): return self._send(400, {"error": "invalid log file"})
+                files = sorted(tdir.glob("*.live.log")) if tdir.is_dir() else []
+                file = tdir / requested if requested else (files[-1] if files else None)
+                if not file or not file.is_file(): return self._send(404, {"error": "log not found"})
+                raw_mode = qs.get("raw", ["0"])[0] == "1"
+                once_mode = qs.get("once", ["0"])[0] == "1"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close" if once_mode else "keep-alive")
+                self.end_headers()
+                if once_mode:
+                    self.close_connection = True
+                def useful(line):
+                    if raw_mode:
+                        return True
+                    low = line.lower()
+                    if "selected model is at capacity" in low or "error.message=" in low:
+                        return True
+                    if "codex_otel.log_only" in line or "codex_otel.trace_safe" in line:
+                        return "tool_call_received" in line
+                    return True
+                try:
+                    current = file
+                    fh = current.open(encoding="utf-8", errors="replace")
+                    try:
+                        lines = fh.readlines()
+                        for line in lines[-200:]:
+                            if useful(line):
+                                self.wfile.write(("data: " + line.rstrip("\n") + "\n\n").encode())
+                                self.wfile.flush()
+                        if once_mode:
+                            return
+                        ticks = 0
+                        while ticks < 3600:
+                            ticks += 1
+                            if not requested:
+                                latest = sorted(tdir.glob("*.live.log"))
+                                if latest and latest[-1] != current:
+                                    current = latest[-1]
+                                    fh.close()
+                                    fh = current.open(encoding="utf-8", errors="replace")
+                                    self.wfile.write(f"data: --- 切换至新日志: {current.name} ---\n\n".encode())
+                                    self.wfile.flush()
+                            line = fh.readline()
+                            if line:
+                                if useful(line):
+                                    self.wfile.write(("data: " + line.rstrip("\n") + "\n\n").encode())
+                                    self.wfile.flush()
+                                continue
+                            if ticks % 20 == 0:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            threading.Event().wait(0.5)
+                    finally:
+                        fh.close()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+            if path == "/api/projects":
+                result = []
+                for p in orch.cfg.projects.values():
+                    mirror = cfg.repos_dir / p.id
+                    last_commit = None
+                    if (mirror / ".git").exists():
+                        try:
+                            last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                return self._send(200, result)
+            if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys()))
+            if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
+            if path == "/api/schedules/runs": return self._send(200, orch.store.list_schedule_runs(qs.get("schedule_id",[None])[0]))
+            if path == "/api/roles": return self._send(200,{r:{"role":r,"cli":v.cli,"model":v.model,"effort":v.effort,"timeout_sec":v.timeout_sec,"idle_timeout_sec":v.idle_timeout_sec,"heartbeat_sec":v.heartbeat_sec,"fallback":[{"cli":x.cli,"model":x.model,"effort":x.effort} for x in v.fallback]} for r,v in orch.cfg.roles.items()})
+            if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
+            return self._send(404,{"error":"not found"})
+        def do_POST(self):
+            cfg = orch.cfg
+            path=urlparse(self.path).path
+            if path == "/api/auth/login":
+                token=_token(cfg); supplied=str(self._body().get("token", ""))
+                if not hmac.compare_digest(supplied,token): return self._send(401,{"error":"invalid token"})
+                value=hmac.new(token.encode(), b"devflow-session", hashlib.sha256).hexdigest(); return self._send(200,{"authenticated":True},headers={"Set-Cookie":f"devflow_session={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"})
+            if path == "/api/auth/logout": return self._send(200,{"authenticated":False},headers={"Set-Cookie":"devflow_session=; Max-Age=0; Path=/"})
+            if not self._guard(): return
+            body=self._body()
+            if path == "/api/tasks":
+                request_text = str(body.get("request_text", "")).strip()
+                if not request_text:
+                    return self._send(400, {"error": "request_text is required"})
+                project_id = body.get("project_id")
+                if project_id and project_id not in orch.cfg.projects:
+                    return self._send(400, {"error": "unknown project_id"})
+                preset = str(body.get("preset", "")).strip()
+                if project_id and not orch.cfg.match_project_hint(request_text):
+                    request_text = f"{project_id}: {request_text}"
+                if preset:
+                    request_text = f"#{preset} {request_text}"
+                root=f"web-{uuid.uuid4().hex[:12]}"
+                message_id = root
+                if orch.notifier.enabled:
+                    try:
+                        message_id = orch.notifier.send_chat(
+                            cfg.feishu.chat_id, request_text, f"web-task-{root}"
+                        )
+                    except Exception as exc:
+                        return self._send(502, {"error": f"Feishu message failed: {exc}"})
+                msg=IncomingMessage(message_id, cfg.feishu.chat_id, None,None,message_id,cfg.feishu.owner_open_id,request_text,True)
+                threading.Thread(target=orch.handle_incoming,args=(msg,),daemon=True).start(); return self._send(202,{"root_message_id":message_id})
+            m = re.fullmatch(r"/api/tasks/([^/]+)/action", path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid task id"})
+                t = orch.store.get_task(m.group(1))
+                if not t: return self._send(404, {"error": "not found"})
+                action = str(body.get("action", "")); text = str(body.get("text", action))
+                if action == "cancel": orch.cancel_task(t.id, reason="Web Console cancel")
+                elif action in {"go", "retry", "reply"}:
+                    msg = IncomingMessage(f"web-{uuid.uuid4().hex[:12]}", t.chat_id, t.root_message_id, t.root_message_id, t.thread_id or t.root_message_id, cfg.feishu.owner_open_id, text, False)
+                    threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
+                else: return self._send(400, {"error": "invalid action"})
+                return self._send(202, {"ok": True})
+            if path == "/api/projects/probe":
+                try:return self._send(200,probe_github_repo(cfg,str(body.get("repository", ""))))
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m = re.fullmatch(r"/api/projects/([^/]+)/sync", path)
+            if m:
+                if m.group(1) not in orch.cfg.projects:
+                    return self._send(404, {"error": "project not found"})
+                try:
+                    from .git_ops import ensure_clean_mirror
+                    mirror = ensure_clean_mirror(orch.cfg, orch.cfg.projects[m.group(1)])
+                    return self._send(200, {"id": m.group(1), "mirror": str(mirror), "status": "ready"})
+                except Exception as e: return self._send(400, {"error": str(e)})
+            if path == "/api/projects":
+                try:new=save_project(cfg.config_path or Path("config.yaml"),str(body.pop("id")),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/schedules/([^/]+)/run",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid schedule id"})
+                try:
+                    return self._send(202,scheduler.run_now(m.group(1)))
+                except KeyError:
+                    return self._send(404, {"error": "schedule not found"})
+            if path == "/api/schedules":
+                try: validate_cron(body["cron_expr"]); sid=str(body.get("id") or uuid.uuid4().hex[:12]); return self._send(200,orch.store.upsert_schedule(schedule_id=sid,name=str(body.get("name",sid)),project_id=body.get("project_id"),cron_expr=body["cron_expr"],mode=body.get("mode","inspect"),prompt=str(body.get("prompt","")),preset=body.get("preset"),enabled=bool(body.get("enabled",True))))
+                except Exception as e:return self._send(400,{"error":str(e)})
+            if path == "/api/system/cleanup-worktrees":
+                return self._send(200, {"cleaned_task_ids": _cleanup_terminal_worktrees(orch)})
+            return self._send(404,{"error":"not found"})
+        def do_PUT(self):
+            cfg = orch.cfg
+            if not self._guard(): return
+            path=urlparse(self.path).path; body=self._body()
+            if path == "/api/memory":
+                try: orch.memory.write(body.get("scope"),body.get("key"),body.get("content", "")); return self._send(200,{"ok":True})
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/projects/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid project id"})
+                try:new=save_project(cfg.config_path or Path("config.yaml"),m.group(1),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/roles/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid role"})
+                try:new=save_role_config(cfg.config_path or Path("config.yaml"),m.group(1),body); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,new)
+                except Exception as e:return self._send(400,{"error":str(e)})
+            m=re.fullmatch(r"/api/schedules/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid schedule id"})
+                try: validate_cron(body["cron_expr"]); body["id"]=m.group(1); return self._send(200,orch.store.upsert_schedule(schedule_id=m.group(1),name=body.get("name",m.group(1)),project_id=body.get("project_id"),cron_expr=body["cron_expr"],mode=body.get("mode","inspect"),prompt=body.get("prompt",""),preset=body.get("preset"),enabled=bool(body.get("enabled",True))))
+                except Exception as e:return self._send(400,{"error":str(e)})
+            return self._send(404,{"error":"not found"})
+        def do_DELETE(self):
+            cfg = orch.cfg
+            if not self._guard(): return
+            path=urlparse(self.path).path
+            m=re.fullmatch(r"/api/projects/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid project id"})
+                ok=delete_project(cfg.config_path or Path("config.yaml"),m.group(1)); reload_config_into(orch,cfg.config_path or Path("config.yaml")); return self._send(200,{"deleted":ok})
+            m=re.fullmatch(r"/api/schedules/([^/]+)",path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid schedule id"})
+                return self._send(200,{"deleted":orch.store.delete_schedule(m.group(1))})
+            return self._send(404,{"error":"not found"})
+    return Handler
+
+
+def start_web_server(orch, scheduler=None, host=None, port=None):
+    scheduler = scheduler or ScheduleRunner(orch)
+    host = orch.cfg.web.host if host is None else host
+    port = orch.cfg.web.port if port is None else port
+    server=ThreadingHTTPServer((host,port),make_handler(orch,scheduler)); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start(); return WebServerHandle(server,thread)

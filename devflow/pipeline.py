@@ -1,0 +1,913 @@
+"""Deterministic 4-stage pipeline state machine with 6 hard-coded circuit breakers.
+
+State graph (strictly unidirectional except bounded AUDITING -> DEVELOPING):
+  PLANNING -> AWAITING_GO -> DEVELOPING -> AUDITING -> RELEASING -> DONE
+                                 ^            |
+                                 +-- (<=2) ---+
+  Any stage -> NEEDS_USER (0 tokens until user replies) | CANCELLED | FAILED
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+from .config import AppConfig, ProjectConfig, RoleConfig
+from .deploy import run_post_merge_deploy
+from .feishu import IncomingMessage, Notifier
+from .git_ops import (
+    commit_worktree_changes,
+    create_worktree,
+    ensure_clean_mirror,
+    merge_pr_locked,
+    push_and_upsert_pr,
+    remove_worktree,
+    run_project_tests,
+)
+from .prompts import (
+    AUDIT_SCHEMA,
+    DEV_SCHEMA,
+    PLAN_SCHEMA,
+    RELEASE_SCHEMA,
+    build_audit_prompt,
+    build_dev_prompt,
+    build_plan_prompt,
+    build_release_prompt,
+)
+from .runners import CLIRunner, CancelledError, ProcessRegistry
+from .store import ACTIVE_STATES, TERMINAL_STATES, Task, TaskStore
+from .memory import MemoryStore
+
+log = logging.getLogger("devflow.pipeline")
+
+_APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意", "开工", "开始", "干", "approve", "lgtm"})
+_CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
+_STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
+_HELP_WORDS = frozenset({"help", "帮助", "?"})
+
+
+_WARM_DEV_SESSION_TTL_SEC = 600
+
+
+def _eligible_warm_dev_session(task: Task, dev_role: RoleConfig, ttl_sec: int = _WARM_DEV_SESSION_TTL_SEC) -> str | None:
+    """Reuse Codex dev session across pauses/rework ONLY if same model and <= 10 min warm cache."""
+    if dev_role.cli != "codex" or not task.dev_session_id or not task.dev_session_at:
+        return None
+    if task.dev_session_model != dev_role.model:
+        return None
+    try:
+        saved = datetime.strptime(task.dev_session_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    age = (datetime.now(timezone.utc) - saved).total_seconds()
+    return task.dev_session_id if 0 <= age <= ttl_sec else None
+
+
+def extract_preset(text: str) -> tuple[str | None, str]:
+    preset: str | None = None
+    for tag in ("heavy", "fast"):
+        pattern = re.compile(rf"(?:^|[\s。，！!?,;；])#{tag}(?=[\s。，！!?,;；]|$)", re.IGNORECASE)
+        if pattern.search(text):
+            preset = tag
+            text = re.sub(rf"#{tag}(?=[\s。，！!?,;；]|$)", " ", text, flags=re.IGNORECASE)
+    return preset, re.sub(r"\s+", " ", text).strip()
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        store: TaskStore,
+        notifier: Notifier,
+        runner: CLIRunner | None = None,
+        registry: ProcessRegistry | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.notifier = notifier
+        self.registry = registry or ProcessRegistry()
+        self.runner = runner or CLIRunner(cfg, self.registry)
+        self.memory = MemoryStore(cfg.memory_dir, cfg.repos_dir)
+        self._project_locks: dict[str, threading.Lock] = {
+            pid: threading.Lock() for pid in cfg.projects
+        }
+        self._task_locks_guard = threading.Lock()
+        self._task_locks: dict[str, threading.Lock] = {}
+
+    def _task_lock(self, task_id: str) -> threading.Lock:
+        with self._task_locks_guard:
+            return self._task_locks.setdefault(task_id, threading.Lock())
+
+    # ------------------------------------------------------------------
+    # Feishu / CLI message entrypoint
+    # ------------------------------------------------------------------
+    def handle_incoming(self, msg: IncomingMessage) -> None:
+        if not self.store.mark_message_seen(msg.message_id):
+            log.info("Skipping duplicate message %s", msg.message_id)
+            return
+
+        # 1. Check if this is a reply inside an existing task thread
+        existing = self.store.find_by_thread_or_root(
+            thread_id=msg.thread_id,
+            root_id=msg.root_id,
+            parent_id=msg.parent_id,
+        )
+        if existing is not None:
+            if msg.thread_id and not existing.thread_id:
+                existing = self.store.update_task(existing.id, thread_id=msg.thread_id)
+            self._handle_thread_reply(existing, msg)
+            return
+
+        # 2. Top-level message in group: require @mention when configured
+        if self.cfg.feishu.require_mention and not msg.mentioned_bot:
+            return
+
+        lower = msg.text.strip().lower()
+        if lower in _STATUS_WORDS:
+            self._reply_status(msg.message_id)
+            return
+        if lower in _HELP_WORDS:
+            self._reply_help(msg.message_id)
+            return
+
+        preset, clean_text = extract_preset(msg.text)
+        if not clean_text:
+            return
+
+        project_hint = self.cfg.match_project_hint(clean_text)
+        task = self.store.create_task(
+            chat_id=msg.chat_id,
+            root_message_id=msg.message_id,
+            thread_id=msg.thread_id,
+            project_id=project_hint,
+            request_text=clean_text,
+            preset=preset,
+        )
+        self.store.log_event(task.id, "PLANNING", "created", f"收到需求: {clean_text[:120]}")
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=(
+                f"收到任务 `{task.id}`"
+                + (f"（候选项目：`{project_hint}`）" if project_hint else "")
+                + (f" [档位: #{preset}]" if preset else "")
+                + "，总指挥正在读取项目架构并生成方案（Plan）..."
+            ),
+            dedup_key=f"ack-{task.id}",
+        )
+        self.run_plan_stage(task.id)
+
+    def _handle_thread_reply(self, task: Task, msg: IncomingMessage) -> None:
+        normalized = msg.text.strip().lower().strip("。！!., ")
+
+        # Hard circuit breaker #5: instant cancel at any non-terminal state
+        if normalized in _CANCEL_WORDS:
+            if task.status in TERMINAL_STATES:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=f"`{task.id}` 当前已是终态 `{task.status}`。",
+                    dedup_key=f"cancel-noop-{msg.message_id}",
+                )
+                return
+            self.cancel_task(task.id, reason="用户在飞书话题中主动取消")
+            return
+
+        if normalized in _STATUS_WORDS:
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=self._format_task_brief(task),
+                dedup_key=f"status-{msg.message_id}",
+            )
+            return
+
+        if task.status in TERMINAL_STATES:
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"`{task.id}` 已结束（`{task.status}`）。如需新需求请在群里新发消息 `@supervisor`。",
+                dedup_key=f"terminal-{msg.message_id}",
+            )
+            return
+
+        if task.status in ACTIVE_STATES:
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"`{task.id}` 正在执行 `{task.status}` 阶段，请稍候；如需强停请回复 `stop`。",
+                dedup_key=f"busy-{msg.message_id}",
+            )
+            return
+
+        if task.status == "AWAITING_GO":
+            if normalized in _APPROVE_WORDS:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=f"`{task.id}` 方案已确认，开始自动执行：开发 → 审核 → 合并发布。",
+                    dedup_key=f"go-{msg.message_id}",
+                )
+                self.run_delivery_stages(task.id)
+            else:
+                self.store.append_user_note(task.id, "PLAN_REVISION", msg.text.strip())
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=f"`{task.id}` 已收到你的修改意见，总指挥正在修订 Plan...",
+                    dedup_key=f"revise-{msg.message_id}",
+                )
+                self.run_plan_stage(task.id)
+            return
+
+        if task.status == "NEEDS_USER":
+            stage = task.paused_stage or "PLANNING"
+            if normalized not in {"retry", "继续", "resume"}:
+                self.store.append_user_note(task.id, stage, msg.text.strip())
+            self.registry.clear_cancel(task.id)
+            # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
+            if stage == "DEVELOPING" and task.rework_count >= self.cfg.pipeline.max_rework:
+                self.store.update_task(task.id, rework_count=max(0, self.cfg.pipeline.max_rework - 1))
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"`{task.id}` 已收到你的指示，从 `{stage}` 阶段继续执行...",
+                dedup_key=f"resume-{msg.message_id}",
+            )
+            if stage == "PLANNING":
+                self.run_plan_stage(task.id)
+            else:
+                self.run_delivery_stages(task.id, start_stage=stage)
+
+    # ------------------------------------------------------------------
+    # Cancel / Status helpers
+    # ------------------------------------------------------------------
+    def cancel_task(self, task_id: str, reason: str = "cancelled") -> None:
+        killed = self.registry.cancel(task_id)
+        task = self.store.get_task(task_id)
+        if not task:
+            return
+        self.store.update_task(task_id, status="CANCELLED", error_message=reason)
+        self.store.log_event(task_id, task.status, "cancelled", f"{reason} (killed_proc={killed})")
+        if task.project_id and task.worktree_path and task.project_id in self.cfg.projects:
+            try:
+                remove_worktree(self.cfg, self.cfg.projects[task.project_id], Path(task.worktree_path))
+            except Exception:
+                log.exception("Worktree cleanup failed for %s", task_id)
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=f"🛑 `{task_id}` 已终止（{reason}）。" + ("已强杀运行中的子进程。" if killed else ""),
+            dedup_key=f"cancelled-{task_id}",
+        )
+
+    def _make_failover_notifier(self, task: Task, role: str, stage_tag: str):
+        def _notify(prev_cfg, next_cfg, _reason: str) -> None:
+            self.store.log_event(
+                task.id,
+                stage_tag,
+                "model_failover",
+                f"{prev_cfg.cli}/{prev_cfg.model} -> {next_cfg.cli}/{next_cfg.model} ({next_cfg.effort})",
+            )
+            self.notifier.post(
+                role=role,
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"⚠️ `{prev_cfg.cli}/{prev_cfg.model}` 当前上游满载，"
+                    f"已自动切换至 `{next_cfg.cli}/{next_cfg.model}` (`{next_cfg.effort}`) 继续执行..."
+                ),
+                dedup_key=f"failover-{stage_tag}-{prev_cfg.model}-{next_cfg.model}-{int(time.time())}",
+            )
+        return _notify
+
+    def _make_heartbeat_notifier(self, task: Task, role: str, stage_label: str):
+        def _beat(elapsed_sec: int, last_action: str) -> None:
+            mins, secs = divmod(elapsed_sec, 60)
+            self.notifier.post(
+                role=role,
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"⏳ `{task.id}` {stage_label}仍在推进中"
+                    f"（已运行 {mins}m{secs:02d}s，最近动作：{last_action}）。可随时回复 `stop` 中止。"
+                ),
+                dedup_key=f"hb-{stage_label}-{elapsed_sec // 60}-{task.updated_at}",
+            )
+        return _beat
+
+    def _pause_for_user(self, task_id: str, stage: str, role: str, question: str) -> None:
+        task = self.store.update_task(
+            task_id,
+            status="NEEDS_USER",
+            paused_stage=stage,
+            last_question=question,
+        )
+        self.store.log_event(task_id, stage, "needs_user", question)
+        log.warning("Task %s paused at %s (NEEDS_USER): %s", task_id, stage, question[:200])
+        self.notifier.post(
+            role=role,
+            parent_message_id=task.root_message_id,
+            text=(
+                f"⏸ `{task_id}` 在 `{stage}` 阶段暂停，需要你拍板：\n\n"
+                f"{question}\n\n"
+                "请在当前话题直接回复你的决定（将从断点继续，当前 0 Token 消耗），或回复 `cancel` 终止。"
+            ),
+            dedup_key=f"pause-{stage}-{task.updated_at}",
+            mention_owner=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 1: Supervisor Plan (agy)
+    # ------------------------------------------------------------------
+    def run_plan_stage(self, task_id: str) -> Task:
+        with self._task_lock(task_id):
+            task = self.store.get_task(task_id)
+            assert task is not None
+            self.registry.clear_cancel(task_id)
+            task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
+
+            try:
+                add_dirs: list[Path] = []
+                if task.project_id and task.project_id in self.cfg.projects:
+                    mirror = ensure_clean_mirror(self.cfg, self.cfg.projects[task.project_id])
+                    add_dirs.append(mirror)
+                else:
+                    for pid in self.cfg.projects:
+                        repo_dir = self.cfg.repos_dir / pid
+                        if repo_dir.is_dir():
+                            add_dirs.append(repo_dir)
+
+                role_cfg = self.cfg.role_with_preset("supervisor", task.preset)
+                resume_sid = task.plan_session_id if role_cfg.cli == "agy" else None
+                if resume_sid:
+                    latest_note = task.user_notes[-1]["text"] if task.user_notes else ""
+                    if latest_note:
+                        prompt = (
+                            f"请结合用户最新补充/修订意见，直接基于前面已查到的代码与线上事实更新方案并输出严格 JSON：\n"
+                            f"用户补充：{latest_note}\n"
+                            f"（不要重复之前已经做过的探查，除非绝对必要。）"
+                        )
+                    else:
+                        prompt = (
+                            "刚才会话因上限暂停。请直接基于前面已经查到的所有代码和线上探查事实，"
+                            "不要重复之前的探查，直接收敛并输出最终严格 JSON Plan。"
+                        )
+                else:
+                    prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
+                                               memory_context=self.memory.compose_for("supervisor", task.project_id))
+
+                res = self.runner.run_structured(
+                    task_id=task_id,
+                    stage="plan",
+                    role_cfg=role_cfg,
+                    prompt=prompt,
+                    schema=PLAN_SCHEMA,
+                    cwd=self.cfg.data_dir,
+                    add_dirs=add_dirs,
+                    read_only=True,
+                    on_failover=self._make_failover_notifier(task, "supervisor", "plan"),
+                    resume_session_id=resume_sid,
+                    on_session_id=lambda sid: self.store.update_task(task_id, plan_session_id=sid),
+                    on_heartbeat=self._make_heartbeat_notifier(task, "supervisor", "方案分析"),
+                )
+            except CancelledError:
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+            except Exception as exc:
+                self._pause_for_user(task_id, "PLANNING", "supervisor", f"总指挥生成方案出错：{exc}")
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            plan = res.data
+            status = plan.get("status")
+            if status in ("needs_user", "blocked"):
+                q = plan.get("question") or plan.get("summary") or "总指挥需要你补充需求细节。"
+                self._pause_for_user(task_id, "PLANNING", "supervisor", q)
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            pid = str(plan.get("project_id", "")).strip()
+            if pid not in self.cfg.projects:
+                self._pause_for_user(
+                    task_id,
+                    "PLANNING",
+                    "supervisor",
+                    f"未能确定目标项目（模型返回 `{pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。",
+                )
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            task = self.store.update_task(
+                task_id,
+                project_id=pid,
+                plan_json=json.dumps(plan, ensure_ascii=False),
+                status="AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
+                last_question=None,
+            )
+            self.store.log_event(task_id, "PLANNING", "plan_ready", plan.get("title", ""), plan)
+            plan_card_full = self._format_plan_card(task, plan, res.duration_sec, res.model, res.effort)
+            try:
+                plan_dir = self.cfg.logs_dir / task_id
+                plan_dir.mkdir(parents=True, exist_ok=True)
+                (plan_dir / "plan.md").write_text(plan_card_full, encoding="utf-8")
+            except Exception:
+                log.exception("Failed to write plan.md for %s", task_id)
+            plan_card_brief = self._format_plan_card_brief(task, plan, res.duration_sec, res.model, res.effort)
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=plan_card_brief,
+                dedup_key=f"plan-{task.updated_at}",
+                mention_owner=self.cfg.pipeline.require_plan_approval,
+            )
+
+        if not self.cfg.pipeline.require_plan_approval:
+            return self.run_delivery_stages(task_id)
+        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Stages 2 -> 3 -> 4: Dev -> Audit (bounded rework) -> Release
+    # ------------------------------------------------------------------
+    def run_delivery_stages(self, task_id: str, start_stage: str = "DEVELOPING") -> Task:
+        task = self.store.get_task(task_id)
+        assert task is not None
+        assert task.project_id and task.project_id in self.cfg.projects
+        project = self.cfg.projects[task.project_id]
+
+        # Per-project lock: same project runs serially; cross-project runs in parallel
+        proj_lock = self._project_locks[project.id]
+        if not proj_lock.acquire(blocking=False):
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"⏳ `{project.id}` 当前有另一个任务正在执行，已排队等待该任务完成后自动开始...",
+                dedup_key=f"queued-{task_id}",
+            )
+            proj_lock.acquire()
+
+        try:
+            with self._task_lock(task_id):
+                return self._run_delivery_locked(task_id, project, start_stage)
+        finally:
+            proj_lock.release()
+
+    def _run_delivery_locked(self, task_id: str, project: ProjectConfig, start_stage: str) -> Task:
+        task = self.store.get_task(task_id)
+        assert task is not None
+        plan = task.plan or {}
+
+        # Prepare or reuse isolated worktree
+        wt_path: Path | None = Path(task.worktree_path) if task.worktree_path else None
+        branch = task.branch_name
+        base_sha = task.base_sha
+        if not wt_path or not wt_path.exists() or not branch or not base_sha:
+            try:
+                wt_path, branch, base_sha = create_worktree(
+                    self.cfg, project, task_id, plan.get("title", "task")
+                )
+                task = self.store.update_task(
+                    task_id,
+                    worktree_path=str(wt_path),
+                    branch_name=branch,
+                    base_sha=base_sha,
+                )
+            except Exception as exc:
+                self._pause_for_user(task_id, "DEVELOPING", "dev", f"创建隔离 worktree 失败：{exc}")
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+        stage = start_stage
+        last_dev_result: dict[str, Any] = {}
+        last_diff_text = ""
+        last_test_report_text = ""
+        last_test_passed = False
+
+        # -------- Stage 2 & 3 bounded loop (Hard Circuit Breaker #1 & #3) --------
+        while stage in ("DEVELOPING", "AUDITING"):
+            task = self.store.get_task(task_id)
+            assert task is not None
+            if task.status == "CANCELLED" or self.registry.is_cancelled(task_id):
+                return task
+
+            if stage == "DEVELOPING":
+                attempt = task.rework_count + 1
+                task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
+                dev_role = self.cfg.role_with_preset("dev", task.preset)
+                self.notifier.post(
+                    role="dev",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"🛠 `{task_id}` 开始第 {attempt} 轮开发 (`{project.id}` · "
+                        f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
+                    ),
+                    dedup_key=f"dev-start-{attempt}-{task.updated_at}",
+                )
+                try:
+                    warm_sid = _eligible_warm_dev_session(task, dev_role)
+                    if warm_sid:
+                        parts = ["继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"]
+                        if attempt > 1 and task.last_review:
+                            issues = "\n".join(f"- {i}" for i in task.last_review.get("blocking_issues", []))
+                            parts.append(f"审核打回意见（第 {attempt} 轮修复，必须逐条解决）：\n{issues}")
+                        if task.user_notes:
+                            parts.append(f"用户最新补充：{task.user_notes[-1]['text']}")
+                        dev_prompt = "\n\n".join(parts)
+                    else:
+                        dev_prompt = build_dev_prompt(
+                            project=project,
+                            plan=plan,
+                            user_notes=task.user_notes,
+                            review_feedback=task.last_review if attempt > 1 else None,
+                            attempt=attempt,
+                            memory_context=self.memory.compose_for("dev", task.project_id),
+                        )
+
+                    def _save_dev_sid(sid: str) -> None:
+                        self.store.update_task(
+                            task_id,
+                            dev_session_id=sid,
+                            dev_session_model=dev_role.model,
+                            dev_session_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        )
+
+                    dev_res = self.runner.run_structured(
+                        task_id=task_id,
+                        stage=f"dev-r{attempt}",
+                        role_cfg=dev_role,
+                        prompt=dev_prompt,
+                        schema=DEV_SCHEMA,
+                        cwd=wt_path,
+                        read_only=False,
+                        on_failover=self._make_failover_notifier(task, "dev", f"dev-r{attempt}"),
+                        resume_session_id=warm_sid,
+                        on_session_id=_save_dev_sid,
+                        on_heartbeat=self._make_heartbeat_notifier(task, "dev", f"第{attempt}轮开发"),
+                    )
+                    if dev_res.cli == "codex" and dev_res.session_id and dev_res.model == dev_role.model:
+                        _save_dev_sid(dev_res.session_id)
+                except CancelledError:
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                except Exception as exc:
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"开发执行异常：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                last_dev_result = dev_res.data
+                if last_dev_result.get("status") in ("needs_user", "blocked"):
+                    q = last_dev_result.get("question") or last_dev_result.get("summary") or "开发遇到阻塞，需要你确认。"
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", q)
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                # Commit worktree & check Hard Circuit Breaker #3 (empty / identical diff)
+                try:
+                    commit_msg = f"{task_id}: {plan.get('title', 'update')} (r{attempt})"
+                    head_sha, diff_text, diff_hash = commit_worktree_changes(
+                        self.cfg, wt_path, base_sha, commit_msg
+                    )
+                except Exception as exc:
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"提交代码失败：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                if self.cfg.pipeline.abort_on_empty_diff and not diff_hash:
+                    self._pause_for_user(
+                        task_id,
+                        "DEVELOPING",
+                        "dev",
+                        f"🛑 无进展熔断：第 {attempt} 轮开发未产生任何代码改动（diff 为空）。\n"
+                        f"开发说明：{last_dev_result.get('summary', '无')}",
+                    )
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                if self.cfg.pipeline.abort_on_identical_diff and task.last_diff_hash and diff_hash == task.last_diff_hash:
+                    self._pause_for_user(
+                        task_id,
+                        "DEVELOPING",
+                        "dev",
+                        f"🛑 重复改动熔断：第 {attempt} 轮返工产出的 diff 与上一轮完全一致（原地打转），已立刻停机止损。",
+                    )
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                # Independently run project tests (never trust model self-reports)
+                test_report = run_project_tests(self.cfg, project, wt_path)
+                last_diff_text = diff_text
+                last_test_report_text = test_report.output or test_report.summary
+                last_test_passed = test_report.passed
+
+                # Push & open/update GitHub PR
+                try:
+                    pr_body = (
+                        f"## DevFlow Task `{task_id}`\n\n"
+                        f"**需求**：{task.request_text}\n\n"
+                        f"**方案摘要**：{plan.get('summary', '')}\n\n"
+                        f"**开发摘要 (r{attempt})**：{last_dev_result.get('summary', '')}\n\n"
+                        f"**编排器独立测试**：{test_report.summary}\n"
+                    )
+                    pr_number, pr_url = push_and_upsert_pr(
+                        self.cfg, project, wt_path, branch, f"[{task_id}] {plan.get('title', 'DevFlow PR')}", pr_body
+                    )
+                except Exception as exc:
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"推送分支或创建 PR 失败：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                task = self.store.update_task(
+                    task_id,
+                    head_sha=head_sha,
+                    last_diff_hash=diff_hash,
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                )
+                self.store.log_event(
+                    task_id,
+                    "DEVELOPING",
+                    "dev_done",
+                    f"r{attempt} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
+                    {"dev": last_dev_result, "tests": test_report.summary},
+                )
+                self.notifier.post(
+                    role="dev",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"✅ 第 {attempt} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）\n"
+                        f"- 摘要：{last_dev_result.get('summary', '')}\n"
+                        f"- 实测：{test_report.summary}\n"
+                        f"- Commit：`{head_sha[:8]}`\n"
+                        f"- PR：{pr_url}\n"
+                        "移交「超严审计」独立审查。"
+                    ),
+                    dedup_key=f"dev-done-{attempt}-{head_sha[:8]}",
+                )
+                stage = "AUDITING"
+
+            if stage == "AUDITING":
+                attempt = task.rework_count + 1
+                task = self.store.update_task(task_id, status="AUDITING", paused_stage=None)
+                audit_role = self.cfg.role_with_preset("audit", task.preset)
+
+                # If resuming directly into AUDITING after restart, reconstruct diff & test report
+                if not last_diff_text and task.head_sha and base_sha:
+                    _, last_diff_text, _ = commit_worktree_changes(self.cfg, wt_path, base_sha, f"{task_id}: resume")
+                    tr = run_project_tests(self.cfg, project, wt_path)
+                    last_test_report_text = tr.output or tr.summary
+                    last_test_passed = tr.passed
+
+                try:
+                    audit_prompt = build_audit_prompt(
+                        project=project,
+                        plan=plan,
+                        dev_result=last_dev_result,
+                        diff_text=last_diff_text,
+                        test_report=last_test_report_text,
+                        attempt=attempt,
+                        memory_context=self.memory.compose_for("audit", task.project_id),
+                    )
+                    audit_res = self.runner.run_structured(
+                        task_id=task_id,
+                        stage=f"audit-r{attempt}",
+                        role_cfg=audit_role,
+                        prompt=audit_prompt,
+                        schema=AUDIT_SCHEMA,
+                        cwd=wt_path,
+                        read_only=True,
+                        on_failover=self._make_failover_notifier(task, "audit", f"audit-r{attempt}"),
+                        on_heartbeat=self._make_heartbeat_notifier(task, "audit", f"第{attempt}轮审核"),
+                    )
+                except CancelledError:
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                except Exception as exc:
+                    self._pause_for_user(task_id, "AUDITING", "audit", f"代码审查执行异常：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                audit_data = audit_res.data
+                self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
+                self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_data)
+
+                verdict = audit_data.get("status")
+                if verdict in ("needs_user", "blocked"):
+                    q = audit_data.get("question") or audit_data.get("summary") or "审查发现需你决策的问题。"
+                    self._pause_for_user(task_id, "AUDITING", "audit", q)
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                # Hard guard: never approve if independent tests failed!
+                if verdict == "approved" and not last_test_passed:
+                    verdict = "changes_requested"
+                    audit_data["status"] = "changes_requested"
+                    audit_data.setdefault("blocking_issues", []).append("编排器独立测试未通过，禁止合并。")
+
+                if verdict == "approved":
+                    notes = audit_data.get("non_blocking_notes") or []
+                    note_str = ("\n- 建议（非阻塞）：" + "；".join(notes[:3])) if notes else ""
+                    self.notifier.post(
+                        role="audit",
+                        parent_message_id=task.root_message_id,
+                        text=(
+                            f"🔍 审核通过（LGTM · `{audit_res.model}` / `{audit_res.effort}`, {audit_res.duration_sec}s）\n"
+                            f"- 结论：{audit_data.get('summary', '')}{note_str}\n"
+                            "移交「只管发布」合并并部署。"
+                        ),
+                        dedup_key=f"audit-pass-{attempt}-{(task.head_sha or '')[:8]}",
+                    )
+                    stage = "RELEASING"
+                    break
+
+                # changes_requested -> check Hard Circuit Breaker #1 (max_rework)
+                issues = audit_data.get("blocking_issues") or [audit_data.get("summary", "存在阻塞问题")]
+                issues_md = "\n".join(f"  - {i}" for i in issues)
+                if task.rework_count >= self.cfg.pipeline.max_rework:
+                    self._pause_for_user(
+                        task_id,
+                        "DEVELOPING",
+                        "audit",
+                        f"🛑 已达最大返工上限（{self.cfg.pipeline.max_rework} 轮），停止自动循环防烧 Token。\n"
+                        f"PR：{task.pr_url}\n"
+                        f"本轮审查阻塞项：\n{issues_md}",
+                    )
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                new_rework = task.rework_count + 1
+                self.store.update_task(task_id, rework_count=new_rework)
+                self.notifier.post(
+                    role="audit",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"⚠️ 第 {attempt} 轮审查打回（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
+                        f"- 摘要：{audit_data.get('summary', '')}\n"
+                        f"- 阻塞项：\n{issues_md}\n"
+                        "退回「devRyder」修复。"
+                    ),
+                    dedup_key=f"audit-reject-{attempt}-{(task.head_sha or '')[:8]}",
+                )
+                stage = "DEVELOPING"
+
+        # -------- Stage 4: Release (Terra Low + SHA-locked merge + deploy hook) --------
+        if stage == "RELEASING":
+            task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
+            assert task.head_sha and task.pr_number and task.pr_url
+            rel_role = self.cfg.role_with_preset("release", task.preset)
+            try:
+                rel_prompt = build_release_prompt(
+                    project=project,
+                    plan=plan,
+                    audit_result=task.last_review or {},
+                    head_sha=task.head_sha,
+                    pr_url=task.pr_url,
+                    test_passed=last_test_passed or (start_stage == "RELEASING"),
+                    memory_context=self.memory.compose_for("release", task.project_id),
+                )
+                rel_res = self.runner.run_structured(
+                    task_id=task_id,
+                    stage="release",
+                    role_cfg=rel_role,
+                    prompt=rel_prompt,
+                    schema=RELEASE_SCHEMA,
+                    cwd=self.cfg.repos_dir / project.id,
+                    read_only=True,
+                    on_failover=self._make_failover_notifier(task, "release", "release"),
+                )
+            except CancelledError:
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+            except Exception as exc:
+                self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            if rel_res.data.get("status") != "ok":
+                q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
+                self._pause_for_user(task_id, "RELEASING", "release", q)
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            try:
+                merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
+                deploy_summary = run_post_merge_deploy(
+                    self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
+                )
+            except Exception as exc:
+                self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            remove_worktree(self.cfg, project, wt_path)
+            task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
+            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, rel_res.data)
+            self.notifier.post(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
+                    f"- PR：{task.pr_url}\n"
+                    f"- 说明：{rel_res.data.get('release_note', '')}\n"
+                    f"- 结果：{deploy_summary}"
+                ),
+                dedup_key=f"release-done-{merged_sha[:8]}",
+            )
+            return task
+
+        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Message formatters
+    # ------------------------------------------------------------------
+    def _format_plan_card(
+        self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
+    ) -> str:
+        files = "\n".join(f"  - `{f}`" for f in (plan.get("files_to_change") or [])[:12]) or "  - （由开发按架构定位）"
+        steps = "\n".join(f"  {idx}. {s}" for idx, s in enumerate(plan.get("implementation_steps") or [], 1))
+        criteria = "\n".join(f"  - {c}" for c in (plan.get("acceptance_criteria") or []))
+        risks = plan.get("risks") or []
+        risk_block = ("\n⚠️ **风险点**：\n" + "\n".join(f"  - {r}" for r in risks)) if risks else ""
+        footer = (
+            "\n\n👉 **请确认**：在本话题回复 `go`（或 `@supervisor go`）开始自动开发→审核→合并发布；"
+            "直接回复修改意见可重出 Plan；回复 `cancel` 取消。"
+            if self.cfg.pipeline.require_plan_approval
+            else ""
+        )
+        return (
+            f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration}s）\n"
+            f"**标题**：{plan.get('title', '')}\n"
+            f"**摘要**：{plan.get('summary', '')}\n\n"
+            f"🏗 **架构说明**：{plan.get('architecture_notes', '')}\n\n"
+            f"📁 **预计改动文件**：\n{files}\n\n"
+            f"📝 **实施步骤**：\n{steps}\n\n"
+            f"🎯 **验收标准**：\n{criteria}{risk_block}{footer}"
+        )
+
+    def _format_plan_card_brief(
+        self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
+    ) -> str:
+        """Concise, high-level plan overview for Feishu (full code details live in logs/<id>/plan.md)."""
+        def _brief_item(text: str, limit: int = 85) -> str:
+            s = re.sub(r"^\s*\d+[\.\、\)]\s*", "", str(text).strip())
+            s = " ".join(s.split())
+            # Keep only the first sentence when concise enough, otherwise trim cleanly
+            for sep in ("。", "；", "; "):
+                pos = s.find(sep)
+                if 12 <= pos <= limit:
+                    return s[: pos + (1 if sep != "; " else 0)].rstrip()
+            return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+        raw_files = plan.get("files_to_change") or []
+        short_files = [Path(f).name for f in raw_files[:8]]
+        file_line = "、".join(f"`{n}`" for n in short_files) if short_files else "由开发按架构定位"
+        if len(raw_files) > 8:
+            file_line += f" 等共 {len(raw_files)} 个文件"
+
+        raw_steps = plan.get("implementation_steps") or []
+        steps_lines = [f"  {idx}. {_brief_item(s, 85)}" for idx, s in enumerate(raw_steps[:8], 1)]
+        if len(raw_steps) > 8:
+            steps_lines.append(f"  …（共 {len(raw_steps)} 步，细节见本地 plan.md）")
+        steps_block = "\n".join(steps_lines)
+
+        raw_criteria = plan.get("acceptance_criteria") or []
+        criteria_lines = [f"  - {_brief_item(c, 85)}" for c in raw_criteria[:5]]
+        if len(raw_criteria) > 5:
+            criteria_lines.append(f"  - …（共 {len(raw_criteria)} 项验收标准）")
+        criteria_block = "\n".join(criteria_lines)
+
+        raw_risks = plan.get("risks") or []
+        risk_block = ""
+        if raw_risks:
+            r_lines = [f"  - {_brief_item(r, 85)}" for r in raw_risks[:4]]
+            risk_block = "\n⚠️ **主要风险**：\n" + "\n".join(r_lines)
+
+        summary = str(plan.get("summary", "")).strip()
+        if len(summary) > 420:
+            summary = summary[:419].rstrip() + "…"
+
+        footer = (
+            "\n\n👉 **请确认**：回复 `go` 开始自动开发→审核→合并发布；直接回复意见可修订方案；回复 `cancel` 取消。"
+            if self.cfg.pipeline.require_plan_approval
+            else ""
+        )
+        return (
+            f"📋 **方案概览** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
+            f"**标题**：{plan.get('title', '')}\n"
+            f"**思路与架构**：{summary}\n\n"
+            f"📁 **涉及文件**：{file_line}\n\n"
+            f"📝 **实施要点**：\n{steps_block}\n\n"
+            f"🎯 **核心验收**：\n{criteria_block}{risk_block}\n"
+            f"📄 完整架构细节已存本地：`~/dev/devflow/logs/{task.id}/plan.md`{footer}"
+        )
+
+    def _format_task_brief(self, t: Task) -> str:
+        pr_part = f" | PR: {t.pr_url}" if t.pr_url else ""
+        q_part = f"\n  待确认：{t.last_question[:120]}" if t.status == "NEEDS_USER" and t.last_question else ""
+        return f"- `{t.id}` [{t.status}] `{t.project_id or '?'}` · {t.request_text[:50]}{pr_part}{q_part}"
+
+    def _reply_status(self, parent_message_id: str) -> None:
+        tasks = self.store.list_tasks(limit=8)
+        body = "\n".join(self._format_task_brief(t) for t in tasks) if tasks else "暂无历史任务。"
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=parent_message_id,
+            text=f"📊 **DevFlow 最近任务**\n{body}",
+            dedup_key=f"list-{parent_message_id}",
+        )
+
+    def _reply_help(self, parent_message_id: str) -> None:
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=parent_message_id,
+            text=(
+                "🤖 **DevFlow 使用指南**\n"
+                "- 提需求：群里 `@supervisor <项目名+需求>`（可加 `#heavy` 升档或 `#fast` 降档）\n"
+                "- 确认开工：在方案话题里回复 `go`（或直接写修改意见让总指挥修订 Plan）\n"
+                "- 急停任务：在任务话题里随时回复 `stop` / `cancel`\n"
+                "- 查进度：群里 `@supervisor status`"
+            ),
+            dedup_key=f"help-{parent_message_id}",
+        )

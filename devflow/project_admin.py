@@ -1,0 +1,119 @@
+"""Validated project/role configuration administration."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+import yaml
+
+from .config import AppConfig, load_config
+from .runners import build_subprocess_env
+from .git_ops import ensure_clean_mirror
+
+_PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+_REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
+_ROLES = {"supervisor", "dev", "audit", "release"}
+
+
+def _atomic_yaml(path: Path, raw: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _raw(path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError("config must be a mapping")
+    return data
+
+
+def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not _PID.fullmatch(project_id): raise ValueError("invalid project_id")
+    repo = str(payload.get("repository", ""))
+    if not _REPO.fullmatch(repo): raise ValueError("invalid repository")
+    aliases = payload.get("aliases", [project_id])
+    if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases): raise ValueError("invalid aliases")
+    commands = payload.get("test_commands", [])
+    if not isinstance(commands, list) or not all(isinstance(c, list) and all(isinstance(x, str) for x in c) for c in commands): raise ValueError("invalid test_commands")
+    deploy = payload.get("deploy", {"type": "none"})
+    if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str): raise ValueError("invalid deploy")
+    item = {"label": str(payload.get("label", project_id)), "aliases": aliases, "repository": repo,
+            "default_branch": str(payload.get("default_branch", "main")), "stack": str(payload.get("stack", "")),
+            "description": str(payload.get("description", "")), "test_commands": commands,
+            "deploy": {**deploy, "type": deploy.get("type", "none")}}
+    raw = _raw(cfg_path); raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
+    return {"id": project_id, **item}
+
+
+def delete_project(cfg_path: Path, project_id: str) -> bool:
+    raw = _raw(cfg_path); projects = raw.setdefault("projects", {})
+    if project_id not in projects: return False
+    del projects[project_id]; _atomic_yaml(cfg_path, raw); return True
+
+
+def save_role_config(cfg_path: Path, role: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if role not in _ROLES: raise ValueError("invalid role")
+    cli = str(payload.get("cli", ""))
+    if cli not in {"agy", "codex", "claude"}: raise ValueError("invalid cli")
+    item = {"cli": cli, "model": str(payload.get("model", "")), "effort": str(payload.get("effort", "medium")),
+            "timeout_sec": int(payload.get("timeout_sec", 1200)), "idle_timeout_sec": int(payload.get("idle_timeout_sec", 180)),
+            "heartbeat_sec": int(payload.get("heartbeat_sec", 180)), "fallback": payload.get("fallback", [])}
+    if not isinstance(item["fallback"], list): raise ValueError("invalid fallback")
+    if not item["model"] or item["timeout_sec"] <= 0 or item["idle_timeout_sec"] <= 0 or item["heartbeat_sec"] <= 0: raise ValueError("invalid role values")
+    for fallback in item["fallback"]:
+        if not isinstance(fallback, dict) or fallback.get("cli") not in {"agy", "codex", "claude"} or not fallback.get("model"): raise ValueError("invalid fallback")
+    raw = _raw(cfg_path); raw.setdefault("roles", {})[role] = item; _atomic_yaml(cfg_path, raw); return {"role": role, **item}
+
+
+def reload_config_into(orch, cfg_path: Path) -> AppConfig:
+    new_cfg = load_config(cfg_path)
+    orch.cfg = new_cfg
+    orch.runner.cfg = new_cfg
+    if hasattr(getattr(orch, "notifier", None), "cfg"):
+        orch.notifier.cfg = new_cfg.feishu
+        if hasattr(orch.notifier, "_bots"):
+            from .feishu import BotSender
+            orch.notifier._bots = {role: BotSender(bot) for role, bot in new_cfg.feishu.bots.items()}
+    for pid in new_cfg.projects:
+        orch._project_locks.setdefault(pid, __import__("threading").Lock())
+    if hasattr(orch, "memory"):
+        from .memory import MemoryStore
+        orch.memory = MemoryStore(new_cfg.memory_dir, new_cfg.repos_dir)
+    return new_cfg
+
+
+def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
+    value = repo_input.strip().removeprefix("https://github.com/").removeprefix("http://github.com/").rstrip("/")
+    value = value[:-4] if value.endswith(".git") else value
+    if not _REPO.fullmatch(value): raise ValueError("repository must be owner/repo")
+    data: dict[str, Any] = {}
+    try:
+        proc = subprocess.run(["gh", "repo", "view", value, "--json", "name,nameWithOwner,description,defaultBranchRef"], env=build_subprocess_env(cfg), text=True, capture_output=True, check=True, timeout=30)
+        data = json.loads(proc.stdout)
+    except Exception:
+        data = {"name": value.split("/", 1)[1], "nameWithOwner": value, "description": "", "defaultBranchRef": {"name": "main"}}
+    suggested = re.sub(r"[^a-z0-9_-]+", "-", str(data.get("name", value.split("/")[-1])).lower()).strip("-") or "project"
+    project = cfg.repos_dir / suggested
+    try:
+        project = ensure_clean_mirror(cfg, type("P", (), {"id": suggested, "repository": value, "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main")})())
+    except Exception:
+        project.mkdir(parents=True, exist_ok=True)
+    files = {p.name for p in project.iterdir()} if project.is_dir() else set()
+    tests: list[list[str]] = []; stacks: list[str] = []
+    if "go.mod" in files: stacks.append("Go"); tests.append(["go", "test", "-mod=readonly", "./..."])
+    if "Package.swift" in files: stacks.append("Swift"); tests.append(["swift", "test"])
+    if "Makefile" in files and "test:" in (project / "Makefile").read_text(errors="ignore"): tests.append(["make", "test"])
+    if "pyproject.toml" in files: stacks.append("Python"); tests.append(["pytest"])
+    if "package.json" in files:
+        stacks.append("JavaScript")
+        try:
+            if "test" in (json.loads((project / "package.json").read_text()).get("scripts") or {}): tests.append(["npm", "test"])
+        except Exception: pass
+    return {"id": suggested, "label": data.get("name", suggested), "aliases": [suggested], "repository": value,
+            "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main"), "stack": " / ".join(stacks),
+            "description": data.get("description") or "", "test_commands": tests, "deploy": {"type": "none"}}

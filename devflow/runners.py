@@ -1,0 +1,911 @@
+"""Unified, killable subprocess runners for agy, codex, and claude CLIs."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+from .config import AppConfig, RoleConfig
+
+log = logging.getLogger("devflow.runners")
+
+
+class CancelledError(RuntimeError):
+    """Raised when a running CLI subprocess is cancelled by the user."""
+
+
+class ModelCapacityError(RuntimeError):
+    """Raised when upstream reports model capacity exhaustion / rate-limit deadlock."""
+
+    def __init__(self, message: str, *, session_id: str | None = None, had_progress: bool = False) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.had_progress = had_progress
+
+
+@dataclass
+class RunResult:
+    data: dict[str, Any]
+    raw_output: str
+    duration_sec: float
+    cli: str
+    model: str
+    effort: str
+    session_id: str | None = None
+
+
+class ProcessRegistry:
+    """Tracks active subprocesses by task_id so `stop`/`cancel` can SIGKILL immediately."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._cancelled: set[str] = set()
+
+    def clear_cancel(self, task_id: str) -> None:
+        with self._lock:
+            self._cancelled.discard(task_id)
+
+    def is_cancelled(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._cancelled
+
+    def register(self, task_id: str, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if task_id in self._cancelled:
+                _kill_pg(proc)
+                raise CancelledError(f"Task {task_id} was cancelled")
+            self._procs[task_id] = proc
+
+    def unregister(self, task_id: str, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if self._procs.get(task_id) is proc:
+                self._procs.pop(task_id, None)
+
+    def cancel(self, task_id: str) -> bool:
+        with self._lock:
+            self._cancelled.add(task_id)
+            proc = self._procs.pop(task_id, None)
+        if proc is not None:
+            _kill_pg(proc)
+            return True
+        return False
+
+
+def _kill_pg(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+
+_AGY_EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
+
+
+def _resolve_agy_model(model: str, effort: str) -> tuple[str, str | None]:
+    """Handle agy models that encode effort in the model ID (e.g. claude-opus-5-5-high, gemini-4-neon-high).
+
+    Clamps unsupported effort tiers (e.g. claude-opus-5-5 maxes out at `high`, not `xhigh`).
+    """
+    eff = effort
+    if model.startswith("claude-") and eff in ("xhigh", "max"):
+        eff = "high"
+    if _AGY_EFFORT_SUFFIX.search(model):
+        return _AGY_EFFORT_SUFFIX.sub(f"-{eff}", model), None
+    if model.startswith(("gemini-4-", "gemini-3.8-", "claude-")):
+        return f"{model}-{eff}", None
+    return model, eff
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Robustly parse JSON object from CLI stdout (direct JSON or fenced block)."""
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Empty model output")
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Look for ```json ... ``` blocks (take the last valid one)
+    matches = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, flags=re.DOTALL)
+    for block in reversed(matches):
+        try:
+            parsed = json.loads(block)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    # Fallback: slice outermost braces
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(stripped[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError(f"Could not parse JSON object from output: {stripped[:400]}")
+
+
+def build_subprocess_env(cfg: AppConfig) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = cfg.env_path + ":" + env.get("PATH", "")
+    # Keep Go / Swift / Clang caches inside /tmp so Codex workspace-write sandbox can run tests cleanly
+    env.setdefault("GOCACHE", "/tmp/devflow-gocache")
+    env.setdefault("CLANG_MODULE_CACHE_PATH", "/tmp/devflow-clang-cache")
+    env.setdefault("SWIFTPM_MODULECACHE_OVERRIDE", "/tmp/devflow-swift-cache")
+    env.setdefault("XDG_CACHE_HOME", "/tmp/devflow-xdg-cache")
+    env.update(cfg.proxy.as_env())
+    return env
+
+
+class CLIRunner:
+    def __init__(self, cfg: AppConfig, registry: ProcessRegistry) -> None:
+        self.cfg = cfg
+        self.registry = registry
+
+    def run_structured(
+        self,
+        *,
+        task_id: str,
+        stage: str,
+        role_cfg: RoleConfig,
+        prompt: str,
+        schema: dict[str, Any],
+        cwd: Path,
+        add_dirs: list[Path] | None = None,
+        read_only: bool = False,
+        on_failover: Callable[[RoleConfig, RoleConfig, str], None] | None = None,
+        resume_session_id: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> RunResult:
+        candidates = [role_cfg, *role_cfg.fallback]
+        last_cap_err: Exception | None = None
+        max_consec_no_progress = 5
+        no_progress_backoffs = (10, 15, 25, 40)
+        progress_cooldown_sec = 8
+        max_total_resumes = 80
+        primary_comeback_cooldown_sec = 60
+
+        def _run_candidate(
+            idx: int,
+            candidate: RoleConfig,
+            *,
+            stage_prefix: str,
+            initial_sid: str | None,
+            record_session: bool,
+        ) -> RunResult | None:
+            nonlocal last_cap_err
+            same_model_sid: str | None = initial_sid
+            consec_no_progress = 0
+            total_resumes = 0
+            while True:
+                stage_label = stage_prefix if total_resumes == 0 else f"{stage_prefix}-r{total_resumes}"
+                run_prompt = (
+                    "刚才请求因上游瞬时满载中断，请直接从当前断点继续完成剩余工作，最后输出严格 JSON。"
+                    if (total_resumes > 0 and same_model_sid)
+                    else prompt
+                )
+                try:
+                    return self._run_once(
+                        task_id=task_id,
+                        stage=stage_label,
+                        role_cfg=candidate,
+                        prompt=run_prompt,
+                        schema=schema,
+                        cwd=cwd,
+                        add_dirs=add_dirs,
+                        read_only=read_only,
+                        resume_session_id=same_model_sid,
+                        on_session_id=on_session_id if record_session else None,
+                        on_heartbeat=on_heartbeat,
+                    )
+                except ModelCapacityError as exc:
+                    last_cap_err = exc
+                    if exc.session_id and candidate.cli == "codex":
+                        same_model_sid = exc.session_id
+                    if exc.had_progress:
+                        consec_no_progress = 0
+                        wait_sec = progress_cooldown_sec
+                    else:
+                        consec_no_progress += 1
+                        wait_sec = no_progress_backoffs[min(consec_no_progress - 1, len(no_progress_backoffs) - 1)]
+
+                    # Retry SAME model after stepped cooldown (using `codex exec resume` to keep context & KV cache)
+                    if (
+                        candidate.cli == "codex"
+                        and same_model_sid
+                        and consec_no_progress < max_consec_no_progress
+                        and total_resumes < max_total_resumes
+                    ):
+                        total_resumes += 1
+                        log.warning(
+                            "Transient capacity hit on %s/%s (progress=%s, consec_miss=%d/%d, resume=%d/%d); "
+                            "cooling down %ss and resuming session %s",
+                            candidate.cli, candidate.model, exc.had_progress,
+                            consec_no_progress, max_consec_no_progress,
+                            total_resumes, max_total_resumes, wait_sec, same_model_sid,
+                        )
+                        if self.registry.is_cancelled(task_id):
+                            raise CancelledError(f"Task {task_id} cancelled during cooldown")
+                        time.sleep(wait_sec)
+                        if self.registry.is_cancelled(task_id):
+                            raise CancelledError(f"Task {task_id} cancelled during cooldown")
+                        continue
+                    return None
+                except RuntimeError as exc:
+                    msg_l = str(exc).lower()
+                    if (
+                        same_model_sid
+                        and candidate.cli == "codex"
+                        and ("thread/resume" in msg_l or "already has an active writer" in msg_l)
+                    ):
+                        log.warning(
+                            "Codex resume failed for session %s (%s); falling back to a fresh session on %s/%s",
+                            same_model_sid, exc, candidate.cli, candidate.model,
+                        )
+                        same_model_sid = None
+                        continue
+                    raise
+
+        for idx, candidate in enumerate(candidates):
+            stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
+            res = _run_candidate(
+                idx,
+                candidate,
+                stage_prefix=stage_prefix,
+                initial_sid=resume_session_id if idx == 0 else None,
+                record_session=(idx == 0),
+            )
+            if res is not None:
+                return res
+
+            if idx + 1 < len(candidates):
+                nxt = candidates[idx + 1]
+                log.warning(
+                    "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
+                    candidate.cli, candidate.model, last_cap_err, nxt.cli, nxt.model, nxt.effort,
+                )
+                if on_failover is not None:
+                    try:
+                        on_failover(candidate, nxt, str(last_cap_err))
+                    except Exception:
+                        log.exception("on_failover callback failed")
+                continue
+
+        # If all codex candidates hit capacity, cool down once and give the top preferred model one comeback pass
+        if role_cfg.cli == "codex" and len(candidates) > 1:
+            primary = candidates[0]
+            log.warning(
+                "All %d codex candidates hit capacity; cooling down %ss before one comeback pass on primary %s/%s (%s)",
+                len(candidates), primary_comeback_cooldown_sec, primary.cli, primary.model, primary.effort,
+            )
+            if self.registry.is_cancelled(task_id):
+                raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
+            time.sleep(primary_comeback_cooldown_sec)
+            if self.registry.is_cancelled(task_id):
+                raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
+            if on_failover is not None:
+                try:
+                    on_failover(
+                        candidates[-1],
+                        primary,
+                        f"所有备选模型均遇满载，冷却 {primary_comeback_cooldown_sec}s 后回到首选模型再试一轮",
+                    )
+                except Exception:
+                    log.exception("on_failover callback failed")
+            res = _run_candidate(
+                0,
+                primary,
+                stage_prefix=f"{stage}-comeback",
+                initial_sid=None,
+                record_session=True,
+            )
+            if res is not None:
+                return res
+
+        assert last_cap_err is not None
+        raise last_cap_err
+
+    def _run_once(
+        self,
+        *,
+        task_id: str,
+        stage: str,
+        role_cfg: RoleConfig,
+        prompt: str,
+        schema: dict[str, Any],
+        cwd: Path,
+        add_dirs: list[Path] | None = None,
+        read_only: bool = False,
+        resume_session_id: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> RunResult:
+        if self.registry.is_cancelled(task_id):
+            raise CancelledError(f"Task {task_id} cancelled before {stage}")
+
+        env = build_subprocess_env(self.cfg)
+        started = time.monotonic()
+        task_log_dir = self.cfg.logs_dir / task_id
+        task_log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%H%M%S")
+        live_log = task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.live.log"
+        log.info(
+            "Starting %s stage=%s cli=%s model=%s effort=%s idle=%ss max=%ss resume=%s log=%s",
+            task_id, stage, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            role_cfg.idle_timeout_sec, role_cfg.timeout_sec, resume_session_id or "-", live_log,
+        )
+
+        session_id: str | None = resume_session_id
+        with tempfile.TemporaryDirectory(prefix=f"devflow-{task_id}-{stage}-") as tmp:
+            tmp_dir = Path(tmp)
+            schema_file = tmp_dir / "schema.json"
+            schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            out_file = tmp_dir / "last_message.json"
+
+            if role_cfg.cli == "agy":
+                raw, data, session_id = self._run_agy(
+                    task_id=task_id,
+                    role_cfg=role_cfg,
+                    prompt=prompt,
+                    schema_file=schema_file,
+                    cwd=cwd,
+                    add_dirs=add_dirs or [],
+                    read_only=read_only,
+                    env=env,
+                    live_log=live_log,
+                    resume_session_id=resume_session_id,
+                    on_session_id=on_session_id,
+                    on_heartbeat=on_heartbeat,
+                )
+            elif role_cfg.cli == "codex":
+                raw, data, session_id = self._run_codex(
+                    task_id=task_id,
+                    role_cfg=role_cfg,
+                    prompt=prompt,
+                    schema_file=schema_file,
+                    out_file=out_file,
+                    cwd=cwd,
+                    read_only=read_only,
+                    env=env,
+                    live_log=live_log,
+                    resume_session_id=resume_session_id,
+                    on_session_id=on_session_id,
+                    on_heartbeat=on_heartbeat,
+                )
+            elif role_cfg.cli == "claude":
+                raw, data = self._run_claude(
+                    task_id=task_id,
+                    role_cfg=role_cfg,
+                    prompt=prompt,
+                    schema_file=schema_file,
+                    cwd=cwd,
+                    add_dirs=add_dirs or [],
+                    read_only=read_only,
+                    env=env,
+                    live_log=live_log,
+                    on_heartbeat=on_heartbeat,
+                )
+            else:
+                raise ValueError(f"Unsupported CLI backend: {role_cfg.cli}")
+
+        duration = round(time.monotonic() - started, 1)
+        log.info("Finished %s stage=%s cli=%s in %.1fs", task_id, stage, role_cfg.cli, duration)
+        (task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return RunResult(
+            data=data,
+            raw_output=raw,
+            duration_sec=duration,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id=session_id,
+        )
+
+    def _exec(
+        self,
+        *,
+        task_id: str,
+        argv: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        timeout_sec: int,
+        idle_timeout_sec: int,
+        heartbeat_sec: int,
+        live_log: Path,
+        stdin_text: str | None = None,
+        on_line: Callable[[str, str], str | None] | None = None,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        self.registry.register(task_id, proc)
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        write_lock = threading.Lock()
+        capacity_event = threading.Event()
+        capacity_msg_box: list[str] = []
+        capacity_markers = (
+            "selected model is at capacity",
+            "model_capacity_exhausted",
+            "usage_limit_reached",
+            "429 too many requests",
+            "exceeded retry limit",
+        )
+        fatal_error_markers = (
+            "is not supported when using codex",
+            "invalid_api_key",
+            "authentication",
+            "401 unauthorized",
+            "403 forbidden",
+        )
+        started = time.monotonic()
+        activity_state: dict[str, Any] = {
+            "last_at": started,
+            "label": "初始化中",
+            "events": 0,
+            "had_progress": False,
+        }
+
+        log_fp = live_log.open("w", encoding="utf-8", buffering=1)
+
+        def _pump(stream, sink: list[str], tag: str) -> None:
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    sink.append(line)
+                    lower = line.lower()
+                    is_sse_err = (
+                        "event.kind=response.completed" in lower
+                        and "error.message=" in lower
+                        and not any(f in lower for f in fatal_error_markers)
+                    )
+                    is_cap = is_sse_err or any(m in lower for m in capacity_markers)
+                    if is_cap:
+                        capacity_msg_box.append(line.strip()[:220])
+                        capacity_event.set()
+                    else:
+                        made_progress = False
+                        # Clear transient capacity flag if the CLI recovered and produced a real turn/tool event
+                        # Ignore the 2-token startup websocket warmup event (output_token_count=0)
+                        if "tool_call_received" in line or (
+                            "response.completed" in line
+                            and "error.message=" not in line
+                            and "output_token_count=0" not in line
+                        ):
+                            capacity_event.clear()
+                            made_progress = True
+                        label: str | None = None
+                        if on_line is not None:
+                            try:
+                                label = on_line(tag, line)
+                            except Exception:
+                                label = None
+                        elif "tool_call_received" in line or "tool_name=" in line:
+                            m = re.search(r'tool_name="?([a-zA-Z0-9_.-]+)"?', line)
+                            if m:
+                                label = f"调用工具 {m.group(1)}"
+                        elif "response.completed" in line:
+                            label = "模型完成一轮响应"
+                        with write_lock:
+                            activity_state["last_at"] = time.monotonic()
+                            activity_state["events"] += 1
+                            if made_progress:
+                                activity_state["had_progress"] = True
+                            if label:
+                                activity_state["label"] = label
+                    with write_lock:
+                        log_fp.write(f"[{time.strftime('%H:%M:%S')} {tag}] {line}")
+                        log_fp.flush()
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, "OUT"), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "ERR"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        try:
+            if stdin_text is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_text)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            deadline = started + timeout_sec
+            next_hb = started + heartbeat_sec if heartbeat_sec > 0 else float("inf")
+            cap_grace_deadline: float | None = None
+            rc: int | None = None
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                now = time.monotonic()
+                if capacity_event.is_set():
+                    if cap_grace_deadline is None:
+                        # codex-cli 0.172.0 deadlocks on capacity errors without retrying; abort in 3s so outer cooldown+resume can recover quickly!
+                        cap_grace_deadline = now + 3.0
+                    elif now >= cap_grace_deadline:
+                        _kill_pg(proc)
+                        t_out.join(timeout=2)
+                        t_err.join(timeout=2)
+                        hint = capacity_msg_box[-1] if capacity_msg_box else "model at capacity"
+                        with write_lock:
+                            had_prog = bool(activity_state["had_progress"])
+                        raise ModelCapacityError(
+                            f"{argv[0]} 模型满载卡死（{hint}），已快速熔断。日志：`{live_log}`",
+                            had_progress=had_prog,
+                        )
+                else:
+                    cap_grace_deadline = None
+                with write_lock:
+                    idle_for = now - activity_state["last_at"]
+                    last_label = str(activity_state["label"])
+                if idle_timeout_sec > 0 and idle_for >= idle_timeout_sec:
+                    _kill_pg(proc)
+                    t_out.join(timeout=2)
+                    t_err.join(timeout=2)
+                    raise TimeoutError(
+                        f"{argv[0]} 连续 {int(idle_for)}s 无任何新进展（判定卡死，最后动作：{last_label}），"
+                        f"已强停止损。实时日志：`{live_log}`"
+                    )
+                if now >= deadline:
+                    _kill_pg(proc)
+                    t_out.join(timeout=2)
+                    t_err.join(timeout=2)
+                    raise TimeoutError(
+                        f"{argv[0]} 仍在运行但达到总时长上限（{timeout_sec}s，最后动作：{last_label}）。"
+                        f"已保留实时日志：`{live_log}`"
+                    )
+                if on_heartbeat is not None and now >= next_hb:
+                    try:
+                        on_heartbeat(int(now - started), last_label)
+                    except Exception:
+                        log.exception("on_heartbeat callback failed")
+                    next_hb = now + heartbeat_sec
+                time.sleep(0.5)
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            if self.registry.is_cancelled(task_id):
+                raise CancelledError(f"Task {task_id} cancelled")
+            return rc, "".join(stdout_chunks), "".join(stderr_chunks)
+        finally:
+            self.registry.unregister(task_id, proc)
+            try:
+                log_fp.close()
+            except OSError:
+                pass
+
+    def _run_agy(
+        self,
+        *,
+        task_id: str,
+        role_cfg: RoleConfig,
+        prompt: str,
+        schema_file: Path,
+        cwd: Path,
+        add_dirs: list[Path],
+        read_only: bool,
+        env: dict[str, str],
+        live_log: Path,
+        resume_session_id: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> tuple[str, dict[str, Any], str | None]:
+        resolved_model, effort_flag = _resolve_agy_model(role_cfg.model, role_cfg.effort)
+        argv = [
+            "agy",
+            "--model", resolved_model,
+            "--output-format", "stream-json",
+            "--json-schema", str(schema_file),
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ]
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+        if effort_flag:
+            argv.extend(["--effort", effort_flag])
+        for d in add_dirs:
+            if d.is_dir():
+                argv.extend(["--add-dir", str(d)])
+        argv.append(f"-p={prompt}")
+
+        captured_sid: list[str] = [resume_session_id] if resume_session_id else []
+        final_result_box: list[dict[str, Any]] = []
+
+        def _on_agy_line(tag: str, line: str) -> str | None:
+            if tag != "OUT":
+                return None
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                return None
+            try:
+                ev = json.loads(stripped)
+            except json.JSONDecodeError:
+                return None
+            ev_type = ev.get("event")
+            if ev_type == "init":
+                cid = ev.get("conversation_id")
+                if cid and (not captured_sid or captured_sid[0] != cid):
+                    captured_sid[:] = [str(cid)]
+                    if on_session_id is not None:
+                        on_session_id(str(cid))
+                return "会话已建立"
+            if ev_type == "step_update":
+                su = ev.get("step_update") or {}
+                cid = su.get("conversation_id")
+                if cid and not captured_sid:
+                    captured_sid[:] = [str(cid)]
+                    if on_session_id is not None:
+                        on_session_id(str(cid))
+                idx = su.get("step_index", "?")
+                stype = su.get("step_type", "")
+                tname = su.get("tool_name")
+                state = su.get("state", "")
+                return f"step {idx} · {tname or stype} ({state})"
+            if ev_type == "result":
+                res_obj = ev.get("result") or {}
+                if isinstance(res_obj, dict):
+                    final_result_box.append(res_obj)
+                    cid = res_obj.get("conversation_id")
+                    if cid and not captured_sid:
+                        captured_sid[:] = [str(cid)]
+                        if on_session_id is not None:
+                            on_session_id(str(cid))
+                return "输出最终结果"
+            return None
+
+        rc, stdout, stderr = self._exec(
+            task_id=task_id,
+            argv=argv,
+            cwd=cwd,
+            env=env,
+            timeout_sec=role_cfg.timeout_sec,
+            idle_timeout_sec=role_cfg.idle_timeout_sec,
+            heartbeat_sec=role_cfg.heartbeat_sec,
+            live_log=live_log,
+            on_line=_on_agy_line,
+            on_heartbeat=on_heartbeat,
+        )
+        combined = stdout + ("\n--- STDERR ---\n" + stderr if stderr else "")
+        cap_err_words = (
+            "capacity",
+            "quota",
+            "resource_exhausted",
+            "rate limit",
+            "overloaded",
+            "too many requests",
+            "429",
+        )
+        if rc != 0:
+            err_tail = (stderr or stdout)[-500:]
+            if any(w in err_tail.lower() for w in cap_err_words):
+                raise ModelCapacityError(f"agy 配额/容量不足（{role_cfg.model}）：{err_tail}")
+            raise RuntimeError(f"agy 退出码 {rc}（日志 `{live_log}`）: {err_tail}")
+
+        envelope = final_result_box[-1] if final_result_box else _extract_json_object(stdout)
+        if envelope.get("status") == "ERROR":
+            err_msg = str(envelope.get("error") or combined[-500:])
+            if any(w in err_msg.lower() for w in cap_err_words):
+                raise ModelCapacityError(f"agy 配额/容量不足（{role_cfg.model}）：{err_msg}")
+            raise RuntimeError(f"agy 返回错误: {err_msg}")
+        if isinstance(envelope.get("structured_output"), dict):
+            data = envelope["structured_output"]
+        elif "response" in envelope and isinstance(envelope["response"], str):
+            data = _extract_json_object(envelope["response"])
+        elif "response" in envelope and isinstance(envelope["response"], dict):
+            data = envelope["response"]
+        else:
+            data = envelope
+        return combined, data, (captured_sid[0] if captured_sid else None)
+
+    def _run_codex(
+        self,
+        *,
+        task_id: str,
+        role_cfg: RoleConfig,
+        prompt: str,
+        schema_file: Path,
+        out_file: Path,
+        cwd: Path,
+        read_only: bool,
+        env: dict[str, str],
+        live_log: Path,
+        resume_session_id: str | None = None,
+        on_session_id: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> tuple[str, dict[str, Any], str | None]:
+        prompt_arg = prompt
+        if len(prompt.encode("utf-8")) > 200_000:
+            prompt_file = out_file.with_name("prompt.md")
+            prompt_file.write_text(prompt, encoding="utf-8")
+            prompt_arg = f"Read the full instructions from `{prompt_file}` and follow them strictly."
+
+        sandbox_mode = "read-only" if read_only else "workspace-write"
+        if resume_session_id:
+            argv = [
+                "codex", "exec", "resume",
+                "--ignore-user-config",
+                "-c", 'service_tier="priority"',
+                "-c", f'sandbox_mode="{sandbox_mode}"',
+                *([] if read_only else ["-c", "sandbox_workspace_write.network_access=true"]),
+                "-m", role_cfg.model,
+                "-c", f"model_reasoning_effort={role_cfg.effort}",
+                "--output-schema", str(schema_file),
+                "-o", str(out_file),
+                "--skip-git-repo-check",
+                resume_session_id,
+                prompt_arg,
+            ]
+        else:
+            argv = [
+                "codex", "exec",
+                "--ignore-user-config",
+                "-c", 'service_tier="priority"',
+                "-m", role_cfg.model,
+                "-c", f"model_reasoning_effort={role_cfg.effort}",
+                "-s", sandbox_mode,
+                *([] if read_only else ["-c", "sandbox_workspace_write.network_access=true"]),
+                "-C", str(cwd),
+                "--output-schema", str(schema_file),
+                "-o", str(out_file),
+                "--skip-git-repo-check",
+                prompt_arg,
+            ]
+
+        captured_sid: list[str] = [resume_session_id] if resume_session_id else []
+        sid_re = re.compile(r"(?:session id:\s*|conversation\.id=)([0-9a-f-]{36})", re.IGNORECASE)
+
+        def _on_codex_line(_tag: str, line: str) -> str | None:
+            if not captured_sid:
+                m_sid = sid_re.search(line)
+                if m_sid:
+                    sid = m_sid.group(1)
+                    captured_sid.append(sid)
+                    if on_session_id is not None:
+                        try:
+                            on_session_id(sid)
+                        except Exception:
+                            log.exception("on_session_id callback failed")
+            if "tool_call_received" in line or "tool_name=" in line:
+                m = re.search(r'tool_name="?([a-zA-Z0-9_.-]+)"?', line)
+                if m:
+                    return f"调用工具 {m.group(1)}"
+            if "response.completed" in line and "error.message=" not in line:
+                return "模型完成一轮响应"
+            return None
+
+        codex_env = dict(env, RUST_LOG="codex_otel=info")
+        try:
+            rc, stdout, stderr = self._exec(
+                task_id=task_id,
+                argv=argv,
+                cwd=cwd,
+                env=codex_env,
+                timeout_sec=role_cfg.timeout_sec,
+                idle_timeout_sec=role_cfg.idle_timeout_sec,
+                heartbeat_sec=role_cfg.heartbeat_sec,
+                live_log=live_log,
+                stdin_text=None,
+                on_line=_on_codex_line,
+                on_heartbeat=on_heartbeat,
+            )
+        except ModelCapacityError as exc:
+            if not exc.session_id and captured_sid:
+                exc.session_id = captured_sid[0]
+            raise
+
+        combined = stdout + ("\n--- STDERR ---\n" + stderr if stderr else "")
+        if rc != 0:
+            raise RuntimeError(f"codex 退出码 {rc}（日志 `{live_log}`）: {(stderr or stdout)[-500:]}")
+        if out_file.is_file() and out_file.read_text(encoding="utf-8").strip():
+            data = _extract_json_object(out_file.read_text(encoding="utf-8"))
+        else:
+            data = _extract_json_object(stdout)
+        return combined, data, (captured_sid[0] if captured_sid else None)
+
+    def _run_claude(
+        self,
+        *,
+        task_id: str,
+        role_cfg: RoleConfig,
+        prompt: str,
+        schema_file: Path,
+        cwd: Path,
+        add_dirs: list[Path],
+        read_only: bool,
+        env: dict[str, str],
+        live_log: Path,
+        on_heartbeat: Callable[[int, str], None] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Pluggable Claude Code CLI backend (ready when `claude` CLI is installed)."""
+        argv = [
+            "claude",
+            "-p", prompt,
+            "--model", role_cfg.model,
+            "--effort", role_cfg.effort,
+            "--output-format", "json",
+            "--json-schema", schema_file.read_text(encoding="utf-8"),
+        ]
+        if read_only:
+            argv.extend(["--permission-mode", "plan"])
+        else:
+            argv.append("--dangerously-skip-permissions")
+        for d in add_dirs:
+            if d.is_dir():
+                argv.extend(["--add-dir", str(d)])
+
+        rc, stdout, stderr = self._exec(
+            task_id=task_id,
+            argv=argv,
+            cwd=cwd,
+            env=env,
+            timeout_sec=role_cfg.timeout_sec,
+            idle_timeout_sec=role_cfg.idle_timeout_sec,
+            heartbeat_sec=role_cfg.heartbeat_sec,
+            live_log=live_log,
+            on_heartbeat=on_heartbeat,
+        )
+        combined = stdout + ("\n--- STDERR ---\n" + stderr if stderr else "")
+        if rc != 0:
+            raise RuntimeError(f"claude 退出码 {rc}（日志 `{live_log}`）: {(stderr or stdout)[-500:]}")
+        envelope = _extract_json_object(stdout)
+        if isinstance(envelope.get("structured_output"), dict):
+            data = envelope["structured_output"]
+        elif isinstance(envelope.get("result"), str):
+            data = _extract_json_object(envelope["result"])
+        else:
+            data = envelope
+        return combined, data
+
+    def _save_transcript(
+        self,
+        task_id: str,
+        stage: str,
+        role_cfg: RoleConfig,
+        raw: str,
+        data: dict[str, Any],
+    ) -> None:
+        task_log_dir = self.cfg.logs_dir / task_id
+        task_log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%H%M%S")
+        (task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        (task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.log").write_text(
+            raw,
+            encoding="utf-8",
+        )
