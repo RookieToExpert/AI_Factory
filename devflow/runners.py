@@ -753,14 +753,13 @@ class CLIRunner:
             prompt_file.write_text(prompt, encoding="utf-8")
             prompt_arg = f"Read the full instructions from `{prompt_file}` and follow them strictly."
 
-        sandbox_mode = "read-only" if read_only else "workspace-write"
+        sandbox_mode = "read-only" if read_only else "danger-full-access"
         if resume_session_id:
             argv = [
                 "codex", "exec", "resume",
                 "--ignore-user-config",
                 "-c", 'service_tier="priority"',
                 "-c", f'sandbox_mode="{sandbox_mode}"',
-                *([] if read_only else ["-c", "sandbox_workspace_write.network_access=true"]),
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
                 "--output-schema", str(schema_file),
@@ -777,7 +776,6 @@ class CLIRunner:
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
                 "-s", sandbox_mode,
-                *([] if read_only else ["-c", "sandbox_workspace_write.network_access=true"]),
                 "-C", str(cwd),
                 "--output-schema", str(schema_file),
                 "-o", str(out_file),
