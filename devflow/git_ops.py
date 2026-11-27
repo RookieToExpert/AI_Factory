@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 
 from .config import AppConfig, ProjectConfig
 from .runners import build_subprocess_env
@@ -96,7 +97,93 @@ def create_worktree(cfg: AppConfig, project: ProjectConfig, task_id: str, slug: 
         env=env,
         timeout=60,
     )
+    try:
+        bootstrap_worktree(cfg, project, wt_path)
+    except Exception:
+        remove_worktree(cfg, project, wt_path)
+        raise
     return wt_path, branch, base_sha
+
+
+def bootstrap_worktree(cfg: AppConfig, project: ProjectConfig, wt_path: Path) -> list[str]:
+    """Initialize a newly-created worktree from declarative project settings."""
+    root = wt_path.resolve()
+    logs: list[str] = []
+    env = build_subprocess_env(cfg)
+    exclude_targets: list[str] = []
+    for link in project.shared_links:
+        source = str(link.get("source", ""))
+        target = str(link.get("target", ""))
+        target_path = Path(target)
+        if not target.strip() or target_path.is_absolute():
+            raise ValueError(f"shared link target must be a non-empty relative path: {target!r}")
+        destination = root / target_path
+        resolved_destination = destination.resolve()
+        try:
+            relative_target = resolved_destination.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"shared link target escapes worktree: {target!r}") from exc
+        if resolved_destination == root:
+            raise ValueError(f"shared link target must be inside worktree: {target!r}")
+        normalized_target = relative_target.as_posix()
+        src = Path(source).expanduser().resolve()
+        if not src.exists():
+            logs.append(f"⏭ 跳过共享软链 {normalized_target}（源不存在: {src}）")
+            continue
+        if destination.exists() or destination.is_symlink():
+            logs.append(f"⏭ 跳过共享软链 {normalized_target}（目标已存在）")
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(src)
+        exclude_targets.append(normalized_target)
+        logs.append(f"🔗 创建共享软链 {normalized_target} -> {src}")
+
+    if exclude_targets and (root / ".git").exists():
+        try:
+            exclude_path = Path(_run(
+                ["git", "rev-parse", "--git-path", "info/exclude"],
+                cwd=root,
+                env=env,
+                timeout=30,
+            ).stdout.strip())
+            if not exclude_path.is_absolute():
+                exclude_path = (root / exclude_path).resolve()
+            existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+            existing_targets = {line.strip().lstrip("/") for line in existing.splitlines() if line.strip() and not line.lstrip().startswith("#")}
+            additions = [target for target in exclude_targets if target not in existing_targets]
+            if additions:
+                exclude_path.parent.mkdir(parents=True, exist_ok=True)
+                with exclude_path.open("a", encoding="utf-8") as fh:
+                    for target in additions:
+                        fh.write(f"{target}\n")
+                logs.append(f"📝 已写入 Git info/exclude: {', '.join(additions)}")
+        except Exception as exc:
+            logs.append(f"⚠️ 写入 Git info/exclude 失败: {exc}")
+
+    for cmd in project.setup_commands:
+        cmd_list = [str(part) for part in cmd]
+        _run(cmd_list, cwd=root, env=env, timeout=300, check=True)
+        logs.append(f"✅ 初始化命令完成: {' '.join(cmd_list)}")
+    return logs
+
+
+def verify_project_baseline(cfg: AppConfig, project: ProjectConfig) -> TestReport:
+    """Run bootstrap and configured tests in a disposable detached worktree."""
+    repo_dir = ensure_clean_mirror(cfg, project)
+    env = build_subprocess_env(cfg)
+    base_sha = _run(["git", "rev-parse", f"origin/{project.default_branch}"], cwd=repo_dir, env=env).stdout.strip()
+    cfg.worktrees_dir.mkdir(parents=True, exist_ok=True)
+    safe_project_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", project.id).strip("-") or "project"
+    wt_path = cfg.worktrees_dir / f"_preflight-{safe_project_id}-{uuid.uuid4().hex[:8]}"
+    try:
+        _run(["git", "worktree", "add", "--detach", str(wt_path), base_sha], cwd=repo_dir, env=env, timeout=60)
+        try:
+            bootstrap_worktree(cfg, project, wt_path)
+        except Exception as exc:
+            return TestReport(passed=False, summary=f"❌ 工作区初始化失败: {exc}", output=str(exc))
+        return run_project_tests(cfg, project, wt_path)
+    finally:
+        remove_worktree(cfg, project, wt_path)
 
 
 def remove_worktree(cfg: AppConfig, project: ProjectConfig, wt_path: Path | None) -> None:
@@ -104,9 +191,17 @@ def remove_worktree(cfg: AppConfig, project: ProjectConfig, wt_path: Path | None
         return
     env = build_subprocess_env(cfg)
     repo_dir = cfg.repos_dir / project.id
-    if (repo_dir / ".git").exists():
-        _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo_dir, env=env, check=False)
-        _run(["git", "worktree", "prune"], cwd=repo_dir, env=env, check=False)
+    git_cwd = repo_dir
+    if not ((repo_dir / ".git").exists() or (repo_dir / "HEAD").exists()) and wt_path.exists():
+        common_dir = _run(["git", "rev-parse", "--git-common-dir"], cwd=wt_path, env=env, check=False).stdout.strip()
+        if common_dir:
+            common_path = Path(common_dir)
+            if not common_path.is_absolute():
+                common_path = (wt_path / common_path).resolve()
+            git_cwd = common_path.parent if common_path.name == ".git" else common_path
+    if git_cwd != repo_dir or (repo_dir / ".git").exists() or (repo_dir / "HEAD").exists():
+        _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=git_cwd, env=env, check=False)
+        _run(["git", "worktree", "prune"], cwd=git_cwd, env=env, check=False)
     shutil.rmtree(wt_path, ignore_errors=True)
 
 

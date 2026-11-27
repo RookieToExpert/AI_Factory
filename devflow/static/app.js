@@ -561,10 +561,13 @@ async function renderProjects(container) {
           <div class="small"><strong>技术栈：</strong>${esc(p.stack || "-")}</div>
           <div class="small"><strong>别名：</strong>${esc((p.aliases || []).join(", ") || "-")}</div>
           <div class="small"><strong>测试：</strong><code>${esc((p.test_commands || []).map((c) => c.join(" ")).join(" && ") || "未配置")}</code></div>
+          ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
+          ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
           <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
           <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           <div class="card-actions">
             <button class="btn btn-sm" data-sync="${esc(p.id)}">↻ 同步镜像</button>
+            <button class="btn btn-sm" data-test-check="${esc(p.id)}">🧪 预检测试</button>
             <button class="btn btn-sm" data-edit="${esc(p.id)}">✎ 编辑</button>
             <button class="btn btn-sm btn-danger" data-del="${esc(p.id)}">删除</button>
           </div>
@@ -585,6 +588,27 @@ async function renderProjects(container) {
         toast("同步失败：" + err.message);
       } finally {
         btn.disabled = false;
+      }
+    };
+  });
+  $$("[data-test-check]").forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.dataset.testCheck;
+      btn.disabled = true;
+      const original = btn.textContent;
+      btn.textContent = "预检中…";
+      try {
+        const result = await api(`/api/projects/${encodeURIComponent(pid)}/test-check`, { method: "POST" });
+        openModal(`${result.passed ? "✅" : "❌"} ${pid} 预检结果`, `
+          <div class="badge ${result.passed ? "badge-ok" : "badge-danger"}">${result.passed ? "通过" : "失败"}</div>
+          <p>${esc(result.summary || "")}</p>
+          <pre class="plan-box" style="max-height:55vh;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px">${esc(result.output || "（无输出）")}</pre>
+        `);
+      } catch (err) {
+        openModal(`❌ ${pid} 预检失败`, `<div class="error-text">${esc(err.message)}</div>`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
       }
     };
   });
@@ -610,7 +634,7 @@ async function renderProjects(container) {
 
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
-  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], deploy: { type: "none" } };
+  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], deploy: { type: "none" } };
   openModal(isEdit ? `编辑项目：${p.id}` : "添加新项目（支持自动探测）", `
     <form id="proj-form">
       <div class="field">
@@ -632,6 +656,8 @@ function openProjectModal(proj) {
       <div class="field"><label>技术栈</label><input name="stack" value="${esc(p.stack || "")}"></div>
       <div class="field"><label>项目说明</label><input name="description" value="${esc(p.description || "")}"></div>
       <div class="field"><label>测试命令（每行一条，空格分隔参数）</label><textarea name="test_commands" rows="3">${esc((p.test_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
+      <div class="field"><label>初始化命令（setup_commands，每行一条，空格分隔参数）</label><textarea name="setup_commands" rows="3">${esc((p.setup_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
+      <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>发布配置（JSON）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
       <div class="toolbar-group" style="justify-content:flex-end">
         <button type="button" class="btn" id="proj-cancel">取消</button>
@@ -657,6 +683,8 @@ function openProjectModal(proj) {
         if (res.stack) form.stack.value = res.stack;
         if (res.description) form.description.value = res.description;
         if (res.test_commands) form.test_commands.value = res.test_commands.map((c) => c.join(" ")).join("\n");
+        if (res.setup_commands) form.setup_commands.value = res.setup_commands.map((c) => c.join(" ")).join("\n");
+        if (res.shared_links) form.shared_links.value = JSON.stringify(res.shared_links, null, 2);
         toast("探测完成，请核对后保存");
       } catch (err) {
         toast("探测失败：" + err.message);
@@ -669,6 +697,8 @@ function openProjectModal(proj) {
       e.preventDefault();
       try {
         const testCommands = form.test_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
+        const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
+        const sharedLinks = JSON.parse(form.shared_links.value || "[]");
         const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
         const payload = {
           id: form.id.value.trim(),
@@ -680,6 +710,8 @@ function openProjectModal(proj) {
           stack: form.stack.value.trim(),
           description: form.description.value.trim(),
           test_commands: testCommands,
+          setup_commands: setupCommands,
+          shared_links: sharedLinks,
           deploy,
         };
         if (isEdit) {

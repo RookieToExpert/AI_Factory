@@ -40,14 +40,48 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases): raise ValueError("invalid aliases")
     commands = payload.get("test_commands", [])
     if not isinstance(commands, list) or not all(isinstance(c, list) and all(isinstance(x, str) for x in c) for c in commands): raise ValueError("invalid test_commands")
+    setup_commands = payload.get("setup_commands", [])
+    if not isinstance(setup_commands, list) or not all(
+        isinstance(c, list) and all(isinstance(x, str) for x in c) for c in setup_commands
+    ):
+        raise ValueError("invalid setup_commands")
+    shared_links = payload.get("shared_links", [])
+    if not isinstance(shared_links, list):
+        raise ValueError("invalid shared_links")
+    normalized_links: list[dict[str, str]] = []
+    for link in shared_links:
+        if not isinstance(link, dict) or not isinstance(link.get("source"), str) or not link.get("source", "").strip():
+            raise ValueError("invalid shared_links")
+        target = link.get("target")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("invalid shared_links target")
+        target_path = Path(target)
+        if not target_path.parts or target_path.is_absolute() or ".." in target_path.parts:
+            raise ValueError("shared_links target must be a safe relative path")
+        normalized_links.append({"source": link["source"], "target": target})
     deploy = payload.get("deploy", {"type": "none"})
     if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str): raise ValueError("invalid deploy")
+    raw = _raw(cfg_path)
+    existing = raw.get("projects", {}).get(project_id, {}) or {}
     item = {"label": str(payload.get("label", project_id)), "aliases": aliases, "repository": repo,
             "default_branch": str(payload.get("default_branch", "main")), "stack": str(payload.get("stack", "")),
             "description": str(payload.get("description", "")), "test_commands": commands,
             "deploy": {**deploy, "type": deploy.get("type", "none")}, "default_workflow": str(payload.get("default_workflow", "standard_delivery"))}
-    raw = _raw(cfg_path); raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
-    return {"id": project_id, **item}
+    if "setup_commands" in payload or setup_commands:
+        item["setup_commands"] = setup_commands
+    elif "setup_commands" in existing:
+        item["setup_commands"] = existing["setup_commands"]
+    if "shared_links" in payload or normalized_links:
+        item["shared_links"] = normalized_links
+    elif "shared_links" in existing:
+        item["shared_links"] = existing["shared_links"]
+    raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
+    return {
+        "id": project_id,
+        **item,
+        "setup_commands": item.get("setup_commands", []),
+        "shared_links": item.get("shared_links", []),
+    }
 
 
 def delete_project(cfg_path: Path, project_id: str) -> bool:

@@ -12,7 +12,7 @@ import uuid
 from . import dns_fallback
 from .config import load_config
 from .feishu import IncomingMessage, Notifier, run_supervisor_ws
-from .git_ops import ensure_clean_mirror
+from .git_ops import ensure_clean_mirror, verify_project_baseline
 from .pipeline import Orchestrator
 from .runners import build_subprocess_env
 from .store import TaskStore
@@ -66,6 +66,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for pid in cfg.projects:
         repo_dir = cfg.repos_dir / pid
         print(f"  {pid:18s}: {'READY' if (repo_dir / '.git').exists() else 'NOT INITIALIZED (run init-repos)'}")
+    if getattr(args, "check_tests", False):
+        print("\n=== 6. Baseline Project Tests ===")
+        failed = False
+        for pid, project in cfg.projects.items():
+            try:
+                report = verify_project_baseline(cfg, project)
+                print(f"  {pid:18s}: {report.summary}")
+                if not report.passed:
+                    failed = True
+                    if report.output:
+                        print(f"    {report.output[-4000:]}")
+            except Exception as exc:
+                failed = True
+                print(f"  {pid:18s}: ❌ {exc}")
+        return 1 if failed else 0
     return 0
 
 
@@ -222,7 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     p_token.add_argument("--rotate", action="store_true")
     p_add = sub.add_parser("add-project", help="Probe and add a GitHub project")
     p_add.add_argument("repo")
-    sub.add_parser("doctor", help="Verify CLIs, Feishu bots, GitHub auth, SSH, and repo mirrors")
+    p_doctor = sub.add_parser("doctor", help="Verify CLIs, Feishu bots, GitHub auth, SSH, and repo mirrors")
+    p_doctor.add_argument("--check-tests", action="store_true", help="Run baseline bootstrap and project tests")
     sub.add_parser("init-repos", help="Clone or refresh clean Git mirrors for all configured projects")
 
     p_status = sub.add_parser("status", help="Show recent tasks")

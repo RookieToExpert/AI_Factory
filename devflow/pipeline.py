@@ -480,6 +480,7 @@ class Orchestrator:
         last_diff_text = ""
         last_test_report_text = ""
         last_test_passed = False
+        last_failed_test_output = ""
 
         # -------- Stage 2 & 3 bounded loop (Hard Circuit Breaker #1 & #3) --------
         while stage in ("DEVELOPING", "AUDITING"):
@@ -510,6 +511,12 @@ class Orchestrator:
                             parts.append(f"审核打回意见（第 {attempt} 轮修复，必须逐条解决）：\n{issues}")
                         if task.user_notes:
                             parts.append(f"用户最新补充：{task.user_notes[-1]['text']}")
+                        if attempt > 1 and last_failed_test_output:
+                            parts.append(
+                                f"## 编排器实测失败输出（第 {attempt} 轮修复，必须修复至全绿）\n"
+                                "以下是编排器在宿主机真实环境中运行项目测试命令后的失败输出，请直接定位根因并修复：\n"
+                                f"```\n{last_failed_test_output[-4000:]}\n```"
+                            )
                         dev_prompt = "\n\n".join(parts)
                     else:
                         dev_prompt = build_dev_prompt(
@@ -520,6 +527,7 @@ class Orchestrator:
                             attempt=attempt,
                             memory_context=self.memory.compose_for("dev", task.project_id),
                             bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
+                            last_test_output=(last_failed_test_output[-4000:] if attempt > 1 else ""),
                         )
 
                     def _save_dev_sid(sid: str) -> None:
@@ -591,6 +599,48 @@ class Orchestrator:
                 last_diff_text = diff_text
                 last_test_report_text = test_report.output or test_report.summary
                 last_test_passed = test_report.passed
+
+                if not test_report.passed:
+                    task = self.store.update_task(
+                        task_id,
+                        head_sha=head_sha,
+                        last_diff_hash=diff_hash,
+                    )
+                    self.store.log_event(
+                        task_id,
+                        "DEVELOPING",
+                        "test_failed",
+                        f"r{attempt} sha={head_sha[:8]} {test_report.summary}",
+                        {"dev": last_dev_result, "tests": test_report.summary},
+                    )
+                    if task.rework_count >= self.cfg.pipeline.max_rework:
+                        self._pause_for_user(
+                            task_id,
+                            "DEVELOPING",
+                            "dev",
+                            f"🛑 已达最大返工上限（{self.cfg.pipeline.max_rework} 轮），编排器实测仍未通过。\n"
+                            f"实测摘要：{test_report.summary}\n"
+                            f"失败输出：\n{(test_report.output or test_report.summary)[-4000:]}",
+                        )
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                    new_rework = task.rework_count + 1
+                    self.store.update_task(task_id, rework_count=new_rework)
+                    last_failed_test_output = test_report.output or test_report.summary
+                    self.notifier.post(
+                        role="dev",
+                        parent_message_id=task.root_message_id,
+                        text=(
+                            f"⚠️ 编排器实测未通过，跳过本轮审核，直接退回开发 Bot 修复。"
+                            f"（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
+                            f"- {test_report.summary}"
+                        ),
+                        dedup_key=f"test-failed-{attempt}-{head_sha[:8]}",
+                    )
+                    stage = "DEVELOPING"
+                    continue
+
+                last_failed_test_output = ""
 
                 # Push & open/update GitHub PR
                 try:

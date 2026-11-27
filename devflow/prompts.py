@@ -151,6 +151,7 @@ def build_dev_prompt(
     memory_context: str = "",
     bot_name: str = "",
     custom_system_prompt: str = "",
+    last_test_output: str = "",
 ) -> str:
     notes_block = ""
     if user_notes:
@@ -168,6 +169,16 @@ Blocking Issues：
 {issues}
 """
     memory_block = f"\n\n{memory_context}" if memory_context else ""
+    test_feedback = ""
+    if last_test_output:
+        test_feedback = f"""
+
+## 编排器实测失败输出（第 {attempt} 轮修复，必须修复至全绿）
+以下是编排器在宿主机真实环境中运行项目测试命令后的失败输出（节选尾部 4000 字符），请直接定位根因并修复，直到所有配置测试命令在当前目录全部通过：
+```
+{last_test_output[-4000:]}
+```
+"""
     return f"""你是开发工程师（{bot_name or 'dev'}），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
 {custom_system_prompt}
 
@@ -175,7 +186,7 @@ Blocking Issues：
 ```json
 {json.dumps(plan, ensure_ascii=False, indent=2)}
 ```
-{notes_block}{rework_block}{memory_block}
+{notes_block}{rework_block}{test_feedback}{memory_block}
 
 ## 开发与验证要求
 1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。

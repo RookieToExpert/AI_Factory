@@ -121,6 +121,13 @@ projects:
     description: DevFlow 多 CLI 自动化研发编排器与局域网 Web 总控台
     test_commands:
       - [.venv/bin/pytest, -v]
+    # Optional commands run in every new worktree before tests, in order.
+    # setup_commands:
+    #   - [python3, -m, venv, .venv]
+    #   - [.venv/bin/pip, install, -e, .]
+    # Optional local read-only/shared paths linked into the worktree.
+    # shared_links:
+    #   - {source: ~/.cache/ai_factory, target: .cache/ai_factory}
     deploy:
       type: none
 

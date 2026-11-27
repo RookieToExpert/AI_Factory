@@ -63,6 +63,8 @@ class ProjectConfig:
     test_commands: tuple[tuple[str, ...], ...]
     deploy: dict[str, Any] = field(default_factory=dict)
     default_workflow: str = "standard_delivery"
+    setup_commands: tuple[tuple[str, ...], ...] = ()
+    shared_links: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -245,6 +247,20 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             stack=p.get("stack", ""),
             description=p.get("description", ""),
             test_commands=tuple(tuple(cmd) for cmd in p.get("test_commands", [])),
+            setup_commands=tuple(
+                tuple(str(x) for x in cmd)
+                for cmd in (p.get("setup_commands") or [])
+                if isinstance(cmd, (list, tuple))
+            ),
+            shared_links=tuple(
+                {"source": str(item["source"]), "target": str(item["target"])}
+                for item in (p.get("shared_links") or [])
+                if isinstance(item, dict)
+                and item.get("source") is not None
+                and item.get("target") is not None
+                and str(item.get("source")).strip()
+                and str(item.get("target")).strip()
+            ),
             deploy=dict(p.get("deploy", {"type": "none"})),
             default_workflow=str(p.get("default_workflow", "standard_delivery")),
         )

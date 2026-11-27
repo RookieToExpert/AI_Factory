@@ -303,11 +303,10 @@ def test_failed_tests_block_audit_approval(tmp_path: Path):
     cfg = _make_cfg(tmp_path)
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
-    # Even if audit mistakenly returns approved, failing tests must force changes_requested
+    # A failed development-stage test skips audit, feeds the failure back to dev, then audits once.
     runner = ScriptedRunner([
         _ok_plan(),
         {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
-        {"status": "approved", "summary": "looks ok", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
         {"status": "ok", "summary": "r2", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
         {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
         {"status": "ok", "release_note": "done", "risk_check": "ok", "question": ""},
@@ -332,6 +331,7 @@ def test_failed_tests_block_audit_approval(tmp_path: Path):
         assert task is not None
         assert task.status == "DONE"
         assert task.rework_count == 1
+        assert sum(c["stage"].startswith("audit-") for c in runner.calls) == 1
 
 
 def test_failover_notification_posts_to_feishu(tmp_path: Path):
