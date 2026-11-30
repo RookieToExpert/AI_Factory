@@ -296,7 +296,9 @@ def make_handler(orch, scheduler):
                 logs = sorted(p.name for p in task_dir.glob("*.log")) if task_dir.is_dir() else []
                 plan_file = task_dir / "plan.md"
                 plan_md = plan_file.read_text(encoding="utf-8", errors="replace") if plan_file.is_file() else ""
-                return self._send(200,{**_task_dict(t,cfg),"events":orch.store.list_events(t.id),"log_files":logs,"plan_md":plan_md})
+                events = orch.store.list_events(t.id)
+                latest_event_id = int(events[-1]["id"]) if events else 0
+                return self._send(200,{**_task_dict(t,cfg),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md})
             m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):

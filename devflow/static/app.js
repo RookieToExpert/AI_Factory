@@ -678,7 +678,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -695,10 +695,11 @@ async function refreshDrawer({ silent = false } = {}) {
   if (!silent) stopSSE();
   const task = await api(`/api/tasks/${encodeURIComponent(state.drawerTaskId)}`);
   const signature = drawerTaskSignature(task);
-  const changed = signature !== state.drawerSignature || task.events?.length !== state.drawerEventId;
+  const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
+  const changed = signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
   if (silent && !changed) return;
   state.drawerSignature = signature;
-  state.drawerEventId = task.events?.length || 0;
+  state.drawerEventId = latestEventId;
   $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
