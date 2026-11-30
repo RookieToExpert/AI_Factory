@@ -15,6 +15,7 @@ const state = {
   rawLogs: false,
   autoScroll: true,
   selectedLogFile: "",
+  agentsMdRaw: false,
 };
 
 const ICONS = {
@@ -79,34 +80,119 @@ function esc(value) {
   ));
 }
 
-function renderMarkdown(md) {
-  const lines = String(md ?? "").split("\n");
-  const out = [];
-  let inCode = false;
-  for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
-      out.push(inCode ? "</code></pre>" : "<pre class=\"md-code\"><code>");
-      inCode = !inCode;
-    } else if (inCode) out.push(esc(raw) + "\n");
-    else {
-      const line = esc(raw);
-      if (/^###\s+/.test(line)) out.push(`<h4>${line.slice(4)}</h4>`);
-      else if (/^##\s+/.test(line)) out.push(`<h3>${line.slice(3)}</h3>`);
-      else if (/^#\s+/.test(line)) out.push(`<h2>${line.slice(2)}</h2>`);
-      else if (/^\s*[-*]\s+/.test(line)) out.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
-      else if (/^\s*\d+[.)]\s+/.test(line)) out.push(`<li>${line.replace(/^\s*\d+[.)]\s+/, "")}</li>`);
-      else if (!line.trim()) out.push("<br>");
-      else out.push(`<p>${line}</p>`);
-    }
-  }
-  let html = out.join("").replace(/(<li>.*?<\/li>)+/gs, (block) => `<ul>${block}</ul>`);
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
-    const safe = /^(https?:\/\/|\/)/i.test(url) ? url : "#";
-    return `<a href="${safe}" target="_blank" rel="noopener">${label}</a>`;
+function renderInlineMarkdown(text) {
+  let html = esc(text);
+  const code = [];
+  html = html.replace(/`([^`\n]+)`/g, (_match, value) => {
+    const token = `\u0000MD_CODE_${code.length}\u0000`;
+    code.push(`<code>${value}</code>`);
+    return token;
   });
-  return `<div class="md-view">${html}</div>`;
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  html = html.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+  html = html.replace(/\[([^\]]+)\]\(([^)\s]+(?:\s+[^)]*)?)\)/g, (_match, label, url) => {
+    const target = String(url).trim();
+    const safe = /^(?:https?:\/\/|\/|#)/i.test(target) ? target : "#";
+    return `<a href="${esc(safe)}" target="_blank" rel="noopener">${label}</a>`;
+  });
+  return html.replace(/\u0000MD_CODE_(\d+)\u0000/g, (_match, index) => code[Number(index)]);
+}
+
+function markdownTableRow(line) {
+  const value = String(line).trim().replace(/^\|/, "").replace(/\|$/, "");
+  return value.split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownTableSeparator(line) {
+  const cells = markdownTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function isMarkdownTableRow(line) {
+  const value = String(line).trim();
+  if (!value.includes("|")) return false;
+  const cells = markdownTableRow(value);
+  return cells.length > 1 || (value.startsWith("|") && value.endsWith("|"));
+}
+
+function renderMarkdown(md) {
+  const lines = String(md ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (/^\s*```/.test(raw)) {
+      const block = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        block.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      out.push(`<pre class="md-code"><code>${esc(block.join("\n"))}${block.length ? "\n" : ""}</code></pre>`);
+      continue;
+    }
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+    const heading = raw.match(/^\s*(#{1,4})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const level = heading[1].length + 1;
+      out.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
+      i += 1;
+      continue;
+    }
+    if (/^\s*(?:\*\s*){3,}$/.test(raw) || /^\s*(?:-\s*){3,}$/.test(raw) || /^\s*(?:_\s*){3,}$/.test(raw)) {
+      out.push("<hr>");
+      i += 1;
+      continue;
+    }
+    if (isMarkdownTableRow(raw) && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
+      const header = markdownTableRow(raw);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && isMarkdownTableRow(lines[i]) && lines[i].trim()) {
+        rows.push(markdownTableRow(lines[i]));
+        i += 1;
+      }
+      out.push(`<div class="md-table-wrap"><table><thead><tr>${header.map((cell) => `<th>${renderInlineMarkdown(cell)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${header.map((_cell, index) => `<td>${renderInlineMarkdown(row[index] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+      continue;
+    }
+    const unordered = raw.match(/^\s*[-*+]\s+(.+)$/);
+    const ordered = raw.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (unordered || ordered) {
+      const tag = ordered ? "ol" : "ul";
+      const items = [];
+      while (i < lines.length) {
+        const match = lines[i].match(tag === "ol" ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/);
+        if (!match) break;
+        items.push(`<li>${renderInlineMarkdown(match[1])}</li>`);
+        i += 1;
+      }
+      out.push(`<${tag}>${items.join("")}</${tag}>`);
+      continue;
+    }
+    if (/^\s*>\s?/.test(raw)) {
+      const quote = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quote.push(renderInlineMarkdown(lines[i].replace(/^\s*>\s?/, "")));
+        i += 1;
+      }
+      out.push(`<blockquote>${quote.join("<br>")}</blockquote>`);
+      continue;
+    }
+    const paragraph = [raw.trim()];
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^\s*(?:#{1,4})\s+/.test(lines[i]) && !/^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s?)/.test(lines[i]) && !(isMarkdownTableRow(lines[i]) && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]))) {
+      paragraph.push(lines[i].trim());
+      i += 1;
+    }
+    out.push(`<p>${renderInlineMarkdown(paragraph.join(" "))}</p>`);
+  }
+  return `<div class="md-view">${out.join("")}</div>`;
 }
 
 function fmtTime(iso) {
@@ -948,8 +1034,11 @@ async function renderMemory(container) {
           <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">保存 保存项目记忆</button></div>
         </div>
         <div class="card">
-          <h3>仓库内 AGENTS.md（只读镜像视图）</h3>
-          <div class="plan-box" style="max-height:420px;overflow:auto">${esc(cur.repo_agents_md || "该仓库镜像中未检测到 AGENTS.md")}</div>
+          <div class="md-card-head">
+            <h3>仓库内 AGENTS.md（只读镜像视图）</h3>
+            ${cur.repo_agents_md ? `<div class="toolbar-group"><button type="button" class="btn btn-sm" data-agents-md-mode="render" aria-pressed="${state.agentsMdRaw ? "false" : "true"}">渲染视图</button><button type="button" class="btn btn-sm" data-agents-md-mode="raw" aria-pressed="${state.agentsMdRaw ? "true" : "false"}">查看源码</button></div>` : ""}
+          </div>
+          ${cur.repo_agents_md ? (state.agentsMdRaw ? `<pre class="plan-box agents-md-view">${esc(cur.repo_agents_md)}</pre>` : `<div class="md-panel agents-md-view">${renderMarkdown(cur.repo_agents_md)}</div>`) : `<p class="muted small">该仓库镜像中未检测到 AGENTS.md</p>`}
         </div>
       </div>
     `;
@@ -990,6 +1079,12 @@ async function renderMemory(container) {
       render();
     };
   }
+  $$('[data-agents-md-mode]').forEach((button) => {
+    button.onclick = () => {
+      state.agentsMdRaw = button.dataset.agentsMdMode === "raw";
+      render();
+    };
+  });
   const saveBtn = $("#btn-save-mem");
   if (saveBtn) {
     saveBtn.onclick = () => withBusy(saveBtn, async () => {

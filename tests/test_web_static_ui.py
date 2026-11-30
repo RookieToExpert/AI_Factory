@@ -65,3 +65,32 @@ def test_static_ui_contract_and_contrast():
         subprocess.run(["node", "--check", str(STATIC / "app.js")], check=True, capture_output=True, text=True)
     except FileNotFoundError:
         pass
+
+
+def test_markdown_renderer_and_agents_contract():
+    js_path = STATIC / "app.js"
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    js = js_path.read_text(encoding="utf-8")
+    assert "renderMarkdown(cur.repo_agents_md)" in js
+    for token in ("renderInlineMarkdown", "md-table-wrap", "agents-md-view", "md-card-head", ".md-view blockquote", ".md-view .md-code"):
+        assert token in js or token in css
+    script = r'''
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("function esc");
+const end = source.indexOf("\nfunction fmtTime", start);
+eval(source.slice(start, end));
+const markdown = renderMarkdown([
+  "# Title", "", "#### Fourth level", "", "| Name | Value |", "| --- | :---: |", "| **A** | `B` |", "",
+  "1. first", "2. second", "", "- third", "- fourth", "", "> quoted", "", "---", "",
+  "```python", "<script>alert(1)</script>", "**literal** `code`", "```", "", "[unsafe](javascript:alert(1))", "",
+  "inline `**safe**` and [safe](https://example.com) and [local](/docs)"
+].join("\r\n"));
+const required = ["<h2>Title</h2>", "<h5>Fourth level</h5>", "<div class=\"md-table-wrap\">", "<ol>", "<ul>", "<blockquote>", "<hr>", "<pre class=\"md-code\"><code>", "&lt;script&gt;", "<code>**safe**</code>", "href=\"#\"", "href=\"https://example.com\""];
+for (const value of required) if (!markdown.includes(value)) throw new Error(`missing ${value}`);
+if (markdown.includes("<script>") || markdown.includes("<strong>literal</strong>") || /href=["']javascript:/i.test(markdown)) throw new Error("unsafe markdown output");
+'''
+    try:
+        subprocess.run(["node", "-e", script, str(js_path)], check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        pass
