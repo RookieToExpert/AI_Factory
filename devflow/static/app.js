@@ -512,7 +512,7 @@ async function renderTasks(container) {
       const items = isTerminal ? terminalTasks : tasks.filter((t) => col.statuses.includes(t.status));
       const count = isTerminal
         ? (terminalPayload.total || 0)
-        : col.statuses.reduce((sum, status) => sum + Number((overview.counts || {})[status] || 0), 0);
+        : items.length;
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
         <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span>${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-expanded="${!state.kanbanTerminalCollapsed}">${state.kanbanTerminalCollapsed ? "展开" : "折叠"}</button>` : ""}</span></div>
         <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
