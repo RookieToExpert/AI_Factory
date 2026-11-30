@@ -176,11 +176,12 @@ const overlayStack = [];
 const FOCUSABLE = "a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
 function openOverlay(el, returnFocus = document.activeElement) {
   const existing = overlayStack.findIndex((entry) => entry.el === el);
-  if (existing >= 0) overlayStack.splice(existing, 1);
-  overlayStack.push({ el, returnFocus });
+  if (existing < 0) overlayStack.push({ el, returnFocus });
   el.classList.remove("hidden");
-  const target = el.querySelector(FOCUSABLE) || el;
-  target.focus();
+  if (existing < 0) {
+    const target = el.querySelector(FOCUSABLE) || el;
+    target.focus();
+  }
 }
 function closeOverlay(el) {
   const index = overlayStack.findIndex((entry) => entry.el === el);
@@ -233,16 +234,18 @@ function stopSSE() {
   }
 }
 
-function closeDrawer() {
+function closeDrawer({ syncUrl = true } = {}) {
   stopSSE();
   state.drawerTaskId = null;
   closeOverlay($("#drawer"));
   $("#drawer-backdrop").classList.add("hidden");
-  const url = new URL(window.location.href);
-  url.searchParams.delete("task");
-  url.searchParams.delete("sub");
-  url.hash = "";
-  window.history.replaceState({}, "", url);
+  if (syncUrl) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("task");
+    url.searchParams.delete("sub");
+    url.hash = "";
+    window.history.replaceState({}, "", url);
+  }
 }
 
 async function loadAuthAndChrome() {
@@ -304,11 +307,25 @@ async function renderBots(container) {
   container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small">${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div><div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`).join("")}</div>`;
   $("#btn-add-bot").onclick = () => openBotModal();
   $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
-  $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }; });
+  $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }); }; });
 }
 
 function openBotModal(bot = {}) {
-  openModal(bot.id ? "编辑 Bot" : "添加 Bot", `<form id="bot-form" class="form-grid"><label>ID<input name="id" value="${esc(bot.id || "")}" ${bot.id ? "readonly" : "required"}></label><label>名称<input name="name" value="${esc(bot.name || "")}"></label><label>CLI<select name="cli"><option ${bot.cli === "agy" ? "selected" : ""}>agy</option><option ${bot.cli === "codex" ? "selected" : ""}>codex</option><option ${bot.cli === "claude" ? "selected" : ""}>claude</option></select></label><label>模型<input name="model" value="${esc(bot.model || "")}" required></label><label>努力程度<input name="effort" value="${esc(bot.effort || "medium")}"></label><label>模式<select name="mode"><option value="read_only" ${bot.mode === "read_only" ? "selected" : ""}>read_only</option><option value="workspace_write" ${bot.mode === "workspace_write" ? "selected" : ""}>workspace_write</option></select></label><label class="full">描述<textarea name="description">${esc(bot.description || "")}</textarea></label><label class="full">系统提示词<textarea name="system_prompt">${esc(bot.system_prompt || "")}</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => { body.querySelector("form").onsubmit = async (e) => { e.preventDefault(); const data = Object.fromEntries(new FormData(e.target)); try { await api(bot.id ? `/api/bots/${encodeURIComponent(bot.id)}` : "/api/bots", { method: bot.id ? "PUT" : "POST", body: JSON.stringify(data) }); closeModal(); toast("Bot 已保存"); render(); } catch (err) { toast(err.message); } }; });
+  openModal(bot.id ? "编辑 Bot" : "添加 Bot", `<form id="bot-form" class="form-grid"><label>ID<input name="id" value="${esc(bot.id || "")}" ${bot.id ? "readonly" : "required"}></label><label>名称<input name="name" value="${esc(bot.name || "")}"></label><label>CLI<select name="cli"><option ${bot.cli === "agy" ? "selected" : ""}>agy</option><option ${bot.cli === "codex" ? "selected" : ""}>codex</option><option ${bot.cli === "claude" ? "selected" : ""}>claude</option></select></label><label>模型<input name="model" value="${esc(bot.model || "")}" required></label><label>努力程度<input name="effort" value="${esc(bot.effort || "medium")}"></label><label>模式<select name="mode"><option value="read_only" ${bot.mode === "read_only" ? "selected" : ""}>read_only</option><option value="workspace_write" ${bot.mode === "workspace_write" ? "selected" : ""}>workspace_write</option></select></label><label class="full">描述<textarea name="description">${esc(bot.description || "")}</textarea></label><label class="full">系统提示词<textarea name="system_prompt">${esc(bot.system_prompt || "")}</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => {
+    body.querySelector("form").onsubmit = (e) => {
+      e.preventDefault();
+      const submit = e.target.querySelector("[type=submit]");
+      const data = Object.fromEntries(new FormData(e.target));
+      return withBusy(submit, async () => {
+        try {
+          await api(bot.id ? `/api/bots/${encodeURIComponent(bot.id)}` : "/api/bots", { method: bot.id ? "PUT" : "POST", body: JSON.stringify(data) });
+          closeModal();
+          toast("Bot 已保存");
+          render();
+        } catch (err) { toast("保存失败：" + err.message, "error"); }
+      });
+    };
+  });
 }
 
 async function renderWorkflows(container) {
@@ -316,11 +333,26 @@ async function renderWorkflows(container) {
   state.workflows = workflows;
   container.innerHTML = `<div class="toolbar"><button id="btn-add-workflow" class="btn btn-primary">+ 新建工作流</button></div><div class="grid">${workflows.map((w) => `<article class="card"><div class="task-top"><h3>${esc(w.name)}</h3><span class="badge">${esc(w.id)}</span></div><p class="muted">${esc(w.description || "")}</p><div class="pipeline">${w.steps.map((s) => `<span class="badge">${esc(s.id)} · ${esc(s.kind)}${s.bot_id ? ` · ${esc(s.bot_id)}` : ""}</span>`).join(" → ")}</div>${w.builtin ? "" : `<button class="btn btn-sm btn-danger" data-delete-workflow="${esc(w.id)}">删除</button>`}</article>`).join("")}</div>`;
   $("#btn-add-workflow").onclick = () => openWorkflowModal();
-  $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个工作流？", { danger: true }))) return; try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message, "error"); } }; });
+  $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个工作流？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message, "error"); } }); }; });
 }
 
 function openWorkflowModal() {
-  openModal("新建工作流", `<form id="workflow-form" class="form-grid"><label>ID<input name="id" required pattern="[a-z0-9][a-z0-9_-]{0,63}"></label><label>名称<input name="name"></label><label class="full">描述<textarea name="description"></textarea></label><label class="full">步骤 JSON<textarea name="steps" required>[{"id":"implement","kind":"agent_code","bot_id":"dev"},{"id":"test","kind":"test_gate"}]</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => { body.querySelector("form").onsubmit = async (e) => { e.preventDefault(); const form = Object.fromEntries(new FormData(e.target)); try { form.steps = JSON.parse(form.steps); await api("/api/workflows", { method: "POST", body: JSON.stringify(form) }); closeModal(); render(); } catch (err) { toast(err.message); } }; });
+  openModal("新建工作流", `<form id="workflow-form" class="form-grid"><label>ID<input name="id" required pattern="[a-z0-9][a-z0-9_-]{0,63}"></label><label>名称<input name="name"></label><label class="full">描述<textarea name="description"></textarea></label><label class="full">步骤 JSON<textarea name="steps" required>[{"id":"implement","kind":"agent_code","bot_id":"dev"},{"id":"test","kind":"test_gate"}]</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => {
+    body.querySelector("form").onsubmit = (e) => {
+      e.preventDefault();
+      const submit = e.target.querySelector("[type=submit]");
+      const form = Object.fromEntries(new FormData(e.target));
+      return withBusy(submit, async () => {
+        try {
+          form.steps = JSON.parse(form.steps);
+          await api("/api/workflows", { method: "POST", body: JSON.stringify(form) });
+          closeModal();
+          toast("工作流已保存");
+          render();
+        } catch (err) { toast("保存失败：" + err.message, "error"); }
+      });
+    };
+  });
 }
 
 /* ==================== TAB 1: TASKS ==================== */
@@ -465,35 +497,46 @@ function openNewTaskModal() {
     root.querySelector("#cancel-new-task").onclick = closeModal;
     root.querySelector("#new-task-form").onsubmit = async (e) => {
       e.preventDefault();
+      const submit = e.target.querySelector("[type=submit]");
       const fd = new FormData(e.target);
-      try {
-        await api("/api/tasks", {
-          method: "POST",
-          body: JSON.stringify({
-            project_id: fd.get("project_id") || null,
-            preset: fd.get("preset") || "",
-            request_text: fd.get("request_text"),
-          }),
-        });
-        closeModal();
-        toast("已提交任务，Supervisor 正在生成方案…");
-        setTimeout(render, 600);
-      } catch (err) {
-        toast("提交失败：" + err.message);
-      }
+      return withBusy(submit, async () => {
+        try {
+          await api("/api/tasks", {
+            method: "POST",
+            body: JSON.stringify({
+              project_id: fd.get("project_id") || null,
+              preset: fd.get("preset") || "",
+              request_text: fd.get("request_text"),
+            }),
+          });
+          closeModal();
+          toast("已提交任务，Supervisor 正在生成方案…");
+          setTimeout(render, 600);
+        } catch (err) {
+          toast("提交失败：" + err.message, "error");
+        }
+      });
     };
   });
 }
 
-async function openTaskDrawer(taskId, sub = "plan") {
+async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   if (!/^[A-Za-z0-9_.-]+$/.test(taskId)) return;
+  const nextSub = ["plan", "logs", "diff", "events"].includes(sub) ? sub : "plan";
+  const alreadyOpen = state.drawerTaskId === taskId
+    && state.drawerSub === nextSub
+    && !$("#drawer").classList.contains("hidden");
+  if (alreadyOpen) return;
   stopSSE();
   state.drawerTaskId = taskId;
-  state.drawerSub = ["plan", "logs", "diff", "events"].includes(sub) ? sub : "plan";
+  state.drawerSub = nextSub;
   state.selectedLogFile = "";
   openOverlay($("#drawer"));
   $("#drawer-backdrop").classList.remove("hidden");
-  setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
+  if (syncHash) {
+    const targetHash = "#/" + "tasks/" + encodeURIComponent(taskId) + "/" + state.drawerSub;
+    if (window.location.hash !== targetHash) setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
+  }
   await refreshDrawer();
 }
 
@@ -743,11 +786,8 @@ async function renderProjects(container) {
     });
   });
   $$("[data-test-check]").forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => withBusy(btn, async () => {
       const pid = btn.dataset.testCheck;
-      btn.disabled = true;
-      const original = btn.textContent;
-      btn.textContent = "预检中…";
       try {
         const result = await api(`/api/projects/${encodeURIComponent(pid)}/test-check`, { method: "POST" });
         openModal(`${result.passed ? "OK" : "错误"} ${pid} 预检结果`, `
@@ -757,11 +797,8 @@ async function renderProjects(container) {
         `);
       } catch (err) {
         openModal(`错误 ${pid} 预检失败`, `<div class="error-text">${esc(err.message)}</div>`);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = original;
       }
-    };
+    });
   });
   $$("[data-edit]").forEach((btn) => {
     btn.onclick = () => {
@@ -772,13 +809,15 @@ async function renderProjects(container) {
   $$("[data-del]").forEach((btn) => {
     btn.onclick = async () => {
       if (!(await confirmDialog(`确定从配置中移除项目 ${btn.dataset.del}？（不会删除磁盘镜像）`, { danger: true }))) return;
-      try {
-        await api(`/api/projects/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
-        toast(`已移除项目 ${btn.dataset.del}`);
-        render();
-      } catch (err) {
-        toast("删除失败：" + err.message);
-      }
+      return withBusy(btn, async () => {
+        try {
+          await api(`/api/projects/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
+          toast(`已移除项目 ${btn.dataset.del}`);
+          render();
+        } catch (err) {
+          toast("删除失败：" + err.message, "error");
+        }
+      });
     };
   });
 }
@@ -818,12 +857,9 @@ function openProjectModal(proj) {
   `, (root) => {
     const form = root.querySelector("#proj-form");
     root.querySelector("#proj-cancel").onclick = closeModal;
-    root.querySelector("#btn-probe").onclick = async () => {
+    root.querySelector("#btn-probe").onclick = () => withBusy(root.querySelector("#btn-probe"), async () => {
       const repo = form.repository.value.trim();
       if (!repo) return toast("请先输入仓库地址");
-      const btn = root.querySelector("#btn-probe");
-      btn.disabled = true;
-      btn.textContent = "探测中…";
       try {
         const res = await api("/api/projects/probe", { method: "POST", body: JSON.stringify({ repository: repo }) });
         if (!isEdit && res.id) form.id.value = res.id;
@@ -838,44 +874,44 @@ function openProjectModal(proj) {
         if (res.shared_links) form.shared_links.value = JSON.stringify(res.shared_links, null, 2);
         toast("探测完成，请核对后保存");
       } catch (err) {
-        toast("探测失败：" + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "探测 自动探测";
+        toast("探测失败：" + err.message, "error");
       }
-    };
-    form.onsubmit = async (e) => {
+    });
+    form.onsubmit = (e) => {
       e.preventDefault();
-      try {
-        const testCommands = form.test_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
-        const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
-        const sharedLinks = JSON.parse(form.shared_links.value || "[]");
-        const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
-        const payload = {
-          id: form.id.value.trim(),
-          label: form.label.value.trim(),
-          repository: form.repository.value.trim(),
-          default_branch: form.default_branch.value.trim() || "main",
-          default_workflow: form.default_workflow.value.trim() || "standard_delivery",
-          aliases: form.aliases.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-          stack: form.stack.value.trim(),
-          description: form.description.value.trim(),
-          test_commands: testCommands,
-          setup_commands: setupCommands,
-          shared_links: sharedLinks,
-          deploy,
-        };
-        if (isEdit) {
-          await api(`/api/projects/${encodeURIComponent(p.id)}`, { method: "PUT", body: JSON.stringify(payload) });
-        } else {
-          await api("/api/projects", { method: "POST", body: JSON.stringify(payload) });
+      const submit = form.querySelector("[type=submit]");
+      return withBusy(submit, async () => {
+        try {
+          const testCommands = form.test_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
+          const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
+          const sharedLinks = JSON.parse(form.shared_links.value || '[]');
+          const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
+          const payload = {
+            id: form.id.value.trim(),
+            label: form.label.value.trim(),
+            repository: form.repository.value.trim(),
+            default_branch: form.default_branch.value.trim() || "main",
+            default_workflow: form.default_workflow.value.trim() || "standard_delivery",
+            aliases: form.aliases.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+            stack: form.stack.value.trim(),
+            description: form.description.value.trim(),
+            test_commands: testCommands,
+            setup_commands: setupCommands,
+            shared_links: sharedLinks,
+            deploy,
+          };
+          if (isEdit) {
+            await api(`/api/projects/${encodeURIComponent(p.id)}`, { method: "PUT", body: JSON.stringify(payload) });
+          } else {
+            await api("/api/projects", { method: "POST", body: JSON.stringify(payload) });
+          }
+          closeModal();
+          toast("项目已保存并热生效");
+          render();
+        } catch (err) {
+          toast("保存失败：" + err.message, "error");
         }
-        closeModal();
-        toast("项目已保存并热生效");
-        render();
-      } catch (err) {
-        toast("保存失败：" + err.message);
-      }
+      });
     };
   });
 }
@@ -956,7 +992,7 @@ async function renderMemory(container) {
   }
   const saveBtn = $("#btn-save-mem");
   if (saveBtn) {
-    saveBtn.onclick = async () => {
+    saveBtn.onclick = () => withBusy(saveBtn, async () => {
       try {
         await api("/api/memory", {
           method: "PUT",
@@ -971,7 +1007,7 @@ async function renderMemory(container) {
       } catch (err) {
         toast("保存失败：" + err.message);
       }
-    };
+    });
   }
 }
 
@@ -1026,7 +1062,7 @@ async function renderSchedules(container) {
 
   $("#btn-add-sched").onclick = () => openScheduleModal(null);
   $$("[data-run-sched]").forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => withBusy(btn, async () => {
       try {
         await api(`/api/schedules/${encodeURIComponent(btn.dataset.runSched)}/run`, { method: "POST" });
         toast("已触发立即执行");
@@ -1034,10 +1070,10 @@ async function renderSchedules(container) {
       } catch (err) {
         toast("触发失败：" + err.message);
       }
-    };
+    });
   });
   $$("[data-toggle-sched]").forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => withBusy(btn, async () => {
       const s = schedules.find((x) => x.id === btn.dataset.toggleSched);
       if (!s) return;
       await api(`/api/schedules/${encodeURIComponent(s.id)}`, {
@@ -1046,7 +1082,7 @@ async function renderSchedules(container) {
       });
       toast(s.enabled ? "已暂停" : "已启用");
       render();
-    };
+    });
   });
   $$("[data-edit-sched]").forEach((btn) => {
     btn.onclick = () => {
@@ -1057,9 +1093,15 @@ async function renderSchedules(container) {
   $$("[data-del-sched]").forEach((btn) => {
     btn.onclick = async () => {
       if (!(await confirmDialog("确定删除这个定时任务？", { danger: true }))) return;
-      await api(`/api/schedules/${encodeURIComponent(btn.dataset.delSched)}`, { method: "DELETE" });
-      toast("已删除定时任务");
-      render();
+      return withBusy(btn, async () => {
+        try {
+          await api(`/api/schedules/${encodeURIComponent(btn.dataset.delSched)}`, { method: "DELETE" });
+          toast("已删除定时任务");
+          render();
+        } catch (err) {
+          toast("删除失败：" + err.message, "error");
+        }
+      });
     };
   });
 }
@@ -1099,9 +1141,11 @@ function openScheduleModal(sched) {
     root.querySelectorAll("[data-cron]").forEach((b) => {
       b.onclick = () => { form.cron_expr.value = b.dataset.cron; };
     });
-    form.onsubmit = async (e) => {
+    form.onsubmit = (e) => {
       e.preventDefault();
-      try {
+      const submit = form.querySelector("[type=submit]");
+      return withBusy(submit, async () => {
+        try {
         const payload = {
           name: form.name.value.trim(),
           project_id: form.project_id.value || null,
@@ -1118,9 +1162,10 @@ function openScheduleModal(sched) {
         closeModal();
         toast("定时任务已保存");
         render();
-      } catch (err) {
-        toast("保存失败：" + err.message);
-      }
+        } catch (err) {
+          toast("保存失败：" + err.message, "error");
+        }
+      });
     };
   });
 }
@@ -1188,18 +1233,23 @@ async function renderModels(container) {
   `;
 
   $("#btn-clean-wt").onclick = async () => {
-    try {
-      const res = await api("/api/system/cleanup-worktrees", { method: "POST" });
-      toast(`已清理 ${(res.cleaned_task_ids || []).length} 个废弃 worktree`);
-      render();
-    } catch (err) {
-      toast("清理失败：" + err.message);
-    }
+    if (!(await confirmDialog("确定清理所有废弃 worktree？", { danger: true }))) return;
+    return withBusy($("#btn-clean-wt"), async () => {
+      try {
+        const res = await api("/api/system/cleanup-worktrees", { method: "POST" });
+        toast(`已清理 ${(res.cleaned_task_ids || []).length} 个废弃 worktree`);
+        render();
+      } catch (err) {
+        toast("清理失败：" + err.message, "error");
+      }
+    });
   };
 
   $$(".role-form").forEach((form) => {
-    form.onsubmit = async (e) => {
+    form.onsubmit = (e) => {
       e.preventDefault();
+      const submit = form.querySelector("[type=submit]");
+      return withBusy(submit, async () => {
       const role = form.dataset.role;
       try {
         const fallback = form.fallback.value.split("\n").map((l) => l.trim()).filter(Boolean).map((line) => {
@@ -1223,6 +1273,7 @@ async function renderModels(container) {
       } catch (err) {
         toast("保存失败：" + err.message);
       }
+      });
     };
   });
 }
@@ -1237,24 +1288,30 @@ function bindGlobalEvents() {
       render();
     };
   });
-  $("#btn-refresh").onclick = () => render();
+  $("#btn-refresh").onclick = () => withBusy($("#btn-refresh"), () => render());
   $("#btn-theme").onclick = () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     localStorage.setItem("devflow-theme", state.theme);
     applyTheme();
   };
-  $("#btn-logout").onclick = async () => {
-    await api("/api/auth/logout", { method: "POST" });
-    showLogin();
-  };
+  $("#btn-logout").onclick = () => withBusy($("#btn-logout"), async () => {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+      showLogin();
+    } catch (err) {
+      toast("退出失败：" + err.message, "error");
+    }
+  });
   $("#drawer-close").onclick = closeDrawer;
   $("#drawer-backdrop").onclick = closeDrawer;
   $("#modal-close").onclick = closeModal;
   $("#modal-backdrop").onclick = (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
   };
-  $("#login-form").onsubmit = async (e) => {
+  $("#login-form").onsubmit = (e) => {
     e.preventDefault();
+    const submit = e.target.querySelector("[type=submit]");
+    return withBusy(submit, async () => {
     const errEl = $("#login-error");
     errEl.classList.add("hidden");
     try {
@@ -1270,6 +1327,7 @@ function bindGlobalEvents() {
       errEl.textContent = err.message || "令牌无效";
       errEl.classList.remove("hidden");
     }
+    });
   };
 }
 
@@ -1291,8 +1349,8 @@ window.addEventListener("keydown", (event) => {
 });
 window.addEventListener("hashchange", () => {
   const route = parseHash(); state.tab = route.tab || "tasks";
-  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) openTaskDrawer(route.taskId, route.sub);
-  else { if (state.drawerTaskId) { stopSSE(); state.drawerTaskId = null; $("#drawer").classList.add("hidden"); $("#drawer-backdrop").classList.add("hidden"); } render(); }
+  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) openTaskDrawer(route.taskId, route.sub, { syncHash: false });
+  else { if (state.drawerTaskId || overlayStack.some((entry) => entry.el.id === "drawer")) closeDrawer({ syncUrl: false }); render(); }
 });
 applyTheme();
 mountIcons();
