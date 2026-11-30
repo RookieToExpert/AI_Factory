@@ -147,8 +147,14 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
 
 def build_subprocess_env(cfg: AppConfig) -> dict[str, str]:
+    import sys
+
     env = dict(os.environ)
-    env["PATH"] = cfg.env_path + ":" + env.get("PATH", "")
+    path_parts = [p for p in (cfg.env_path, env.get("PATH", "")) if p]
+    runtime_bin = str(Path(sys.executable).parent)
+    if runtime_bin and runtime_bin not in ":".join(path_parts).split(":"):
+        path_parts.append(runtime_bin)
+    env["PATH"] = ":".join(path_parts)
     # Keep Go / Swift / Clang caches inside /tmp so Codex workspace-write sandbox can run tests cleanly
     env.setdefault("GOCACHE", "/tmp/devflow-gocache")
     env.setdefault("CLANG_MODULE_CACHE_PATH", "/tmp/devflow-clang-cache")

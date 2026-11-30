@@ -145,3 +145,17 @@ def test_resolve_mentioned_roles_matches_by_open_id_and_ignores_humans():
         by_name,
     )
     assert ok_fb is True and roles_fb == ()
+
+
+
+def test_build_subprocess_env_appends_runtime_venv_bin(tmp_path: Path):
+    import sys
+    from devflow.runners import build_subprocess_env, detect_host_capabilities
+    from tests.test_pipeline import _make_cfg
+
+    cfg = _make_cfg(tmp_path)
+    env = build_subprocess_env(cfg)
+    runtime_bin = str(Path(sys.executable).parent)
+    assert runtime_bin in env["PATH"].split(":")
+    caps = detect_host_capabilities(cfg)
+    assert "pytest" in caps["available"]
