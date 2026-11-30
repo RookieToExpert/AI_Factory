@@ -48,6 +48,7 @@ class Task:
     dev_session_id: str | None = None
     dev_session_model: str | None = None
     dev_session_at: str | None = None
+    dev_round: int = 0
 
     @property
     def plan(self) -> dict[str, Any] | None:
@@ -144,6 +145,8 @@ class TaskStore:
             for col in ("plan_session_id", "dev_session_id", "dev_session_model", "dev_session_at"):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+            if "dev_round" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN dev_round INTEGER NOT NULL DEFAULT 0")
 
     def mark_message_seen(self, message_id: str) -> bool:
         """Returns True if this message_id is new, False if duplicate."""

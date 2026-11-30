@@ -245,6 +245,25 @@ def get_diff_between(cfg: AppConfig, wt_path: Path, from_sha: str | None, to_sha
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def _resolve_test_command(cmd: tuple[str, ...], wt_path: Path, env: dict[str, str]) -> list[str]:
+    """Resolve bare `pytest` cleanly into local/runtime virtualenvs when not globally on PATH."""
+    import sys
+
+    argv = list(cmd)
+    if not argv or argv[0] != "pytest":
+        return argv
+    if shutil.which("pytest", path=env.get("PATH", "")):
+        return argv
+    for rel in (".venv/bin/pytest", ".local/venv/bin/pytest", "venv/bin/pytest"):
+        candidate = wt_path / rel
+        if candidate.is_file():
+            return [str(candidate), *argv[1:]]
+    runtime_pytest = Path(sys.executable).parent / "pytest"
+    if runtime_pytest.is_file():
+        return [str(runtime_pytest), *argv[1:]]
+    return argv
+
+
 def run_project_tests(cfg: AppConfig, project: ProjectConfig, wt_path: Path) -> TestReport:
     """Independently run all configured test commands (never trust model self-reports)."""
     if not project.test_commands:
@@ -256,9 +275,10 @@ def run_project_tests(cfg: AppConfig, project: ProjectConfig, wt_path: Path) -> 
     results_brief: list[str] = []
 
     for cmd in project.test_commands:
+        resolved = _resolve_test_command(cmd, wt_path, env)
         cmd_str = " ".join(cmd)
         try:
-            proc = _run(list(cmd), cwd=wt_path, env=env, timeout=300, check=False)
+            proc = _run(resolved, cwd=wt_path, env=env, timeout=300, check=False)
             ok = proc.returncode == 0
             results_brief.append(f"{'✅' if ok else '❌'} `{cmd_str}` (rc={proc.returncode})")
             outputs.append(f"$ {cmd_str}\n[exit={proc.returncode}]\n{proc.stdout}\n{proc.stderr}")

@@ -1,0 +1,113 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+from devflow.feishu import build_feishu_card
+from devflow.store import TaskStore
+from devflow.pipeline import Orchestrator
+from devflow.web import _model_metrics, resolve_web_base_url, task_web_url
+
+
+def test_feishu_card_at_color_and_title():
+    card = build_feishu_card('<at user_id="ou_test"></at> ✅ **完成**')
+    assert card["header"]["template"] == "green"
+    assert card["header"]["title"]["content"] == "✅ 完成"
+    assert "<at id=ou_test></at>" in card["elements"][0]["content"]
+
+
+def test_feishu_card_color_inference():
+    assert build_feishu_card("⏸ paused")["header"]["template"] == "orange"
+    assert build_feishu_card("❌ failed")["header"]["template"] == "red"
+    assert build_feishu_card("📋 plan")["header"]["template"] == "blue"
+
+
+def test_web_deep_link_public_override():
+    cfg = SimpleNamespace(web=SimpleNamespace(public_url="https://console.example/", host="127.0.0.1", port=8787))
+    assert resolve_web_base_url(cfg) == "https://console.example"
+    assert task_web_url(cfg, "DF-1", "plan") == "https://console.example/?task=DF-1&sub=plan"
+
+
+def test_dev_round_uses_history(tmp_path: Path):
+    store = TaskStore(tmp_path / "state.db")
+    task = store.create_task(chat_id="c", root_message_id="m", thread_id=None, project_id=None, request_text="x", preset=None)
+    store.log_event(task.id, "DEVELOPING", "dev_done", "r1")
+    orch = object.__new__(Orchestrator)
+    orch.store = store
+    assert orch._next_dev_round(store.get_task(task.id)) == 2
+    assert store.get_task(task.id).dev_round == 2
+
+
+def test_model_metrics_reconciles_old_finished_lines(tmp_path: Path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "devflow.log").write_text(
+        "Starting t stage=plan cli=agy model=claude-opus-5-5-high effort=high\n"
+        "Finished t stage=plan cli=agy in 1.0s\n"
+        "Transient capacity hit on agy/claude-opus-5-5-high\n"
+        "resuming session s on agy/claude-opus-5-5-high\n",
+        encoding="utf-8",
+    )
+    role = SimpleNamespace(model="claude-opus-5-5-high", fallback=())
+    cfg = SimpleNamespace(logs_dir=logs, roles={"supervisor": role})
+    orch = SimpleNamespace(cfg=cfg, store=SimpleNamespace(list_recent_events=lambda _limit: []))
+    metrics = _model_metrics(orch, cfg)["claude-opus-5-5-high"]
+    assert metrics["starts"] == metrics["completions"] == 1
+    assert metrics["capacity_hits"] == metrics["resumes"] == 1
+
+
+
+def test_model_metrics_ignores_fraction_in_resume_line(tmp_path: Path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "devflow.log").write_text(
+        "2026-11-30 13:09:11 WARNING Transient capacity hit on codex/gpt-6.2-astra "
+        "(progress=True, consec_miss=0/5, resume=13/80); cooling down 8s and resuming session sid-1\n",
+        encoding="utf-8",
+    )
+    role = SimpleNamespace(model="gpt-6.2-astra", fallback=())
+    cfg = SimpleNamespace(logs_dir=logs, roles={"dev": role})
+    orch = SimpleNamespace(cfg=cfg, store=SimpleNamespace(list_recent_events=lambda _limit: []))
+    all_metrics = _model_metrics(orch, cfg)
+    assert "80" not in all_metrics
+    assert all_metrics["gpt-6.2-astra"]["capacity_hits"] == 1
+    assert all_metrics["gpt-6.2-astra"]["resumes"] == 1
+
+
+def test_resolve_pytest_uses_worktree_or_runtime_venv(tmp_path: Path, monkeypatch):
+    from devflow.git_ops import _resolve_test_command
+
+    monkeypatch.setattr("devflow.git_ops.shutil.which", lambda _name, path=None: None)
+    wt = tmp_path / "wt"
+    venv_pytest = wt / ".venv" / "bin" / "pytest"
+    venv_pytest.parent.mkdir(parents=True)
+    venv_pytest.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    resolved = _resolve_test_command(("pytest", "-v"), wt, {"PATH": "/usr/bin"})
+    assert resolved == [str(venv_pytest), "-v"]
+
+
+def test_probe_python_without_global_pytest_suggests_venv_setup(tmp_path: Path, monkeypatch):
+    import subprocess
+    from devflow.project_admin import probe_github_repo
+    from devflow.config import AppConfig, FeishuConfig, PipelineConfig, ProxyConfig
+
+    mirror = tmp_path / "repos" / "demo"
+    mirror.mkdir(parents=True)
+    (mirror / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        env_path="/usr/bin:/bin",
+        proxy=ProxyConfig(),
+        feishu=FeishuConfig("", "", False, {}),
+        roles={},
+        effort_presets={},
+        pipeline=PipelineConfig(),
+        projects={},
+    )
+    monkeypatch.setattr("devflow.project_admin.ensure_clean_mirror", lambda _c, _p: mirror)
+    monkeypatch.setattr("devflow.project_admin.subprocess.run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", ""))
+    monkeypatch.setattr("shutil.which", lambda _n, path=None: None)
+
+    res = probe_github_repo(cfg, "owner/demo")
+    assert res["setup_commands"][0] == ["python3", "-m", "venv", ".venv"]
+    assert res["test_commands"] == [[".venv/bin/pytest", "-v"]]

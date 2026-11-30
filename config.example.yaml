@@ -18,6 +18,7 @@ web:
   port: 8787
   auth_token_file: ~/dev/devflow/bots/web_token
   require_auth_local: false
+  # public_url: "" # Optional override for clickable links in Feishu cards (auto-detects LAN IP by default)
 
 feishu:
   chat_id: oc_replace_with_your_group_chat_id

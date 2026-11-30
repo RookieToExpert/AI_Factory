@@ -159,16 +159,34 @@ def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
     except Exception:
         project.mkdir(parents=True, exist_ok=True)
     files = {p.name for p in project.iterdir()} if project.is_dir() else set()
-    tests: list[list[str]] = []; stacks: list[str] = []
+    env_path = build_subprocess_env(cfg).get("PATH", "")
+    import shutil
+    tests: list[list[str]] = []; setup_commands: list[list[str]] = []; stacks: list[str] = []
     if "go.mod" in files: stacks.append("Go"); tests.append(["go", "test", "-mod=readonly", "./..."])
     if "Package.swift" in files: stacks.append("Swift"); tests.append(["swift", "test"])
     if "Makefile" in files and "test:" in (project / "Makefile").read_text(errors="ignore"): tests.append(["make", "test"])
-    if "pyproject.toml" in files: stacks.append("Python"); tests.append(["pytest"])
+    if "pyproject.toml" in files or "requirements.txt" in files:
+        stacks.append("Python")
+        if shutil.which("uv", path=env_path) and "pyproject.toml" in files:
+            setup_commands.append(["uv", "sync"])
+            tests.append(["uv", "run", "pytest", "-v"])
+        elif shutil.which("pytest", path=env_path):
+            tests.append(["pytest", "-v"])
+        else:
+            setup_commands.append(["python3", "-m", "venv", ".venv"])
+            if "pyproject.toml" in files:
+                setup_commands.append([".venv/bin/pip", "install", "-q", "-e", ".", "pytest"])
+            else:
+                setup_commands.append([".venv/bin/pip", "install", "-q", "-r", "requirements.txt", "pytest"])
+            tests.append([".venv/bin/pytest", "-v"])
     if "package.json" in files:
         stacks.append("JavaScript")
         try:
-            if "test" in (json.loads((project / "package.json").read_text()).get("scripts") or {}): tests.append(["npm", "test"])
+            if "test" in (json.loads((project / "package.json").read_text()).get("scripts") or {}):
+                setup_commands.append(["npm", "ci"] if "package-lock.json" in files else ["npm", "install"])
+                tests.append(["npm", "test"])
         except Exception: pass
     return {"id": suggested, "label": data.get("name", suggested), "aliases": [suggested], "repository": value,
             "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main"), "stack": " / ".join(stacks),
-            "description": data.get("description") or "", "test_commands": tests, "deploy": {"type": "none"}}
+            "description": data.get("description") or "", "test_commands": tests, "setup_commands": setup_commands,
+            "shared_links": [], "deploy": {"type": "none"}}

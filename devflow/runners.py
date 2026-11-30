@@ -434,7 +434,7 @@ class CLIRunner:
                 raise ValueError(f"Unsupported CLI backend: {role_cfg.cli}")
 
         duration = round(time.monotonic() - started, 1)
-        log.info("Finished %s stage=%s cli=%s in %.1fs", task_id, stage, role_cfg.cli, duration)
+        log.info("Finished %s stage=%s cli=%s model=%s effort=%s in %.1fs", task_id, stage, role_cfg.cli, role_cfg.model, role_cfg.effort, duration)
         (task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",

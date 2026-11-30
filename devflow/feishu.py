@@ -14,7 +14,7 @@ import logging
 import re
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
@@ -24,6 +24,29 @@ from .config import BotConfig, FeishuConfig
 log = logging.getLogger("devflow.feishu")
 
 FEISHU_ORIGIN = "https://open.feishu.cn/open-apis"
+
+
+def build_feishu_card(text: str, *, title: str = "", template: str = "") -> dict[str, Any]:
+    """Build a schema 1.0 interactive markdown card for Feishu."""
+    card_markdown = re.sub(r'<at\s+user_id="([^"]+)"\s*>\s*</at>', r"<at id=\1></at>", text)
+    if not template:
+        if any(marker in text for marker in ("🚀", "✅", "审核通过")):
+            template = "green"
+        elif any(marker in text for marker in ("🛑", "❌")):
+            template = "red"
+        elif any(marker in text for marker in ("⚠️", "⏸")):
+            template = "orange"
+        else:
+            template = "blue"
+    resolved_title = title.strip()
+    if not resolved_title:
+        first = re.sub(r"^\s*<at[^>]*>\s*</at>\s*", "", text, count=1).splitlines()[0] if text else "DevFlow"
+        resolved_title = re.sub(r"[*`]", "", first).strip()[:60] or "DevFlow"
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": resolved_title}},
+        "elements": [{"tag": "markdown", "content": card_markdown}],
+    }
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -116,16 +139,21 @@ class BotSender:
     def reply_thread(self, parent_message_id: str, text: str, dedup_key: str) -> str:
         """Reply inside the task's Feishu thread with idempotent UUID."""
         dedup = str(uuid.uuid5(uuid.NAMESPACE_URL, f"devflow/{self.cfg.role}/{parent_message_id}/{dedup_key}"))
-        res = _feishu_api(
-            f"/im/v1/messages/{parent_message_id}/reply",
-            {
-                "msg_type": "text",
-                "uuid": dedup,
-                "reply_in_thread": True,
-                "content": json.dumps({"text": text}, ensure_ascii=False),
-            },
-            token=self.get_token(),
-        )
+        body = {
+            "msg_type": "interactive",
+            "uuid": dedup,
+            "reply_in_thread": True,
+            "content": json.dumps(build_feishu_card(text), ensure_ascii=False),
+        }
+        try:
+            res = _feishu_api(f"/im/v1/messages/{parent_message_id}/reply", body, token=self.get_token())
+        except Exception as exc:
+            if "230028" in str(exc) or _is_retryable_feishu_error(exc):
+                raise
+            fallback = dict(body)
+            fallback["msg_type"] = "text"
+            fallback["content"] = json.dumps({"text": text}, ensure_ascii=False)
+            res = _feishu_api(f"/im/v1/messages/{parent_message_id}/reply", fallback, token=self.get_token())
         return res["data"]["message_id"]
 
     def send_chat(self, chat_id: str, text: str, dedup_key: str) -> str:
@@ -173,6 +201,7 @@ class Notifier:
         text: str,
         dedup_key: str,
         mention_owner: bool = False,
+        fallback_url: str = "",
     ) -> None:
         prefix = f'<at user_id="{self.cfg.owner_open_id}"></at> ' if mention_owner else ""
         full_text = prefix + text
@@ -211,7 +240,8 @@ class Notifier:
                     try:
                         sender.reply_thread(
                             parent_message_id,
-                            f"{prefix}⚠️ 该条详细内容触发了飞书内容审核（code 230028）未能发出；完整内容已保存在本地日志目录，请查看后直接在此回复 `go`、修改意见或 `cancel`。",
+                            f"{prefix}⚠️ 该条详细内容触发了飞书内容审核（code 230028）未能发出；完整内容已保存在本地日志目录，请查看后直接在此回复 `go`、修改意见或 `cancel`。"
+                            + (f"\n[打开 Web 控制台查看详情]({fallback_url})" if fallback_url else ""),
                             f"{dedup_key}-audit-fallback",
                         )
                     except Exception:
@@ -247,6 +277,7 @@ class IncomingMessage:
     sender_open_id: str
     text: str
     mentioned_bot: bool
+    mentioned_roles: tuple[str, ...] = ()
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")
@@ -344,7 +375,23 @@ def run_supervisor_ws(
                 log.info("Ignoring empty text after parsing msg=%s", msg.message_id)
                 return
 
-            mentioned_bot = len(mentions) > 0
+            role_by_name: dict[str, str] = {}
+            for role, bot in feishu_cfg.bots.items():
+                role_by_name[role.lower()] = role
+                if bot.name:
+                    role_by_name[bot.name.lower().lstrip("@")] = role
+            mentioned_roles_list: list[str] = []
+            unknown_name = False
+            for mention in mentions:
+                raw_name = mention.get("name") if isinstance(mention, dict) else getattr(mention, "name", "")
+                name = str(raw_name or "").lstrip("@").strip().lower()
+                if not name:
+                    unknown_name = True
+                    continue
+                role = role_by_name.get(name)
+                if role and role not in mentioned_roles_list:
+                    mentioned_roles_list.append(role)
+            mentioned_bot = bool(mentioned_roles_list) or (bool(mentions) and unknown_name)
             incoming = IncomingMessage(
                 message_id=msg.message_id or "",
                 chat_id=chat_id,
@@ -354,6 +401,7 @@ def run_supervisor_ws(
                 sender_open_id=sender_id,
                 text=text,
                 mentioned_bot=mentioned_bot,
+                mentioned_roles=tuple(mentioned_roles_list),
             )
             threading.Thread(
                 target=_safe_dispatch,

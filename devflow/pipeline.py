@@ -20,6 +20,7 @@ from typing import Any
 from .config import AppConfig, ProjectConfig, RoleConfig
 from .deploy import run_post_merge_deploy
 from .feishu import IncomingMessage, Notifier
+from .web import task_web_url
 from .git_ops import (
     commit_worktree_changes,
     create_worktree,
@@ -103,6 +104,24 @@ class Orchestrator:
     def _task_lock(self, task_id: str) -> threading.Lock:
         with self._task_locks_guard:
             return self._task_locks.setdefault(task_id, threading.Lock())
+
+    def _post_notification(self, **kwargs: Any) -> None:
+        try:
+            self.notifier.post(**kwargs)
+        except TypeError as exc:
+            if "fallback_url" not in kwargs or "fallback_url" not in str(exc):
+                raise
+            kwargs.pop("fallback_url", None)
+            self.notifier.post(**kwargs)
+
+    def _next_dev_round(self, task: Task) -> int:
+        hist_rounds = sum(
+            1 for event in self.store.list_events(task.id, limit=10000)
+            if event.get("kind") in {"dev_done", "test_failed"}
+        )
+        next_round = max(task.dev_round, hist_rounds) + 1
+        self.store.update_task(task.id, dev_round=next_round)
+        return next_round
 
     def _collect_previous_reviews(self, task_id: str) -> list[dict[str, Any]]:
         """Load audit verdicts from SQLite so review standards survive restarts and pauses."""
@@ -247,8 +266,16 @@ class Orchestrator:
 
         if task.status == "NEEDS_USER":
             stage = task.paused_stage or "PLANNING"
+            target_roles = [r for r in msg.mentioned_roles if r != "supervisor"]
+            target_role = target_roles[0] if target_roles else ""
+            if target_role == "audit" and task.head_sha:
+                stage = "AUDITING"
+            elif target_role == "dev":
+                stage = "DEVELOPING"
+            elif target_role == "release" and task.pr_url:
+                stage = "RELEASING"
             if normalized not in {"retry", "继续", "resume"}:
-                self.store.append_user_note(task.id, stage, msg.text.strip())
+                self.store.append_user_note(task.id, f"{stage}@{target_role}" if target_role else stage, msg.text.strip())
             self.registry.clear_cancel(task.id)
             # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
             if stage == "DEVELOPING" and task.rework_count >= self.cfg.pipeline.max_rework:
@@ -279,7 +306,7 @@ class Orchestrator:
                 remove_worktree(self.cfg, self.cfg.projects[task.project_id], Path(task.worktree_path))
             except Exception:
                 log.exception("Worktree cleanup failed for %s", task_id)
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=task.root_message_id,
             text=f"🛑 `{task_id}` 已终止（{reason}）。" + ("已强杀运行中的子进程。" if killed else ""),
@@ -328,7 +355,7 @@ class Orchestrator:
         )
         self.store.log_event(task_id, stage, "needs_user", question)
         log.warning("Task %s paused at %s (NEEDS_USER): %s", task_id, stage, question[:200])
-        self.notifier.post(
+        self._post_notification(
             role=role,
             parent_message_id=task.root_message_id,
             text=(
@@ -338,6 +365,7 @@ class Orchestrator:
             ),
             dedup_key=f"pause-{stage}-{task.updated_at}",
             mention_owner=True,
+            fallback_url=task_web_url(self.cfg, task_id, "plan"),
         )
 
     # ------------------------------------------------------------------
@@ -425,7 +453,9 @@ class Orchestrator:
                 status="AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
                 last_question=None,
             )
-            self.store.log_event(task_id, "PLANNING", "plan_ready", plan.get("title", ""), plan)
+            plan_payload = dict(plan)
+            plan_payload["_meta"] = {"cli": res.cli, "model": res.model, "effort": res.effort, "duration_sec": res.duration_sec}
+            self.store.log_event(task_id, "PLANNING", "plan_ready", plan.get("title", ""), plan_payload)
             plan_card_full = self._format_plan_card(task, plan, res.duration_sec, res.model, res.effort)
             try:
                 plan_dir = self.cfg.logs_dir / task_id
@@ -434,12 +464,13 @@ class Orchestrator:
             except Exception:
                 log.exception("Failed to write plan.md for %s", task_id)
             plan_card_brief = self._format_plan_card_brief(task, plan, res.duration_sec, res.model, res.effort)
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=plan_card_brief,
                 dedup_key=f"plan-{task.updated_at}",
                 mention_owner=self.cfg.pipeline.require_plan_approval,
+                fallback_url=task_web_url(self.cfg, task_id, "plan"),
             )
 
         if not self.cfg.pipeline.require_plan_approval:
@@ -513,30 +544,30 @@ class Orchestrator:
                 return task
 
             if stage == "DEVELOPING":
-                attempt = task.rework_count + 1
+                round_num = self._next_dev_round(task)
                 task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
                 dev_role = self.cfg.role_with_preset("dev", task.preset)
                 self.notifier.post(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=(
-                        f"🛠 `{task_id}` 开始第 {attempt} 轮开发 (`{project.id}` · "
+                        f"🛠 `{task_id}` 开始第 {round_num} 轮开发 (`{project.id}` · "
                         f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
                     ),
-                    dedup_key=f"dev-start-{attempt}-{task.updated_at}",
+                    dedup_key=f"dev-start-{round_num}-{task.updated_at}",
                 )
                 try:
                     warm_sid = _eligible_warm_dev_session(task, dev_role)
                     if warm_sid:
                         parts = ["继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"]
-                        if attempt > 1 and task.last_review:
+                        if round_num > 1 and task.last_review:
                             issues = "\n".join(f"- {i}" for i in task.last_review.get("blocking_issues", []))
-                            parts.append(f"审核打回意见（第 {attempt} 轮修复，必须逐条解决）：\n{issues}")
+                            parts.append(f"审核打回意见（第 {round_num} 轮修复，必须逐条解决）：\n{issues}")
                         if task.user_notes:
                             parts.append(f"用户最新补充：{task.user_notes[-1]['text']}")
-                        if attempt > 1 and last_failed_test_output:
+                        if round_num > 1 and last_failed_test_output:
                             parts.append(
-                                f"## 编排器实测失败输出（第 {attempt} 轮修复，必须修复至全绿）\n"
+                                f"## 编排器实测失败输出（第 {round_num} 轮修复，必须修复至全绿）\n"
                                 "以下是编排器在宿主机真实环境中运行项目测试命令后的失败输出，请直接定位根因并修复：\n"
                                 f"```\n{last_failed_test_output[-4000:]}\n```"
                             )
@@ -546,11 +577,11 @@ class Orchestrator:
                             project=project,
                             plan=plan,
                             user_notes=task.user_notes,
-                            review_feedback=task.last_review if attempt > 1 else None,
-                            attempt=attempt,
+                            review_feedback=task.last_review if round_num > 1 else None,
+                            attempt=round_num,
                             memory_context=self.memory.compose_for("dev", task.project_id),
                             bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
-                            last_test_output=(last_failed_test_output[-4000:] if attempt > 1 else ""),
+                            last_test_output=(last_failed_test_output[-4000:] if round_num > 1 else ""),
                         )
 
                     def _save_dev_sid(sid: str) -> None:
@@ -563,16 +594,16 @@ class Orchestrator:
 
                     dev_res = self.runner.run_structured(
                         task_id=task_id,
-                        stage=f"dev-r{attempt}",
+                        stage=f"dev-r{round_num}",
                         role_cfg=dev_role,
                         prompt=dev_prompt,
                         schema=DEV_SCHEMA,
                         cwd=wt_path,
                         read_only=False,
-                        on_failover=self._make_failover_notifier(task, "dev", f"dev-r{attempt}"),
+                        on_failover=self._make_failover_notifier(task, "dev", f"dev-r{round_num}"),
                         resume_session_id=warm_sid,
                         on_session_id=_save_dev_sid,
-                        on_heartbeat=self._make_heartbeat_notifier(task, "dev", f"第{attempt}轮开发"),
+                        on_heartbeat=self._make_heartbeat_notifier(task, "dev", f"第{round_num}轮开发"),
                     )
                     if dev_res.cli == "codex" and dev_res.session_id and dev_res.model == dev_role.model:
                         _save_dev_sid(dev_res.session_id)
@@ -590,7 +621,7 @@ class Orchestrator:
 
                 # Commit worktree & check Hard Circuit Breaker #3 (empty / identical diff)
                 try:
-                    commit_msg = f"{task_id}: {plan.get('title', 'update')} (r{attempt})"
+                    commit_msg = f"{task_id}: {plan.get('title', 'update')} (r{round_num})"
                     commit_prev_sha = prev_commit_sha
                     head_sha, diff_text, diff_hash = commit_worktree_changes(
                         self.cfg, wt_path, base_sha, commit_msg
@@ -607,7 +638,7 @@ class Orchestrator:
                         task_id,
                         "DEVELOPING",
                         "dev",
-                        f"🛑 无进展熔断：第 {attempt} 轮开发未产生任何代码改动（diff 为空）。\n"
+                        f"🛑 无进展熔断：第 {round_num} 轮开发未产生任何代码改动（diff 为空）。\n"
                         f"开发说明：{last_dev_result.get('summary', '无')}",
                     )
                     return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -617,7 +648,7 @@ class Orchestrator:
                         task_id,
                         "DEVELOPING",
                         "dev",
-                        f"🛑 重复改动熔断：第 {attempt} 轮返工产出的 diff 与上一轮完全一致（原地打转），已立刻停机止损。",
+                        f"🛑 重复改动熔断：第 {round_num} 轮返工产出的 diff 与上一轮完全一致（原地打转），已立刻停机止损。",
                     )
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
@@ -637,8 +668,8 @@ class Orchestrator:
                         task_id,
                         "DEVELOPING",
                         "test_failed",
-                        f"r{attempt} sha={head_sha[:8]} {test_report.summary}",
-                        {"dev": last_dev_result, "tests": test_report.summary},
+                        f"r{round_num} sha={head_sha[:8]} {test_report.summary}",
+                        {"dev": last_dev_result, "tests": test_report.summary, "_meta": {"cli": dev_res.cli, "model": dev_res.model, "effort": dev_res.effort, "duration_sec": dev_res.duration_sec}},
                     )
                     if task.rework_count >= self.cfg.pipeline.max_rework:
                         self._pause_for_user(
@@ -662,7 +693,7 @@ class Orchestrator:
                             f"（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
                             f"- {test_report.summary}"
                         ),
-                        dedup_key=f"test-failed-{attempt}-{head_sha[:8]}",
+                        dedup_key=f"test-failed-{round_num}-{head_sha[:8]}",
                     )
                     stage = "DEVELOPING"
                     continue
@@ -675,7 +706,7 @@ class Orchestrator:
                         f"## DevFlow Task `{task_id}`\n\n"
                         f"**需求**：{task.request_text}\n\n"
                         f"**方案摘要**：{plan.get('summary', '')}\n\n"
-                        f"**开发摘要 (r{attempt})**：{last_dev_result.get('summary', '')}\n\n"
+                        f"**开发摘要 (r{round_num})**：{last_dev_result.get('summary', '')}\n\n"
                         f"**编排器独立测试**：{test_report.summary}\n"
                     )
                     pr_number, pr_url = push_and_upsert_pr(
@@ -696,26 +727,26 @@ class Orchestrator:
                     task_id,
                     "DEVELOPING",
                     "dev_done",
-                    f"r{attempt} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
-                    {"dev": last_dev_result, "tests": test_report.summary},
+                    f"r{round_num} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
+                    {"dev": last_dev_result, "tests": test_report.summary, "_meta": {"cli": dev_res.cli, "model": dev_res.model, "effort": dev_res.effort, "duration_sec": dev_res.duration_sec}},
                 )
                 self.notifier.post(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=(
-                        f"✅ 第 {attempt} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）\n"
+                        f"✅ 第 {round_num} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）\n"
                         f"- 摘要：{last_dev_result.get('summary', '')}\n"
                         f"- 实测：{test_report.summary}\n"
                         f"- Commit：`{head_sha[:8]}`\n"
                         f"- PR：{pr_url}\n"
                         "移交审计 Bot 独立审查。"
                     ),
-                    dedup_key=f"dev-done-{attempt}-{head_sha[:8]}",
+                    dedup_key=f"dev-done-{round_num}-{head_sha[:8]}",
                 )
                 stage = "AUDITING"
 
             if stage == "AUDITING":
-                attempt = task.rework_count + 1
+                round_num = max(task.dev_round, task.rework_count + 1)
                 task = self.store.update_task(task_id, status="AUDITING", paused_stage=None)
                 audit_role = self.cfg.role_with_preset("audit", task.preset)
 
@@ -733,23 +764,23 @@ class Orchestrator:
                         dev_result=last_dev_result,
                         diff_text=last_diff_text,
                         test_report=last_test_report_text,
-                        attempt=attempt,
+                        attempt=round_num,
                         memory_context=self.memory.compose_for("audit", task.project_id),
                         bot_name=audit_role.display_name, custom_system_prompt=audit_role.system_prompt,
                         previous_reviews=self._collect_previous_reviews(task_id),
-                        incremental_diff=last_incremental_diff if attempt > 1 else "",
+                        incremental_diff=last_incremental_diff if round_num > 1 else "",
                         host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
                     )
                     audit_res = self.runner.run_structured(
                         task_id=task_id,
-                        stage=f"audit-r{attempt}",
+                        stage=f"audit-r{round_num}",
                         role_cfg=audit_role,
                         prompt=audit_prompt,
                         schema=AUDIT_SCHEMA,
                         cwd=wt_path,
                         read_only=True,
-                        on_failover=self._make_failover_notifier(task, "audit", f"audit-r{attempt}"),
-                        on_heartbeat=self._make_heartbeat_notifier(task, "audit", f"第{attempt}轮审核"),
+                        on_failover=self._make_failover_notifier(task, "audit", f"audit-r{round_num}"),
+                        on_heartbeat=self._make_heartbeat_notifier(task, "audit", f"第{round_num}轮审核"),
                     )
                 except CancelledError:
                     return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -759,7 +790,9 @@ class Orchestrator:
 
                 audit_data = audit_res.data
                 self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
-                self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_data)
+                audit_payload = dict(audit_data)
+                audit_payload["_meta"] = {"cli": audit_res.cli, "model": audit_res.model, "effort": audit_res.effort, "duration_sec": audit_res.duration_sec}
+                self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_payload)
 
                 verdict = audit_data.get("status")
                 if verdict in ("needs_user", "blocked"):
@@ -784,7 +817,7 @@ class Orchestrator:
                             f"- 结论：{audit_data.get('summary', '')}{note_str}\n"
                             "移交发布 Bot 合并并部署。"
                         ),
-                        dedup_key=f"audit-pass-{attempt}-{(task.head_sha or '')[:8]}",
+                        dedup_key=f"audit-pass-{round_num}-{(task.head_sha or '')[:8]}",
                     )
                     stage = "RELEASING"
                     break
@@ -809,12 +842,12 @@ class Orchestrator:
                     role="audit",
                     parent_message_id=task.root_message_id,
                     text=(
-                        f"⚠️ 第 {attempt} 轮审查打回（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
+                        f"⚠️ 第 {round_num} 轮审查打回（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
                         f"- 摘要：{audit_data.get('summary', '')}\n"
                         f"- 阻塞项：\n{issues_md}\n"
                             "退回开发 Bot 修复。"
                     ),
-                    dedup_key=f"audit-reject-{attempt}-{(task.head_sha or '')[:8]}",
+                    dedup_key=f"audit-reject-{round_num}-{(task.head_sha or '')[:8]}",
                 )
                 stage = "DEVELOPING"
 
@@ -866,7 +899,9 @@ class Orchestrator:
 
             remove_worktree(self.cfg, project, wt_path)
             task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
-            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, rel_res.data)
+            release_payload = dict(rel_res.data)
+            release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
+            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
             self.notifier.post(
                 role="release",
                 parent_message_id=task.root_message_id,
@@ -912,58 +947,24 @@ class Orchestrator:
     def _format_plan_card_brief(
         self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
     ) -> str:
-        """Concise, high-level plan overview for Feishu (full code details live in logs/<id>/plan.md)."""
-        def _brief_item(text: str, limit: int = 85) -> str:
-            s = re.sub(r"^\s*\d+[\.\、\)]\s*", "", str(text).strip())
-            s = " ".join(s.split())
-            # Keep only the first sentence when concise enough, otherwise trim cleanly
-            for sep in ("。", "；", "; "):
-                pos = s.find(sep)
-                if 12 <= pos <= limit:
-                    return s[: pos + (1 if sep != "; " else 0)].rstrip()
-            return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
-
-        raw_files = plan.get("files_to_change") or []
-        short_files = [Path(f).name for f in raw_files[:8]]
-        file_line = "、".join(f"`{n}`" for n in short_files) if short_files else "由开发按架构定位"
-        if len(raw_files) > 8:
-            file_line += f" 等共 {len(raw_files)} 个文件"
-
-        raw_steps = plan.get("implementation_steps") or []
-        steps_lines = [f"  {idx}. {_brief_item(s, 85)}" for idx, s in enumerate(raw_steps[:8], 1)]
-        if len(raw_steps) > 8:
-            steps_lines.append(f"  …（共 {len(raw_steps)} 步，细节见本地 plan.md）")
-        steps_block = "\n".join(steps_lines)
-
-        raw_criteria = plan.get("acceptance_criteria") or []
-        criteria_lines = [f"  - {_brief_item(c, 85)}" for c in raw_criteria[:5]]
-        if len(raw_criteria) > 5:
-            criteria_lines.append(f"  - …（共 {len(raw_criteria)} 项验收标准）")
-        criteria_block = "\n".join(criteria_lines)
-
-        raw_risks = plan.get("risks") or []
-        risk_block = ""
-        if raw_risks:
-            r_lines = [f"  - {_brief_item(r, 85)}" for r in raw_risks[:4]]
-            risk_block = "\n⚠️ **主要风险**：\n" + "\n".join(r_lines)
-
-        summary = str(plan.get("summary", "")).strip()
-        if len(summary) > 420:
-            summary = summary[:419].rstrip() + "…"
-
+        """Safe Feishu overview with a Web Console deep link."""
+        title = str(plan.get("title", "")).strip()
+        n_files = len(plan.get("files_to_change") or [])
+        n_steps = len(plan.get("implementation_steps") or [])
+        n_criteria = len(plan.get("acceptance_criteria") or [])
+        plan_url = task_web_url(self.cfg, task.id, "plan")
         footer = (
-            "\n\n👉 **请确认**：回复 `go` 开始自动开发→审核→合并发布；直接回复意见可修订方案；回复 `cancel` 取消。"
+            "👉 回复 `go` 开始自动开发→审核→合并发布；直接回复修改意见可修订方案；回复 `cancel` 取消。"
             if self.cfg.pipeline.require_plan_approval
             else ""
         )
         return (
-            f"📋 **方案概览** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
-            f"**标题**：{plan.get('title', '')}\n"
-            f"**思路与架构**：{summary}\n\n"
-            f"📁 **涉及文件**：{file_line}\n\n"
-            f"📝 **实施要点**：\n{steps_block}\n\n"
-            f"🎯 **核心验收**：\n{criteria_block}{risk_block}\n"
-            f"📄 完整架构细节已存本地：`~/dev/devflow/logs/{task.id}/plan.md`{footer}"
+            f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
+            f"**标题**：{title}\n"
+            f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准\n"
+            f"🔗 **查看完整方案**：[点击在 Web 控制台查看完整 Plan]({plan_url})\n"
+            f"本地文件：`logs/{task.id}/plan.md`\n\n"
+            f"{footer}"
         )
 
     def _format_task_brief(self, t: Task) -> str:

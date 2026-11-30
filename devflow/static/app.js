@@ -48,6 +48,36 @@ function esc(value) {
   ));
 }
 
+function renderMarkdown(md) {
+  const lines = String(md ?? "").split("\n");
+  const out = [];
+  let inCode = false;
+  for (const raw of lines) {
+    if (raw.trim().startsWith("```")) {
+      out.push(inCode ? "</code></pre>" : "<pre class=\"md-code\"><code>");
+      inCode = !inCode;
+    } else if (inCode) out.push(esc(raw) + "\n");
+    else {
+      const line = esc(raw);
+      if (/^###\s+/.test(line)) out.push(`<h4>${line.slice(4)}</h4>`);
+      else if (/^##\s+/.test(line)) out.push(`<h3>${line.slice(3)}</h3>`);
+      else if (/^#\s+/.test(line)) out.push(`<h2>${line.slice(2)}</h2>`);
+      else if (/^\s*[-*]\s+/.test(line)) out.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
+      else if (/^\s*\d+[.)]\s+/.test(line)) out.push(`<li>${line.replace(/^\s*\d+[.)]\s+/, "")}</li>`);
+      else if (!line.trim()) out.push("<br>");
+      else out.push(`<p>${line}</p>`);
+    }
+  }
+  let html = out.join("").replace(/(<li>.*?<\/li>)+/gs, (block) => `<ul>${block}</ul>`);
+  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
+    const safe = /^(https?:\/\/|\/)/i.test(url) ? url : "#";
+    return `<a href="${safe}" target="_blank" rel="noopener">${label}</a>`;
+  });
+  return `<div class="md-view">${html}</div>`;
+}
+
 function fmtTime(iso) {
   if (!iso) return "-";
   try {
@@ -124,6 +154,10 @@ function closeDrawer() {
   state.drawerTaskId = null;
   $("#drawer").classList.add("hidden");
   $("#drawer-backdrop").classList.add("hidden");
+  const url = new URL(window.location.href);
+  url.searchParams.delete("task");
+  url.searchParams.delete("sub");
+  window.history.replaceState({}, "", url);
 }
 
 async function loadAuthAndChrome() {
@@ -142,6 +176,10 @@ async function loadAuthAndChrome() {
       return false;
     }
     hideLogin();
+    if (new URLSearchParams(window.location.search).get("task")) {
+      state.tab = "tasks";
+      localStorage.setItem("devflow-tab", "tasks");
+    }
     $("#health-badge").textContent = "服务在线";
     $("#health-badge").className = "badge badge-ok";
     return true;
@@ -299,9 +337,15 @@ async function renderTasks(container) {
     render();
   };
   $("#btn-new-task").onclick = () => openNewTaskModal();
-  $$("[data-task-id]").forEach((el) => {
+  $$(`[data-task-id]`).forEach((el) => {
     el.onclick = () => openTaskDrawer(el.dataset.taskId);
   });
+  const params = new URLSearchParams(window.location.search);
+  const deepTask = params.get("task");
+  if (deepTask && !state.drawerTaskId) {
+    const allowed = ["plan", "logs", "diff", "events"];
+    await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
+  }
 }
 
 function openNewTaskModal() {
@@ -345,13 +389,17 @@ function openNewTaskModal() {
   });
 }
 
-async function openTaskDrawer(taskId) {
+async function openTaskDrawer(taskId, sub = "plan") {
   stopSSE();
   state.drawerTaskId = taskId;
-  state.drawerSub = "plan";
+  state.drawerSub = ["plan", "logs", "diff", "events"].includes(sub) ? sub : "plan";
   state.selectedLogFile = "";
   $("#drawer").classList.remove("hidden");
   $("#drawer-backdrop").classList.remove("hidden");
+  const url = new URL(window.location.href);
+  url.searchParams.set("task", taskId);
+  url.searchParams.set("sub", state.drawerSub);
+  window.history.replaceState({}, "", url);
   await refreshDrawer();
 }
 
@@ -367,6 +415,10 @@ async function refreshDrawer() {
     b.classList.toggle("active", b.dataset.sub === state.drawerSub);
     b.onclick = () => {
       state.drawerSub = b.dataset.sub;
+      const url = new URL(window.location.href);
+      url.searchParams.set("task", state.drawerTaskId);
+      url.searchParams.set("sub", state.drawerSub);
+      window.history.replaceState({}, "", url);
       renderDrawerBody(task);
       $$("#drawer-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.sub === state.drawerSub));
     };
@@ -447,7 +499,7 @@ async function renderDrawerBody(task) {
     const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : "尚未生成方案。");
     body.innerHTML = `
       <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
-      <div class="field"><label>完整方案 (plan.md)</label><div class="plan-box">${esc(planText)}</div></div>
+      <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>
       ${task.last_review ? `<div class="field"><label>最近一次审计结论</label><div class="plan-box">${esc(JSON.stringify(task.last_review, null, 2))}</div></div>` : ""}
     `;
   } else if (state.drawerSub === "logs") {
@@ -985,10 +1037,11 @@ async function renderModels(container) {
   const metricRows = Object.entries(metrics).map(([model, m]) => `
     <tr>
       <td><code>${esc(model)}</code></td>
+      <td>${m.starts || 0}</td>
+      <td>${m.completions || 0}</td>
       <td>${m.capacity_hits || 0}</td>
       <td>${m.resumes || 0}</td>
       <td>${m.failovers || 0}</td>
-      <td>${m.completions || 0}</td>
     </tr>
   `).join("");
 
@@ -1008,10 +1061,10 @@ async function renderModels(container) {
       </div>
     </div>
 
-    <h3 style="margin:6px 0 10px">模型运行与满载统计（近 5000 条日志）</h3>
+    <h3 style="margin:6px 0 10px">模型与系统</h3>
     <table style="margin-bottom:20px">
-      <thead><tr><th>模型</th><th>满载次数</th><th>同会话续跑</th><th>切模型次数</th><th>完成次数</th></tr></thead>
-      <tbody>${metricRows || `<tr><td colspan="5" class="muted">暂无统计数据</td></tr>`}</tbody>
+      <thead><tr><th>模型</th><th>启动次数</th><th>完成次数</th><th>满载次数</th><th>同会话续跑</th><th>切模型次数</th></tr></thead>
+      <tbody>${metricRows || `<tr><td colspan="6" class="muted">暂无统计数据</td></tr>`}</tbody>
     </table>
 
     <h3 style="margin:6px 0 10px">4 角色模型链热配置</h3>

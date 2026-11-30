@@ -115,6 +115,7 @@ class WebConfig:
     port: int = 8787
     auth_token_file: Path | None = None
     require_auth_local: bool = False
+    public_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         port=int(web_raw.get("port", 8787)),
         auth_token_file=_expand(str(token_file)) if token_file else None,
         require_auth_local=bool(web_raw.get("require_auth_local", False)),
+        public_url=str(web_raw.get("public_url", "")),
     )
     from .workflows import load_workflows
     return AppConfig(

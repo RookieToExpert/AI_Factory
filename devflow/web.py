@@ -64,43 +64,85 @@ def _lan_urls(host, port):
     return urls
 
 
+def resolve_web_base_url(cfg) -> str:
+    """Resolve the base URL used in user-facing links."""
+    if cfg.web.public_url.strip():
+        return cfg.web.public_url.rstrip("/")
+    urls = _lan_urls(cfg.web.host, cfg.web.port)
+    for url in urls:
+        if "127.0.0.1" not in url and "localhost" not in url:
+            return url.rstrip("/")
+    return f"http://127.0.0.1:{cfg.web.port}"
+
+
+def task_web_url(cfg, task_id: str, sub: str = "plan") -> str:
+    return f"{resolve_web_base_url(cfg)}/?task={task_id}&sub={sub}"
+
+
 def _model_metrics(orch, cfg) -> dict:
-    """Return bounded aggregate counters without exposing event payloads or logs."""
+    """Aggregate model usage from current configuration, logs, and event metadata."""
+    def blank() -> dict[str, int]:
+        return {"starts": 0, "completions": 0, "capacity_hits": 0, "resumes": 0, "failovers": 0}
+
     metrics: dict[str, dict[str, int]] = {}
     for role_cfg in orch.cfg.roles.values():
-        metrics.setdefault(role_cfg.model, {"capacity_hits": 0, "failovers": 0, "resumes": 0, "completions": 0})
+        metrics.setdefault(role_cfg.model, blank())
         for fb in role_cfg.fallback:
-            metrics.setdefault(fb.model, {"capacity_hits": 0, "failovers": 0, "resumes": 0, "completions": 0})
-    for event in orch.store.list_recent_events(5000):
-        summary = str(event.get("summary") or "")
-        kind = str(event.get("kind") or "")
-        if kind == "model_failover":
-            for model in metrics:
-                if f"/{model} ->" in summary or summary.startswith(f"{model} "):
-                    metrics[model]["failovers"] += 1
-        if kind in {"done", "dev_done", "approved"}:
-            payload = event.get("payload_json") or ""
-            for model in metrics:
-                if model in payload:
-                    metrics[model]["completions"] += 1
+            metrics.setdefault(fb.model, blank())
+    active: dict[tuple[str, str], str] = {}
+    log_completions = 0
     log_file = cfg.logs_dir / "devflow.log"
     if log_file.is_file():
         try:
-            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20000:]
             for line in lines:
-                low = line.lower()
-                is_cap = "transient capacity hit" in low or "model capacity exhausted" in low
-                is_res = "resuming session" in low
-                if not is_cap and not is_res:
-                    continue
-                for model in metrics:
-                    if f"/{model}" in line:
-                        if is_cap:
-                            metrics[model]["capacity_hits"] += 1
-                        if is_res:
-                            metrics[model]["resumes"] += 1
+                m = re.search(r"Starting (\S+) stage=(\S+) cli=(\S+) model=(\S+)", line)
+                if m:
+                    task_id, stage, _cli, model = m.groups()
+                    metrics.setdefault(model, blank())
+                    active[(task_id, stage)] = model
+                    continuation = bool(
+                        re.search(r"^(?:plan|release)-r\d+$", stage)
+                        or re.search(r"^(?:dev|audit)-r\d+-r\d+$", stage)
+                        or stage.endswith("-comeback")
+                    )
+                    if not continuation:
+                        metrics[model]["starts"] += 1
+                m = re.search(r"Finished (\S+) stage=(\S+) cli=(\S+)(?: model=(\S+))?", line)
+                if m:
+                    task_id, stage, _cli, model = m.groups()
+                    model = model or active.get((task_id, stage))
+                    if model:
+                        metrics.setdefault(model, blank())
+                        metrics[model]["completions"] += 1
+                        log_completions += 1
+                m = re.search(r"(?:Transient capacity hit on|Model capacity exhausted on|Model capacity exhausted for)\s+\S+/(\S+)", line)
+                if m:
+                    model = m.group(1).rstrip(".,);")
+                    metrics.setdefault(model, blank())["capacity_hits"] += 1
+                if "resuming session" in line.lower():
+                    m_res = re.search(r"\b(?:agy|codex|claude)/([A-Za-z0-9._-]+)", line)
+                    if m_res:
+                        model = m_res.group(1).rstrip(".,);")
+                        metrics.setdefault(model, blank())["resumes"] += 1
         except OSError:
             pass
+    events = orch.store.list_recent_events(5000)
+    for event in events:
+        summary = str(event.get("summary") or "")
+        if event.get("kind") == "model_failover":
+            match = re.search(r"\S+/(\S+)\s*->", summary)
+            if match:
+                model = match.group(1)
+                metrics.setdefault(model, blank())["failovers"] += 1
+        if not log_completions:
+            try:
+                payload = json.loads(event.get("payload_json") or "{}")
+                model = payload.get("_meta", {}).get("model") if isinstance(payload, dict) else None
+                if model:
+                    metrics.setdefault(str(model), blank())["completions"] += 1
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
     return metrics
 
 
