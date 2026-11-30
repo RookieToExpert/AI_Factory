@@ -8,6 +8,7 @@ state.db
 state.db-shm
 state.db-wal
 logs/
+attachments/
 repos/
 worktrees/
 memory/

@@ -192,6 +192,7 @@ def build_plan_prompt(
     bot_name: str = "",
     custom_system_prompt: str = "",
     host_capabilities: str = "",
+    attachments: list[str] | None = None,
 ) -> str:
     proj_lines = []
     for pid, p in cfg.projects.items():
@@ -209,6 +210,14 @@ def build_plan_prompt(
 
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
+    attach_block = ""
+    if attachments:
+        attach_lines = "\n".join(f"- `{p}`" for p in attachments)
+        attach_block = (
+            "\n\n## 用户附带的本地截图（请先直接读取/查看图片再规划）\n"
+            f"{attach_lines}\n"
+            "请使用文件读取工具直接查看上述本地图片文件以确认界面问题或报错细节，不要忽略截图。"
+        )
     return f"""你是{bot_name or 'Supervisor'}，负责通用软件工厂的架构规划。
 {custom_system_prompt}
 你的职责是：深入阅读目标项目的真实代码架构（只读分析，不要修改任何代码文件），把用户的原始需求转换成一份专业、清晰、可直接交给开发工程师照图施工的实施方案（Plan）。
@@ -219,7 +228,7 @@ def build_plan_prompt(
 {hint_line}
 
 ## 用户需求
-{request_text}{notes_block}{memory_block}{host_block}
+{request_text}{notes_block}{attach_block}{memory_block}{host_block}
 
 ## 硬性纪律
 1. 只读分析代码，**严禁修改任何文件或提交代码**。
@@ -242,6 +251,7 @@ def build_dev_prompt(
     bot_name: str = "",
     custom_system_prompt: str = "",
     last_test_output: str = "",
+    attachments: list[str] | None = None,
 ) -> str:
     notes_block = ""
     if user_notes:
@@ -259,6 +269,10 @@ Blocking Issues：
 {issues}
 """
     memory_block = f"\n\n{memory_context}" if memory_context else ""
+    attach_block = ""
+    if attachments:
+        attach_lines = "\n".join(f"- `{p}`" for p in attachments)
+        attach_block = f"\n\n## 用户附带截图（已通过命令行或本地路径提供，可结合参考）\n{attach_lines}"
     test_feedback = ""
     if last_test_output:
         test_feedback = f"""
@@ -276,7 +290,7 @@ Blocking Issues：
 ```json
 {json.dumps(plan, ensure_ascii=False, indent=2)}
 ```
-{notes_block}{rework_block}{test_feedback}{memory_block}
+{notes_block}{attach_block}{rework_block}{test_feedback}{memory_block}
 
 ## 开发与验证要求
 1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。

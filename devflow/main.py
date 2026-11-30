@@ -133,7 +133,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if cfg.web.enabled:
         handle = start_web_server(orch, scheduler)
         logging.getLogger("devflow.web").info("Web console listening at %s", handle.url)
-    run_supervisor_ws(cfg.feishu, orch.handle_incoming)
+    run_supervisor_ws(cfg.feishu, orch.handle_incoming, attachments_dir=cfg.attachments_dir)
     return 0
 
 

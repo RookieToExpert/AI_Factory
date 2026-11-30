@@ -114,6 +114,24 @@ class Orchestrator:
             kwargs.pop("fallback_url", None)
             self.notifier.post(**kwargs)
 
+    def _extract_attachment_paths(self, task: Task) -> list[Path]:
+        """Extract existing local image attachment paths safely confined under cfg.attachments_dir."""
+        root = self.cfg.attachments_dir.resolve()
+        texts = [task.request_text or "", *(n.get("text", "") for n in task.user_notes)]
+        found: list[Path] = []
+        seen: set[Path] = set()
+        for text in texts:
+            for raw in re.findall(r"\[图片:\s*([^\]]+)\]", text):
+                try:
+                    p = Path(raw.strip()).resolve()
+                    p.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                if p.is_file() and p not in seen:
+                    seen.add(p)
+                    found.append(p)
+        return found
+
     def _next_dev_round(self, task: Task) -> int:
         hist_rounds = sum(
             1 for event in self.store.list_events(task.id, limit=10000)
@@ -390,6 +408,9 @@ class Orchestrator:
                             add_dirs.append(repo_dir)
 
                 role_cfg = self.cfg.role_with_preset("supervisor", task.preset)
+                attach_paths = self._extract_attachment_paths(task)
+                if attach_paths and self.cfg.attachments_dir.is_dir():
+                    add_dirs.append(self.cfg.attachments_dir)
                 resume_sid = task.plan_session_id if role_cfg.cli == "agy" else None
                 if resume_sid:
                     latest_note = task.user_notes[-1]["text"] if task.user_notes else ""
@@ -407,8 +428,10 @@ class Orchestrator:
                 else:
                     prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
                                                memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt,
-                                               host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)))
+                                               host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
+                                               attachments=[str(p) for p in attach_paths])
 
+                extra_plan_kwargs: dict[str, Any] = {"images": attach_paths} if attach_paths else {}
                 res = self.runner.run_structured(
                     task_id=task_id,
                     stage="plan",
@@ -422,6 +445,7 @@ class Orchestrator:
                     resume_session_id=resume_sid,
                     on_session_id=lambda sid: self.store.update_task(task_id, plan_session_id=sid),
                     on_heartbeat=self._make_heartbeat_notifier(task, "supervisor", "方案分析"),
+                    **extra_plan_kwargs,
                 )
             except CancelledError:
                 return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -558,6 +582,7 @@ class Orchestrator:
                 )
                 try:
                     warm_sid = _eligible_warm_dev_session(task, dev_role)
+                    attach_paths = self._extract_attachment_paths(task)
                     if warm_sid:
                         parts = ["继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"]
                         if round_num > 1 and task.last_review:
@@ -582,6 +607,7 @@ class Orchestrator:
                             memory_context=self.memory.compose_for("dev", task.project_id),
                             bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
                             last_test_output=(last_failed_test_output[-4000:] if round_num > 1 else ""),
+                            attachments=[str(p) for p in attach_paths],
                         )
 
                     def _save_dev_sid(sid: str) -> None:
@@ -592,6 +618,7 @@ class Orchestrator:
                             dev_session_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         )
 
+                    extra_dev_kwargs: dict[str, Any] = {"images": attach_paths} if attach_paths else {}
                     dev_res = self.runner.run_structured(
                         task_id=task_id,
                         stage=f"dev-r{round_num}",
@@ -604,6 +631,7 @@ class Orchestrator:
                         resume_session_id=warm_sid,
                         on_session_id=_save_dev_sid,
                         on_heartbeat=self._make_heartbeat_notifier(task, "dev", f"第{round_num}轮开发"),
+                        **extra_dev_kwargs,
                     )
                     if dev_res.cli == "codex" and dev_res.session_id and dev_res.model == dev_role.model:
                         _save_dev_sid(dev_res.session_id)

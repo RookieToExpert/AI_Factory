@@ -201,6 +201,7 @@ class CLIRunner:
         resume_session_id: str | None = None,
         on_session_id: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[int, str], None] | None = None,
+        images: list[Path] | None = None,
     ) -> RunResult:
         candidates = [role_cfg, *role_cfg.fallback]
         last_cap_err: Exception | None = None
@@ -242,6 +243,7 @@ class CLIRunner:
                         resume_session_id=same_model_sid,
                         on_session_id=on_session_id if record_session else None,
                         on_heartbeat=on_heartbeat,
+                        images=images if total_resumes == 0 else None,
                     )
                 except ModelCapacityError as exc:
                     last_cap_err = exc
@@ -364,6 +366,7 @@ class CLIRunner:
         resume_session_id: str | None = None,
         on_session_id: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[int, str], None] | None = None,
+        images: list[Path] | None = None,
     ) -> RunResult:
         if self.registry.is_cancelled(task_id):
             raise CancelledError(f"Task {task_id} cancelled before {stage}")
@@ -416,6 +419,7 @@ class CLIRunner:
                     resume_session_id=resume_session_id,
                     on_session_id=on_session_id,
                     on_heartbeat=on_heartbeat,
+                    images=images,
                 )
             elif role_cfg.cli == "claude":
                 raw, data = self._run_claude(
@@ -771,12 +775,18 @@ class CLIRunner:
         resume_session_id: str | None = None,
         on_session_id: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[int, str], None] | None = None,
+        images: list[Path] | None = None,
     ) -> tuple[str, dict[str, Any], str | None]:
         prompt_arg = prompt
         if len(prompt.encode("utf-8")) > 200_000:
             prompt_file = out_file.with_name("prompt.md")
             prompt_file.write_text(prompt, encoding="utf-8")
             prompt_arg = f"Read the full instructions from `{prompt_file}` and follow them strictly."
+
+        image_args: list[str] = []
+        for img in images or []:
+            if Path(img).is_file():
+                image_args.extend(["-i", str(img)])
 
         sandbox_mode = "read-only" if read_only else "danger-full-access"
         if resume_session_id:
@@ -790,6 +800,7 @@ class CLIRunner:
                 "--output-schema", str(schema_file),
                 "-o", str(out_file),
                 "--skip-git-repo-check",
+                *image_args,
                 resume_session_id,
                 prompt_arg,
             ]
@@ -805,6 +816,7 @@ class CLIRunner:
                 "--output-schema", str(schema_file),
                 "-o", str(out_file),
                 "--skip-git-repo-check",
+                *image_args,
                 prompt_arg,
             ]
 

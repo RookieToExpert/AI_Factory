@@ -149,6 +149,10 @@ class AppConfig:
         return self.data_dir / "logs"
 
     @property
+    def attachments_dir(self) -> Path:
+        return self.data_dir / "attachments"
+
+    @property
     def memory_dir(self) -> Path:
         return self.data_dir / "memory"
 

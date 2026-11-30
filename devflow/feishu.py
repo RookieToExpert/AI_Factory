@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+from pathlib import Path
 import re
 import threading
 import time
@@ -283,9 +284,85 @@ class IncomingMessage:
     text: str
     mentioned_bot: bool
     mentioned_roles: tuple[str, ...] = ()
+    attachments: tuple[str, ...] = ()
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")
+_IMG_EXT_BY_CT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def extract_image_keys(content_json: str, message_type: str = "text") -> list[str]:
+    """Extract deduplicated Feishu image_key values from `image` or `post` messages."""
+    try:
+        obj = json.loads(content_json or "{}")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    keys: list[str] = []
+    if message_type == "image":
+        key = str(obj.get("image_key") or "").strip()
+        if key:
+            keys.append(key)
+        return keys
+    if message_type == "post":
+        body = obj
+        if "content" not in body:
+            for locale in ("zh_cn", "en_us", "ja_jp"):
+                if isinstance(body.get(locale), dict):
+                    body = body[locale]
+                    break
+        for line_nodes in body.get("content") or []:
+            if not isinstance(line_nodes, list):
+                continue
+            for node in line_nodes:
+                if isinstance(node, dict) and node.get("tag") == "img":
+                    key = str(node.get("image_key") or "").strip()
+                    if key and key not in keys:
+                        keys.append(key)
+    return keys
+
+
+def download_message_images(
+    sender: BotSender,
+    message_id: str,
+    image_keys: list[str],
+    dest_dir: Path,
+    max_bytes: int = 15 * 1024 * 1024,
+) -> list[Path]:
+    """Download Feishu message image resources locally so vision-capable CLIs can inspect them."""
+    if not message_id or not image_keys:
+        return []
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_msg = re.sub(r"[^A-Za-z0-9_.-]+", "_", message_id)[:80] or "msg"
+    saved: list[Path] = []
+    token = sender.get_token()
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    for idx, image_key in enumerate(image_keys[:6], 1):
+        try:
+            req = Request(
+                f"{FEISHU_ORIGIN}/im/v1/messages/{message_id}/resources/{image_key}?type=image",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with opener.open(req, timeout=20) as resp:
+                ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                raw = resp.read(max_bytes + 1)
+            if not raw or len(raw) > max_bytes:
+                log.warning("Skipping Feishu image %s (empty or >%d bytes)", image_key, max_bytes)
+                continue
+            ext = _IMG_EXT_BY_CT.get(ct, ".png")
+            out = dest_dir / f"{safe_msg}-{idx}{ext}"
+            out.write_bytes(raw)
+            saved.append(out.resolve())
+        except Exception as exc:
+            log.warning("Failed to download Feishu image %s for msg=%s: %s", image_key, message_id, exc)
+    return saved
 
 
 def parse_message_text(content_json: str, message_type: str = "text") -> str:
@@ -395,12 +472,14 @@ def resolve_mentioned_roles(
 def run_supervisor_ws(
     feishu_cfg: FeishuConfig,
     on_message: Callable[[IncomingMessage], None],
+    attachments_dir: Path | None = None,
 ) -> None:
     """Start the single Feishu WebSocket long-connection for `supervisor`."""
     import lark_oapi as lark
 
     sup_bot = feishu_cfg.bots["supervisor"]
     app_id, app_secret = sup_bot.load_credentials()
+    sup_sender = BotSender(sup_bot)
     role_by_open_id, role_by_name = _resolve_bot_identities(feishu_cfg)
     log.info("Resolved %d Feishu bot identities for mention routing", len(role_by_open_id))
 
@@ -429,11 +508,26 @@ def run_supervisor_ws(
             if feishu_cfg.chat_id and chat_id != feishu_cfg.chat_id:
                 log.info("Ignoring message from non-allowlisted chat_id (expected configured group)")
                 return
-            if msg_type not in ("text", "post"):
+            if msg_type not in ("text", "post", "image"):
                 log.info("Ignoring unsupported msg_type=%s", msg_type)
                 return
 
-            text = parse_message_text(msg.content or "{}", msg_type)
+            raw_content = msg.content or "{}"
+            text = parse_message_text(raw_content, msg_type)
+            saved_attachments: list[Path] = []
+            image_keys = extract_image_keys(raw_content, msg_type)
+            if image_keys and attachments_dir is not None and msg.message_id:
+                saved_attachments = download_message_images(
+                    sup_sender, msg.message_id, image_keys, attachments_dir
+                )
+            if saved_attachments:
+                for img_path in saved_attachments:
+                    if "[图片]" in text:
+                        text = text.replace("[图片]", f"[图片: {img_path}]", 1)
+                    else:
+                        text = f"{text}\n[图片: {img_path}]".strip()
+            elif msg_type == "image" and not text:
+                text = "[图片]"
             if not text:
                 log.info("Ignoring empty text after parsing msg=%s", msg.message_id)
                 return
@@ -449,6 +543,7 @@ def run_supervisor_ws(
                 text=text,
                 mentioned_bot=mentioned_bot,
                 mentioned_roles=mentioned_roles,
+                attachments=tuple(str(p) for p in saved_attachments),
             )
             threading.Thread(
                 target=_safe_dispatch,
