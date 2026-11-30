@@ -1,7 +1,7 @@
 const state = {
   tab: localStorage.getItem("devflow-tab") || "tasks",
   viewMode: localStorage.getItem("devflow-view") || "kanban",
-  theme: localStorage.getItem("devflow-theme") || "dark",
+  theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
   memSub: "global",
   memKey: "",
@@ -16,6 +16,37 @@ const state = {
   autoScroll: true,
   selectedLogFile: "",
 };
+
+const ICONS = {
+  kanban: '<path d="M3 4h5v16H3zm10 0h5v10h-5zm10 0h-5v16h5z"/>',
+  folder: '<path d="M3 6h7l2 2h9v12H3z"/>',
+  bot: '<rect x="4" y="6" width="16" height="13" rx="2"/><path d="M8 3v3m8-3v3M8 11h.01M16 11h.01M9 15h6"/>',
+  workflow: '<circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h5a4 4 0 0 1 4 4v6a4 4 0 0 0 4 4"/>',
+  book: '<path d="M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 0-4 4z"/><path d="M8 4v16"/>',
+  clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+  cpu: '<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3m0 14v3m-6-3v3M2 9h3m-3 6h3m14 0h3m-3-6h3"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14-4L4 9m0-4v4h4M4 13a8 8 0 0 0 14 4l2-2m0 4v-4h-4"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+};
+function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`; }
+const STATUS_META = {
+  PLANNING: ["规划中", "run"], DEVELOPING: ["开发中", "run"], AUDITING: ["审计中", "run"], RELEASING: ["发布中", "run"],
+  AWAITING_GO: ["等待批准", "signal"], NEEDS_USER: ["需要介入", "signal"], DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], CANCELLED: ["已取消", "idle"],
+};
+function statusBadge(status) { const [label, tone] = STATUS_META[status] || [status, "idle"]; return `<span class="badge" data-tone="${tone}" title="${esc(status)}">${esc(label)}</span>`; }
+
+function parseHash(value = window.location.hash) {
+  const parts = String(value || "").replace(/^#\/?/, "").split("/").filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch { return ""; }
+  });
+  if (parts[0] === "tasks" && parts[1]) return { tab: "tasks", taskId: parts[1], sub: parts[2] || "plan" };
+  return { tab: parts[0] || "tasks" };
+}
+function setHash(route) { window.location.hash = `/${String(route).replace(/^\//, "")}`; }
+const initialHash = parseHash();
+if (initialHash.tab) state.tab = initialHash.tab;
+if (initialHash.taskId && /^[A-Za-z0-9_.-]+$/.test(initialHash.taskId)) { state.drawerTaskId = initialHash.taskId; state.drawerSub = initialHash.sub; }
 
 const TAB_TITLES = {
   tasks: "任务看板",
@@ -88,12 +119,13 @@ function fmtTime(iso) {
 }
 
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, tone = "info") {
   const el = $("#toast");
   el.textContent = msg;
+  el.dataset.tone = tone;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), tone === "error" ? 5000 : 2800);
 }
 
 async function api(path, opts = {}) {
@@ -119,7 +151,59 @@ async function api(path, opts = {}) {
 }
 
 function applyTheme() {
-  document.body.classList.toggle("light", state.theme === "light");
+  document.documentElement.dataset.theme = state.theme;
+  document.documentElement.style.colorScheme = state.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = state.theme === "light" ? "#f6f5f1" : "#0f1011";
+}
+
+function mountIcons() {
+  $$("[data-icon]").forEach((el) => { el.innerHTML = icon(el.dataset.icon); });
+}
+
+function withBusy(button, action) {
+  if (!button || button.disabled) return Promise.resolve();
+  const label = button.innerHTML;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.insertAdjacentHTML("afterbegin", '<span class="spinner" aria-hidden="true"></span>');
+  let result;
+  try { result = action(); } catch (error) { button.innerHTML = label; button.disabled = false; button.removeAttribute("aria-busy"); return Promise.reject(error); }
+  return Promise.resolve(result).finally(() => { button.innerHTML = label; button.disabled = false; button.removeAttribute("aria-busy"); });
+}
+
+const overlayStack = [];
+const FOCUSABLE = "a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])";
+function openOverlay(el, returnFocus = document.activeElement) {
+  const existing = overlayStack.findIndex((entry) => entry.el === el);
+  if (existing >= 0) overlayStack.splice(existing, 1);
+  overlayStack.push({ el, returnFocus });
+  el.classList.remove("hidden");
+  const target = el.querySelector(FOCUSABLE) || el;
+  target.focus();
+}
+function closeOverlay(el) {
+  const index = overlayStack.findIndex((entry) => entry.el === el);
+  const entry = index >= 0 ? overlayStack.splice(index, 1)[0] : null;
+  el.classList.add("hidden");
+  if (entry?.returnFocus?.focus) entry.returnFocus.focus();
+}
+function closeTopOverlay() {
+  const entry = overlayStack[overlayStack.length - 1];
+  if (!entry) return false;
+  if (entry.el.id === "confirm-backdrop") $("#confirm-cancel").click();
+  else if (entry.el.id === "modal-backdrop") closeModal();
+  else closeDrawer();
+  return true;
+}
+
+function confirmDialog(message, options = {}) {
+  return new Promise((resolve) => {
+    const backdrop = $("#confirm-backdrop"); const ok = $("#confirm-ok"); const cancel = $("#confirm-cancel");
+    $("#confirm-message").textContent = message; ok.dataset.variant = options.danger === false ? "primary" : "danger";
+    const finish = (value) => { closeOverlay(backdrop); ok.onclick = cancel.onclick = null; resolve(value); };
+    ok.onclick = () => finish(true); cancel.onclick = () => finish(false); openOverlay(backdrop);
+  });
 }
 
 function showLogin() {
@@ -133,12 +217,12 @@ function hideLogin() {
 function openModal(title, html, onMount) {
   $("#modal-title").textContent = title;
   $("#modal-body").innerHTML = html;
-  $("#modal-backdrop").classList.remove("hidden");
+  openOverlay($("#modal-backdrop"));
   if (onMount) onMount($("#modal-body"));
 }
 
 function closeModal() {
-  $("#modal-backdrop").classList.add("hidden");
+  closeOverlay($("#modal-backdrop"));
   $("#modal-body").innerHTML = "";
 }
 
@@ -152,11 +236,12 @@ function stopSSE() {
 function closeDrawer() {
   stopSSE();
   state.drawerTaskId = null;
-  $("#drawer").classList.add("hidden");
+  closeOverlay($("#drawer"));
   $("#drawer-backdrop").classList.add("hidden");
   const url = new URL(window.location.href);
   url.searchParams.delete("task");
   url.searchParams.delete("sub");
+  url.hash = "";
   window.history.replaceState({}, "", url);
 }
 
@@ -190,11 +275,14 @@ async function loadAuthAndChrome() {
   }
 }
 
+let renderLoadingTimer = null;
 async function render() {
-  $$("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
+  $$("#nav button").forEach((b) => { const active = b.dataset.tab === state.tab; b.classList.toggle("active", active); b.setAttribute("aria-current", active ? "page" : "false"); });
   $("#page-title").textContent = TAB_TITLES[state.tab] || "DevFlow";
   const content = $("#content");
-  content.innerHTML = `<div class="card muted">加载中…</div>`;
+  clearTimeout(renderLoadingTimer);
+  content.innerHTML = "";
+  renderLoadingTimer = setTimeout(() => { content.innerHTML = '<div class="card skeleton" aria-label="加载中"></div>'; }, 200);
   try {
     if (state.tab === "tasks") await renderTasks(content);
     else if (state.tab === "projects") await renderProjects(content);
@@ -205,6 +293,8 @@ async function render() {
     else await renderModels(content);
   } catch (err) {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
+  } finally {
+    clearTimeout(renderLoadingTimer);
   }
 }
 
@@ -214,7 +304,7 @@ async function renderBots(container) {
   container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small">${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div><div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`).join("")}</div>`;
   $("#btn-add-bot").onclick = () => openBotModal();
   $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
-  $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message); } }; });
+  $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }; });
 }
 
 function openBotModal(bot = {}) {
@@ -226,7 +316,7 @@ async function renderWorkflows(container) {
   state.workflows = workflows;
   container.innerHTML = `<div class="toolbar"><button id="btn-add-workflow" class="btn btn-primary">+ 新建工作流</button></div><div class="grid">${workflows.map((w) => `<article class="card"><div class="task-top"><h3>${esc(w.name)}</h3><span class="badge">${esc(w.id)}</span></div><p class="muted">${esc(w.description || "")}</p><div class="pipeline">${w.steps.map((s) => `<span class="badge">${esc(s.id)} · ${esc(s.kind)}${s.bot_id ? ` · ${esc(s.bot_id)}` : ""}</span>`).join(" → ")}</div>${w.builtin ? "" : `<button class="btn btn-sm btn-danger" data-delete-workflow="${esc(w.id)}">删除</button>`}</article>`).join("")}</div>`;
   $("#btn-add-workflow").onclick = () => openWorkflowModal();
-  $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message); } }; });
+  $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个工作流？", { danger: true }))) return; try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message, "error"); } }; });
 }
 
 function openWorkflowModal() {
@@ -285,10 +375,10 @@ async function renderTasks(container) {
         <div class="column">
           <div class="column-header"><span>${esc(col.title)}</span><span class="badge">${items.length}</span></div>
           ${items.length ? items.map((t) => `
-            <article class="task-card" data-task-id="${esc(t.id)}">
+            <article class="task-card" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
               <div class="task-top">
                 <span class="task-id">${esc(t.id)}</span>
-                <span class="badge ${STATUS_BADGE[t.status] || ""}">${esc(t.status)}</span>
+                ${statusBadge(t.status)}
               </div>
               <div class="task-text">${esc(t.request_text)}</div>
               <div class="task-foot">
@@ -306,9 +396,9 @@ async function renderTasks(container) {
         <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead>
         <tbody>
           ${tasks.map((t) => `
-            <tr class="clickable" data-task-id="${esc(t.id)}">
+            <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
               <td><strong>${esc(t.id)}</strong></td>
-              <td><span class="badge ${STATUS_BADGE[t.status] || ""}">${esc(t.status)}</span></td>
+              <td>${statusBadge(t.status)}</td>
               <td>${esc(t.project_id || "-")}</td>
               <td>${esc(t.request_text.slice(0, 80))}</td>
               <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
@@ -339,6 +429,12 @@ async function renderTasks(container) {
   $("#btn-new-task").onclick = () => openNewTaskModal();
   $$(`[data-task-id]`).forEach((el) => {
     el.onclick = () => openTaskDrawer(el.dataset.taskId);
+    el.onkeydown = (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openTaskDrawer(el.dataset.taskId, state.drawerSub);
+      }
+    };
   });
   const params = new URLSearchParams(window.location.search);
   const deepTask = params.get("task");
@@ -390,16 +486,14 @@ function openNewTaskModal() {
 }
 
 async function openTaskDrawer(taskId, sub = "plan") {
+  if (!/^[A-Za-z0-9_.-]+$/.test(taskId)) return;
   stopSSE();
   state.drawerTaskId = taskId;
   state.drawerSub = ["plan", "logs", "diff", "events"].includes(sub) ? sub : "plan";
   state.selectedLogFile = "";
-  $("#drawer").classList.remove("hidden");
+  openOverlay($("#drawer"));
   $("#drawer-backdrop").classList.remove("hidden");
-  const url = new URL(window.location.href);
-  url.searchParams.set("task", taskId);
-  url.searchParams.set("sub", state.drawerSub);
-  window.history.replaceState({}, "", url);
+  setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
   await refreshDrawer();
 }
 
@@ -407,20 +501,28 @@ async function refreshDrawer() {
   if (!state.drawerTaskId) return;
   stopSSE();
   const task = await api(`/api/tasks/${encodeURIComponent(state.drawerTaskId)}`);
-  $("#drawer-title").innerHTML = `${esc(task.id)} <span class="badge ${STATUS_BADGE[task.status] || ""}">${esc(task.status)}</span>`;
+  $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
   renderDrawerActions(task);
   $$("#drawer-tabs button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.sub === state.drawerSub);
+    const selected = b.dataset.sub === state.drawerSub;
+    b.classList.toggle("active", selected);
+    b.setAttribute("aria-selected", selected ? "true" : "false");
     b.onclick = () => {
       state.drawerSub = b.dataset.sub;
-      const url = new URL(window.location.href);
-      url.searchParams.set("task", state.drawerTaskId);
-      url.searchParams.set("sub", state.drawerSub);
-      window.history.replaceState({}, "", url);
+      setHash(`tasks/${encodeURIComponent(state.drawerTaskId)}/${state.drawerSub}`);
       renderDrawerBody(task);
-      $$("#drawer-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.sub === state.drawerSub));
+      $$("#drawer-tabs button").forEach((x) => { const selected = x.dataset.sub === state.drawerSub; x.classList.toggle("active", selected); x.setAttribute("aria-selected", selected ? "true" : "false"); });
+    };
+    b.onkeydown = (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const tabs = $$("#drawer-tabs button");
+      const index = tabs.indexOf(b);
+      const next = tabs[(index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+      event.preventDefault();
+      next.focus();
+      next.click();
     };
   });
   await renderDrawerBody(task);
@@ -431,46 +533,46 @@ function renderDrawerActions(task) {
   if (task.status === "AWAITING_GO") {
     box.innerHTML = `
       <div class="toolbar-group">
-        <button id="act-go" class="btn btn-ok">✅ 批准开工 (go)</button>
-        <button id="act-cancel" class="btn btn-danger">✕ 取消任务</button>
+        <button id="act-go" class="btn btn-ok">OK 批准开工 (go)</button>
+        <button id="act-cancel" class="btn btn-danger">关闭 取消任务</button>
       </div>
       <div class="toolbar-group">
         <input id="act-text" placeholder="输入修改意见，让总指挥修订方案…">
         <button id="act-reply" class="btn btn-primary">提交修订</button>
       </div>
     `;
-    $("#act-go").onclick = () => sendTaskAction(task.id, "go", "go");
-    $("#act-cancel").onclick = () => sendTaskAction(task.id, "cancel", "cancel");
+    $("#act-go").onclick = () => withBusy($("#act-go"), () => sendTaskAction(task.id, "go", "go"));
+    $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
     $("#act-reply").onclick = () => {
       const txt = $("#act-text").value.trim();
-      if (txt) sendTaskAction(task.id, "reply", txt);
+      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
     };
   } else if (task.status === "NEEDS_USER") {
     box.innerHTML = `
-      ${task.last_question ? `<div class="small" style="color:var(--warn)">⏸ ${esc(task.last_question)}</div>` : ""}
+      ${task.last_question ? `<div class="small" style="color:var(--signal)">暂停 ${esc(task.last_question)}</div>` : ""}
       <div class="toolbar-group">
-        <button id="act-retry" class="btn btn-ok">▶ 继续 (retry)</button>
-        <button id="act-cancel" class="btn btn-danger">✕ 取消任务</button>
+        <button id="act-retry" class="btn btn-ok">运行 继续 (retry)</button>
+        <button id="act-cancel" class="btn btn-danger">关闭 取消任务</button>
       </div>
       <div class="toolbar-group">
         <input id="act-text" placeholder="输入指示或回答问题，从断点继续…">
         <button id="act-reply" class="btn btn-primary">发送指示</button>
       </div>
     `;
-    $("#act-retry").onclick = () => sendTaskAction(task.id, "retry", "retry");
-    $("#act-cancel").onclick = () => sendTaskAction(task.id, "cancel", "cancel");
+    $("#act-retry").onclick = () => withBusy($("#act-retry"), () => sendTaskAction(task.id, "retry", "retry"));
+    $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
     $("#act-reply").onclick = () => {
       const txt = $("#act-text").value.trim();
-      if (txt) sendTaskAction(task.id, "reply", txt);
+      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
     };
   } else if (["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(task.status)) {
     box.innerHTML = `
       <div class="toolbar-group">
         <span class="badge badge-accent">运行中：${esc(task.status)}</span>
-        <button id="act-cancel" class="btn btn-danger">⏹ 强停任务 (cancel)</button>
+        <button id="act-cancel" class="btn btn-danger">停止 强停任务 (cancel)</button>
       </div>
     `;
-    $("#act-cancel").onclick = () => sendTaskAction(task.id, "cancel", "cancel");
+    $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
   } else {
     box.innerHTML = `<div class="muted small">任务已进入终态（${esc(task.status)}）${task.error_message ? `：${esc(task.error_message)}` : ""}</div>`;
   }
@@ -618,9 +720,9 @@ async function renderProjects(container) {
           <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
           <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           <div class="card-actions">
-            <button class="btn btn-sm" data-sync="${esc(p.id)}">↻ 同步镜像</button>
-            <button class="btn btn-sm" data-test-check="${esc(p.id)}">🧪 预检测试</button>
-            <button class="btn btn-sm" data-edit="${esc(p.id)}">✎ 编辑</button>
+            <button class="btn btn-sm" data-sync="${esc(p.id)}">刷新 同步镜像</button>
+            <button class="btn btn-sm" data-test-check="${esc(p.id)}"> 预检测试</button>
+            <button class="btn btn-sm" data-edit="${esc(p.id)}"> 编辑</button>
             <button class="btn btn-sm btn-danger" data-del="${esc(p.id)}">删除</button>
           </div>
         </div>
@@ -629,19 +731,16 @@ async function renderProjects(container) {
   `;
 
   $("#btn-add-project").onclick = () => openProjectModal(null);
-  $$("[data-sync]").forEach((btn) => {
-    btn.onclick = async () => {
-      btn.disabled = true;
+  $$('[data-sync]').forEach((btn) => {
+    btn.onclick = () => withBusy(btn, async () => {
       try {
         await api(`/api/projects/${encodeURIComponent(btn.dataset.sync)}/sync`, { method: "POST" });
         toast(`已同步镜像 ${btn.dataset.sync}`);
         render();
       } catch (err) {
-        toast("同步失败：" + err.message);
-      } finally {
-        btn.disabled = false;
+        toast("同步失败：" + err.message, "error");
       }
-    };
+    });
   });
   $$("[data-test-check]").forEach((btn) => {
     btn.onclick = async () => {
@@ -651,13 +750,13 @@ async function renderProjects(container) {
       btn.textContent = "预检中…";
       try {
         const result = await api(`/api/projects/${encodeURIComponent(pid)}/test-check`, { method: "POST" });
-        openModal(`${result.passed ? "✅" : "❌"} ${pid} 预检结果`, `
+        openModal(`${result.passed ? "OK" : "错误"} ${pid} 预检结果`, `
           <div class="badge ${result.passed ? "badge-ok" : "badge-danger"}">${result.passed ? "通过" : "失败"}</div>
           <p>${esc(result.summary || "")}</p>
           <pre class="plan-box" style="max-height:55vh;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px">${esc(result.output || "（无输出）")}</pre>
         `);
       } catch (err) {
-        openModal(`❌ ${pid} 预检失败`, `<div class="error-text">${esc(err.message)}</div>`);
+        openModal(`错误 ${pid} 预检失败`, `<div class="error-text">${esc(err.message)}</div>`);
       } finally {
         btn.disabled = false;
         btn.textContent = original;
@@ -672,7 +771,7 @@ async function renderProjects(container) {
   });
   $$("[data-del]").forEach((btn) => {
     btn.onclick = async () => {
-      if (!confirm(`确定从配置中移除项目 ${btn.dataset.del}？（不会删除磁盘镜像）`)) return;
+      if (!(await confirmDialog(`确定从配置中移除项目 ${btn.dataset.del}？（不会删除磁盘镜像）`, { danger: true }))) return;
       try {
         await api(`/api/projects/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
         toast(`已移除项目 ${btn.dataset.del}`);
@@ -693,7 +792,7 @@ function openProjectModal(proj) {
         <label>GitHub 仓库（owner/repo 或完整 URL）</label>
         <div class="toolbar-group">
           <input name="repository" value="${esc(p.repository)}" placeholder="https://github.com/owner/repo" required>
-          <button type="button" id="btn-probe" class="btn">🔍 自动探测</button>
+          <button type="button" id="btn-probe" class="btn">探测 自动探测</button>
         </div>
       </div>
       <div class="field-row">
@@ -742,7 +841,7 @@ function openProjectModal(proj) {
         toast("探测失败：" + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "🔍 自动探测";
+        btn.textContent = "探测 自动探测";
       }
     };
     form.onsubmit = async (e) => {
@@ -796,7 +895,7 @@ async function renderMemory(container) {
         <h3>全局工程规范（4 个角色共享）</h3>
         <p class="muted small">最后更新：${esc(fmtTime(mem.global.updated_at))}</p>
         <textarea id="mem-text" class="memory-editor" placeholder="例如：默认使用中文注释、禁止泄露密钥、优先最小化改动…">${esc(mem.global.content || "")}</textarea>
-        <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">💾 保存全局记忆</button></div>
+        <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">保存 保存全局记忆</button></div>
       </div>
     `;
   } else if (state.memSub === "project") {
@@ -810,7 +909,7 @@ async function renderMemory(container) {
           <h3>DevFlow 项目补充记忆 (${esc(state.memKey)})</h3>
           <p class="muted small">最后更新：${esc(fmtTime(cur.updated_at))}</p>
           <textarea id="mem-text" class="memory-editor" placeholder="补充该项目专属约束、发布注意事项等…">${esc(cur.content || "")}</textarea>
-          <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">💾 保存项目记忆</button></div>
+          <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">保存 保存项目记忆</button></div>
         </div>
         <div class="card">
           <h3>仓库内 AGENTS.md（只读镜像视图）</h3>
@@ -828,7 +927,7 @@ async function renderMemory(container) {
         <h3>角色专属记忆：${esc(state.memKey)}</h3>
         <p class="muted small">最后更新：${esc(fmtTime(cur.updated_at))}</p>
         <textarea id="mem-text" class="memory-editor" placeholder="例如：给 audit 写入专属 Review 清单，或给 supervisor 写入出方案习惯…">${esc(cur.content || "")}</textarea>
-        <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">💾 保存角色记忆</button></div>
+        <div class="card-actions"><button id="btn-save-mem" class="btn btn-primary">保存 保存角色记忆</button></div>
       </div>
     `;
   }
@@ -901,7 +1000,7 @@ async function renderSchedules(container) {
           <p class="muted small" style="margin:8px 0">${esc(s.prompt)}</p>
           <div class="small muted">上次运行：${esc(fmtTime(s.last_run_at))} · ${esc(s.last_status || "未运行")}</div>
           <div class="card-actions">
-            <button class="btn btn-sm btn-ok" data-run-sched="${esc(s.id)}">▶ 立即运行</button>
+            <button class="btn btn-sm btn-ok" data-run-sched="${esc(s.id)}">运行 立即运行</button>
             <button class="btn btn-sm" data-toggle-sched="${esc(s.id)}">${s.enabled ? "暂停" : "启用"}</button>
             <button class="btn btn-sm" data-edit-sched="${esc(s.id)}">编辑</button>
             <button class="btn btn-sm btn-danger" data-del-sched="${esc(s.id)}">删除</button>
@@ -957,7 +1056,7 @@ async function renderSchedules(container) {
   });
   $$("[data-del-sched]").forEach((btn) => {
     btn.onclick = async () => {
-      if (!confirm("确定删除这个定时任务？")) return;
+      if (!(await confirmDialog("确定删除这个定时任务？", { danger: true }))) return;
       await api(`/api/schedules/${encodeURIComponent(btn.dataset.delSched)}`, { method: "DELETE" });
       toast("已删除定时任务");
       render();
@@ -1049,14 +1148,14 @@ async function renderModels(container) {
 
   container.innerHTML = `
     <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "✅ 已启用" : "⚪ 未启用"}</div></div>
-      <div class="stat-card"><div class="stat-label">代理配置</div><div class="stat-value" style="font-size:18px">${overview.proxy_configured ? "✅ 已配置" : "⚪ 直连"}</div></div>
+      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "OK 已启用" : " 未启用"}</div></div>
+      <div class="stat-card"><div class="stat-label">代理配置</div><div class="stat-value" style="font-size:18px">${overview.proxy_configured ? "OK 已配置" : " 直连"}</div></div>
       <div class="stat-card"><div class="stat-label">磁盘剩余</div><div class="stat-value" style="font-size:18px">${esc(diskFreeGb)}</div></div>
       <div class="stat-card">
         <div class="stat-label">活跃 Worktree</div>
         <div class="toolbar-group" style="margin-top:6px;justify-content:space-between">
           <strong style="font-size:20px">${overview.worktree_count || 0}</strong>
-          <button id="btn-clean-wt" class="btn btn-sm">🧹 清理废弃</button>
+          <button id="btn-clean-wt" class="btn btn-sm"> 清理废弃</button>
         </div>
       </div>
     </div>
@@ -1134,6 +1233,7 @@ function bindGlobalEvents() {
     btn.onclick = () => {
       state.tab = btn.dataset.tab;
       localStorage.setItem("devflow-tab", state.tab);
+      setHash(state.tab);
       render();
     };
   });
@@ -1173,8 +1273,32 @@ function bindGlobalEvents() {
   };
 }
 
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    if (closeTopOverlay()) event.preventDefault();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const entry = overlayStack[overlayStack.length - 1];
+  if (!entry) return;
+  const root = entry.el.querySelector(".dialog") || entry.el;
+  const focusable = $$(FOCUSABLE).filter((node) => root.contains(node) && !node.closest(".hidden"));
+  if (!focusable.length) { event.preventDefault(); root.focus(); return; }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+});
+window.addEventListener("hashchange", () => {
+  const route = parseHash(); state.tab = route.tab || "tasks";
+  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) openTaskDrawer(route.taskId, route.sub);
+  else { if (state.drawerTaskId) { stopSSE(); state.drawerTaskId = null; $("#drawer").classList.add("hidden"); $("#drawer-backdrop").classList.add("hidden"); } render(); }
+});
 applyTheme();
+mountIcons();
 bindGlobalEvents();
-loadAuthAndChrome().then((ok) => {
-  if (ok) render();
+loadAuthAndChrome().then(async (ok) => {
+  if (!ok) return;
+  await render();
+  if (state.drawerTaskId) await openTaskDrawer(state.drawerTaskId, state.drawerSub);
 });

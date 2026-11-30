@@ -2,93 +2,59 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0f1011">
   <title>AI Factory · DevFlow 总控台</title>
+  <script>(function(){var k='devflow-theme',v=localStorage.getItem(k);if(v!=='light'&&v!=='dark')v=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';document.documentElement.dataset.theme=v;document.documentElement.setAttribute('data-theme',v);document.documentElement.style.colorScheme=v;})();</script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <div id="app">
     <aside class="sidebar">
       <div class="brand">
-        <span class="brand-mark">◆</span>
-        <div>
-          <div class="brand-title">AI Factory</div>
-          <div class="brand-sub">DevFlow Control</div>
-        </div>
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="5" fill="currentColor"/><path d="M9 9h6v6H9zm8 8h6v6h-6zM17 9h6v6h-6zM9 17h6v6H9z" fill="var(--signal-fg)"/></svg>
+        <div><div class="brand-title">AI Factory</div><div class="brand-sub">DEVFLOW CONTROL</div></div>
       </div>
-      <nav id="nav">
-        <button data-tab="tasks" class="active">📋 任务看板</button>
-        <button data-tab="projects">📦 项目中心</button>
-        <button data-tab="bots">🤖 Bot 中心</button>
-        <button data-tab="workflows">🔀 工作流编排</button>
-        <button data-tab="memory">🧠 记忆与规范</button>
-        <button data-tab="schedules">⏰ 定时任务</button>
-        <button data-tab="models">🤖 模型与系统</button>
+      <nav id="nav" aria-label="主导航">
+        <button data-tab="tasks" class="active" aria-current="page"><span class="icon" data-icon="kanban" aria-hidden="true"></span><span>任务看板</span></button>
+        <button data-tab="projects" aria-current="false"><span class="icon" data-icon="folder" aria-hidden="true"></span><span>项目中心</span></button>
+        <button data-tab="bots" aria-current="false"><span class="icon" data-icon="bot" aria-hidden="true"></span><span>Bot 中心</span></button>
+        <button data-tab="workflows" aria-current="false"><span class="icon" data-icon="workflow" aria-hidden="true"></span><span>工作流编排</span></button>
+        <button data-tab="memory" aria-current="false"><span class="icon" data-icon="book" aria-hidden="true"></span><span>记忆与规范</span></button>
+        <button data-tab="schedules" aria-current="false"><span class="icon" data-icon="clock" aria-hidden="true"></span><span>定时任务</span></button>
+        <button data-tab="models" aria-current="false"><span class="icon" data-icon="cpu" aria-hidden="true"></span><span>模型与系统</span></button>
       </nav>
-      <div class="sidebar-footer">
-        <div id="lan-box" class="lan-box"></div>
-      </div>
+      <div class="sidebar-footer"><div id="lan-box" class="lan-box"></div></div>
     </aside>
     <main class="main">
       <header class="topbar">
-        <div class="topbar-left">
-          <h1 id="page-title">任务看板</h1>
-          <span id="health-badge" class="badge badge-ok">连接中…</span>
-        </div>
+        <div class="topbar-left"><h1 id="page-title">任务看板</h1><span id="health-badge" class="badge" data-tone="ok">连接中…</span></div>
         <div class="topbar-actions">
-          <button id="btn-refresh" class="btn btn-ghost">↻ 刷新</button>
-          <button id="btn-theme" class="btn btn-ghost" title="切换深浅色主题">◐ 主题</button>
-          <button id="btn-logout" class="btn btn-ghost hidden">退出</button>
+          <button id="btn-refresh" class="btn" data-variant="ghost" data-size="sm" aria-label="刷新"><span class="icon" data-icon="refresh" aria-hidden="true"></span><span>刷新</span></button>
+          <button id="btn-theme" class="btn" data-variant="ghost" data-size="sm" aria-label="切换深浅色主题"><span class="icon" data-icon="sun" aria-hidden="true"></span><span>主题</span></button>
+          <button id="btn-logout" class="btn hidden" data-variant="ghost" data-size="sm">退出</button>
         </div>
       </header>
       <section id="content" class="content"></section>
     </main>
   </div>
 
-  <!-- Slide-over Task Detail Drawer -->
   <div id="drawer-backdrop" class="backdrop hidden"></div>
-  <aside id="drawer" class="drawer hidden" aria-label="任务详情">
-    <div class="drawer-header">
-      <div>
-        <div id="drawer-title" class="drawer-title"></div>
-        <div id="drawer-meta" class="muted small"></div>
-      </div>
-      <button id="drawer-close" class="btn btn-ghost">✕</button>
-    </div>
+  <aside id="drawer" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
+    <div class="drawer-header"><div><div id="drawer-title" class="drawer-title"></div><div id="drawer-meta" class="muted small"></div></div><button id="drawer-close" class="icon-btn" aria-label="关闭任务详情"><span class="icon" data-icon="close" aria-hidden="true"></span></button></div>
     <div id="drawer-actions" class="drawer-actions"></div>
-    <div class="subtabs" id="drawer-tabs">
-      <button data-sub="plan" class="active">方案 Plan</button>
-      <button data-sub="logs">实时日志</button>
-      <button data-sub="diff">代码变更</button>
-      <button data-sub="events">时间线</button>
+    <div class="tabs" id="drawer-tabs" role="tablist" aria-label="任务详情标签">
+      <button data-sub="plan" role="tab" aria-selected="false" aria-controls="drawer-body">方案 Plan</button><button data-sub="logs" role="tab" aria-selected="false" aria-controls="drawer-body">实时日志</button><button data-sub="diff" role="tab" aria-selected="false" aria-controls="drawer-body">代码变更</button><button data-sub="events" role="tab" aria-selected="false" aria-controls="drawer-body">时间线</button>
     </div>
-    <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-body" class="drawer-body" role="tabpanel"></div>
   </aside>
 
-  <!-- Generic Modal -->
-  <div id="modal-backdrop" class="modal-backdrop hidden">
-    <div class="modal" role="dialog" aria-modal="true">
-      <div class="modal-header">
-        <h2 id="modal-title"></h2>
-        <button id="modal-close" class="btn btn-ghost">✕</button>
-      </div>
-      <div id="modal-body" class="modal-body"></div>
-    </div>
-  </div>
+  <div id="modal-backdrop" class="modal-backdrop hidden"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"><div class="modal-header"><h2 id="modal-title"></h2><button id="modal-close" class="icon-btn" aria-label="关闭弹窗"><span class="icon" data-icon="close" aria-hidden="true"></span></button></div><div id="modal-body" class="modal-body"></div></div></div>
+  <div id="confirm-backdrop" class="modal-backdrop hidden"><div class="dialog confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message" tabindex="-1"><div class="modal-header"><h2 id="confirm-title">请确认</h2></div><p id="confirm-message"></p><div class="dialog-actions"><button id="confirm-cancel" class="btn" data-variant="secondary">取消</button><button id="confirm-ok" class="btn" data-variant="danger">确认</button></div></div></div>
 
-  <!-- LAN Login Overlay -->
-  <div id="login-overlay" class="login-overlay hidden">
-    <form id="login-form" class="login-card">
-      <div class="brand-mark large">◆</div>
-      <h2>AI Factory · DevFlow</h2>
-      <p class="muted">局域网访问需要输入访问令牌（在宿主机运行 <code>devflow web-token</code> 查看）</p>
-      <input id="login-token" type="password" placeholder="粘贴访问令牌…" autocomplete="current-password" required>
-      <div id="login-error" class="error-text hidden"></div>
-      <button type="submit" class="btn btn-primary full">登录总控台</button>
-    </form>
-  </div>
-
-  <div id="toast" class="toast hidden"></div>
+  <div id="login-overlay" class="login-overlay hidden"><form id="login-form" class="login-card"><svg class="brand-mark large" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="5" fill="currentColor"/></svg><h2>AI Factory · DevFlow</h2><p class="muted">局域网访问需要输入访问令牌（在宿主机运行 <code>devflow web-token</code> 查看）</p><input id="login-token" type="password" placeholder="粘贴访问令牌…" autocomplete="current-password" required><div id="login-error" class="error-text hidden"></div><button type="submit" class="btn full" data-variant="primary">登录总控台</button></form></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

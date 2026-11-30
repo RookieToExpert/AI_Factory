@@ -24,6 +24,12 @@ from .scheduler import ScheduleRunner, validate_cron
 from .git_ops import verify_project_baseline
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_STATIC_TEXT = {
+    "index.html": "text/html; charset=utf-8",
+    "styles.css": "text/css; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+}
+_FONT_RE = re.compile(r"fonts/[a-z0-9-]{1,80}\.woff2")
 
 
 def _json_default(value):
@@ -204,6 +210,20 @@ def make_handler(orch, scheduler):
             ok, required, local = self._auth()
             if not ok: self._send(401, {"error":"authentication required"}); return False
             return True
+        def _serve_static(self, name):
+            static_root = (Path(__file__).parent / "static").resolve()
+            if name in _STATIC_TEXT:
+                path = static_root / name
+                if not path.is_file():
+                    return self._send(404, {"error": "not found"})
+                return self._send(200, path.read_bytes(), _STATIC_TEXT[name], {"Cache-Control": "no-cache"})
+            if _FONT_RE.fullmatch(name):
+                fonts_root = (static_root / "fonts").resolve()
+                path = (static_root / name).resolve()
+                if fonts_root not in path.parents or not path.is_file():
+                    return self._send(404, {"error": "not found"})
+                return self._send(200, path.read_bytes(), "font/woff2", {"Cache-Control": "public, max-age=31536000, immutable"})
+            return self._send(404, {"error": "not found"})
         def do_GET(self):
             cfg = orch.cfg
             u = urlparse(self.path); path = u.path
@@ -211,8 +231,7 @@ def make_handler(orch, scheduler):
                 ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
             if path == "/" or path.startswith("/static/"):
                 name = "index.html" if path == "/" else path.removeprefix("/static/")
-                if name not in {"index.html","styles.css","app.js"}: return self._send(404,{"error":"not found"})
-                data = (Path(__file__).parent / "static" / name).read_bytes(); return self._send(200,data,"text/html; charset=utf-8" if name.endswith("html") else "text/css; charset=utf-8" if name.endswith("css") else "text/javascript; charset=utf-8")
+                return self._serve_static(name)
             if not self._guard(): return
             qs = parse_qs(u.query)
             if path == "/api/overview":
