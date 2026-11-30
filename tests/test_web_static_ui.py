@@ -61,6 +61,22 @@ def test_static_ui_contract_and_contrast():
     assert 'aria-live="polite"' in html and 'data-theme' in html
     refs = re.findall(r"url\(['\"]?/static/fonts/([^'\")]+)", css)
     assert refs and all((STATIC / "fonts" / ref).is_file() for ref in refs)
+    assert ".btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:8px 12px;white-space:nowrap;flex-shrink:0;" in css
+    assert ".card-actions{flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}" in css
+    assert ".card-stack{display:flex;flex-direction:column}" in css
+    assert ".card-stack>.card-body{flex:1;min-width:0;overflow-wrap:anywhere}" in css
+    assert ".card-stack>.card-actions{margin-top:auto}" in css
+    assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
+    for hook in (
+        'data-sync="${esc(p.id)}">同步镜像</button>',
+        'data-test-check="${esc(p.id)}">预检测试</button>',
+        'data-edit="${esc(p.id)}">编辑</button>',
+        'data-del="${esc(p.id)}">删除</button>',
+        'data-run-sched="${esc(s.id)}">立即运行</button>',
+    ):
+        assert hook in js
+    assert '刷新 同步镜像' not in js
+    assert '运行 立即运行' not in js
     try:
         subprocess.run(["node", "--check", str(STATIC / "app.js")], check=True, capture_output=True, text=True)
     except FileNotFoundError:

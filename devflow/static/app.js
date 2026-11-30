@@ -834,24 +834,26 @@ async function renderProjects(container) {
     </div>
     <div class="grid">
       ${projects.map((p) => `
-        <div class="card">
-          <div class="task-top">
-            <h3>${esc(p.label)} <span class="muted small">(${esc(p.id)})</span></h3>
-            <span class="badge ${p.mirror_status === "ready" ? "badge-ok" : "badge-warn"}">${p.mirror_status === "ready" ? "镜像就绪" : "未拉取"}</span>
+        <div class="card card-stack">
+          <div class="card-body">
+            <div class="task-top">
+              <h3>${esc(p.label)} <span class="muted small">(${esc(p.id)})</span></h3>
+              <span class="badge ${p.mirror_status === "ready" ? "badge-ok" : "badge-warn"}">${p.mirror_status === "ready" ? "镜像就绪" : "未拉取"}</span>
+            </div>
+            <div class="muted small">${esc(p.repository)} · 分支 ${esc(p.default_branch)}</div>
+            <p style="margin:8px 0">${esc(p.description || "暂无简介")}</p>
+            <div class="small"><strong>技术栈：</strong>${esc(p.stack || "-")}</div>
+            <div class="small"><strong>别名：</strong>${esc((p.aliases || []).join(", ") || "-")}</div>
+            <div class="small"><strong>测试：</strong><code>${esc((p.test_commands || []).map((c) => c.join(" ")).join(" && ") || "未配置")}</code></div>
+            ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
+            ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
+            <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
+            <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           </div>
-          <div class="muted small">${esc(p.repository)} · 分支 ${esc(p.default_branch)}</div>
-          <p style="margin:8px 0">${esc(p.description || "暂无简介")}</p>
-          <div class="small"><strong>技术栈：</strong>${esc(p.stack || "-")}</div>
-          <div class="small"><strong>别名：</strong>${esc((p.aliases || []).join(", ") || "-")}</div>
-          <div class="small"><strong>测试：</strong><code>${esc((p.test_commands || []).map((c) => c.join(" ")).join(" && ") || "未配置")}</code></div>
-          ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
-          ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
-          <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
-          <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           <div class="card-actions">
-            <button class="btn btn-sm" data-sync="${esc(p.id)}">刷新 同步镜像</button>
-            <button class="btn btn-sm" data-test-check="${esc(p.id)}"> 预检测试</button>
-            <button class="btn btn-sm" data-edit="${esc(p.id)}"> 编辑</button>
+            <button class="btn btn-sm" data-sync="${esc(p.id)}">同步镜像</button>
+            <button class="btn btn-sm" data-test-check="${esc(p.id)}">预检测试</button>
+            <button class="btn btn-sm" data-edit="${esc(p.id)}">编辑</button>
             <button class="btn btn-sm btn-danger" data-del="${esc(p.id)}">删除</button>
           </div>
         </div>
@@ -1122,16 +1124,18 @@ async function renderSchedules(container) {
     </div>
     <div class="grid" style="margin-bottom:20px">
       ${schedules.length ? schedules.map((s) => `
-        <div class="card">
-          <div class="task-top">
-            <h3>${esc(s.name)}</h3>
-            <span class="badge ${s.enabled ? "badge-ok" : "badge-warn"}">${s.enabled ? "已启用" : "已暂停"}</span>
+        <div class="card card-stack">
+          <div class="card-body">
+            <div class="task-top">
+              <h3>${esc(s.name)}</h3>
+              <span class="badge ${s.enabled ? "badge-ok" : "badge-warn"}">${s.enabled ? "已启用" : "已暂停"}</span>
+            </div>
+            <div class="small"><strong>Cron：</strong><code>${esc(s.cron_expr)}</code> · <strong>模式：</strong>${esc(s.mode)} · <strong>项目：</strong>${esc(s.project_id || "通用")}</div>
+            <p class="muted small" style="margin:8px 0">${esc(s.prompt)}</p>
+            <div class="small muted">上次运行：${esc(fmtTime(s.last_run_at))} · ${esc(s.last_status || "未运行")}</div>
           </div>
-          <div class="small"><strong>Cron：</strong><code>${esc(s.cron_expr)}</code> · <strong>模式：</strong>${esc(s.mode)} · <strong>项目：</strong>${esc(s.project_id || "通用")}</div>
-          <p class="muted small" style="margin:8px 0">${esc(s.prompt)}</p>
-          <div class="small muted">上次运行：${esc(fmtTime(s.last_run_at))} · ${esc(s.last_status || "未运行")}</div>
           <div class="card-actions">
-            <button class="btn btn-sm btn-ok" data-run-sched="${esc(s.id)}">运行 立即运行</button>
+            <button class="btn btn-sm btn-ok" data-run-sched="${esc(s.id)}">立即运行</button>
             <button class="btn btn-sm" data-toggle-sched="${esc(s.id)}">${s.enabled ? "暂停" : "启用"}</button>
             <button class="btn btn-sm" data-edit-sched="${esc(s.id)}">编辑</button>
             <button class="btn btn-sm btn-danger" data-del-sched="${esc(s.id)}">删除</button>
