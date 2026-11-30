@@ -359,6 +359,57 @@ def push_and_upsert_pr(
     return int(pr_info["number"]), str(pr_info["url"])
 
 
+def rebase_worktree_onto_default(
+    cfg: AppConfig,
+    project: ProjectConfig,
+    wt_path: Path,
+    branch: str,
+) -> tuple[bool, str, str]:
+    """If origin/<default_branch> moved ahead while other PRs merged, rebase cleanly and push.
+
+    Returns (did_rebase, head_sha, origin_base_sha). Raises RuntimeError on conflict after aborting.
+    """
+    if not wt_path or not (wt_path / ".git").exists():
+        return False, "", ""
+    env = build_subprocess_env(cfg)
+    repo_dir = ensure_clean_mirror(cfg, project)
+    origin_ref = f"origin/{project.default_branch}"
+    origin_sha = _run(["git", "rev-parse", origin_ref], cwd=repo_dir, env=env, timeout=30).stdout.strip()
+    head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
+
+    anc = _run(
+        ["git", "merge-base", "--is-ancestor", origin_sha, head_sha],
+        cwd=wt_path,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if anc.returncode == 0:
+        return False, head_sha, origin_sha
+
+    reb = _run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "rebase", origin_sha],
+        cwd=wt_path,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    if reb.returncode != 0:
+        status_out = _run(["git", "status", "--short"], cwd=wt_path, env=env, timeout=30, check=False).stdout.strip()
+        detail = ((status_out + "\n") if status_out else "") + ((reb.stderr or reb.stdout or "").strip()[-800:])
+        _run(["git", "rebase", "--abort"], cwd=wt_path, env=env, timeout=30, check=False)
+        raise RuntimeError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
+
+    new_head = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
+    _run(
+        [*_git_auth_args(), "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"],
+        cwd=wt_path,
+        env=env,
+        timeout=120,
+    )
+    return True, new_head, origin_sha
+
+
 def merge_pr_locked(
     cfg: AppConfig,
     project: ProjectConfig,

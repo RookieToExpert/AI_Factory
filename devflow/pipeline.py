@@ -28,6 +28,7 @@ from .git_ops import (
     get_diff_between,
     merge_pr_locked,
     push_and_upsert_pr,
+    rebase_worktree_onto_default,
     remove_worktree,
     run_project_tests,
 )
@@ -95,7 +96,12 @@ class Orchestrator:
         self.registry = registry or ProcessRegistry()
         self.runner = runner or CLIRunner(cfg, self.registry)
         self.memory = MemoryStore(cfg.memory_dir, cfg.repos_dir)
+        # Per-project merge queue lock (serializes RELEASING merge + deploy only; dev & audit run in parallel!)
         self._project_locks: dict[str, threading.Lock] = {
+            pid: threading.Lock() for pid in cfg.projects
+        }
+        # Short-lived per-project mirror lock (protects repos/<pid> git fetch/worktree add/remove)
+        self._mirror_locks: dict[str, threading.Lock] = {
             pid: threading.Lock() for pid in cfg.projects
         }
         self._task_locks_guard = threading.Lock()
@@ -104,6 +110,14 @@ class Orchestrator:
     def _task_lock(self, task_id: str) -> threading.Lock:
         with self._task_locks_guard:
             return self._task_locks.setdefault(task_id, threading.Lock())
+
+    def _merge_lock(self, project_id: str) -> threading.Lock:
+        with self._task_locks_guard:
+            return self._project_locks.setdefault(project_id, threading.Lock())
+
+    def _mirror_lock(self, project_id: str) -> threading.Lock:
+        with self._task_locks_guard:
+            return self._mirror_locks.setdefault(project_id, threading.Lock())
 
     def _post_notification(self, **kwargs: Any) -> None:
         try:
@@ -321,7 +335,8 @@ class Orchestrator:
         self.store.log_event(task_id, task.status, "cancelled", f"{reason} (killed_proc={killed})")
         if task.project_id and task.worktree_path and task.project_id in self.cfg.projects:
             try:
-                remove_worktree(self.cfg, self.cfg.projects[task.project_id], Path(task.worktree_path))
+                with self._mirror_lock(task.project_id):
+                    remove_worktree(self.cfg, self.cfg.projects[task.project_id], Path(task.worktree_path))
             except Exception:
                 log.exception("Worktree cleanup failed for %s", task_id)
         self._post_notification(
@@ -399,7 +414,8 @@ class Orchestrator:
             try:
                 add_dirs: list[Path] = []
                 if task.project_id and task.project_id in self.cfg.projects:
-                    mirror = ensure_clean_mirror(self.cfg, self.cfg.projects[task.project_id])
+                    with self._mirror_lock(task.project_id):
+                        mirror = ensure_clean_mirror(self.cfg, self.cfg.projects[task.project_id])
                     add_dirs.append(mirror)
                 else:
                     for pid in self.cfg.projects:
@@ -510,37 +526,26 @@ class Orchestrator:
         assert task.project_id and task.project_id in self.cfg.projects
         project = self.cfg.projects[task.project_id]
 
-        # Per-project lock: same project runs serially; cross-project runs in parallel
-        proj_lock = self._project_locks[project.id]
-        if not proj_lock.acquire(blocking=False):
-            self.notifier.post(
-                role="supervisor",
-                parent_message_id=task.root_message_id,
-                text=f"⏳ `{project.id}` 当前有另一个任务正在执行，已排队等待该任务完成后自动开始...",
-                dedup_key=f"queued-{task_id}",
-            )
-            proj_lock.acquire()
-
-        try:
-            with self._task_lock(task_id):
-                return self._run_delivery_locked(task_id, project, start_stage)
-        finally:
-            proj_lock.release()
+        # Dev, tests, and Audit run in parallel across isolated worktrees (even within the same project).
+        # Only mirror mutations use the short _mirror_lock, and RELEASING uses the per-project _merge_lock.
+        with self._task_lock(task_id):
+            return self._run_delivery_locked(task_id, project, start_stage)
 
     def _run_delivery_locked(self, task_id: str, project: ProjectConfig, start_stage: str) -> Task:
         task = self.store.get_task(task_id)
         assert task is not None
         plan = task.plan or {}
 
-        # Prepare or reuse isolated worktree
+        # Prepare or reuse isolated worktree (short mirror lock avoids git index.lock contention)
         wt_path: Path | None = Path(task.worktree_path) if task.worktree_path else None
         branch = task.branch_name
         base_sha = task.base_sha
         if not wt_path or not wt_path.exists() or not branch or not base_sha:
             try:
-                wt_path, branch, base_sha = create_worktree(
-                    self.cfg, project, task_id, plan.get("title", "task")
-                )
+                with self._mirror_lock(project.id):
+                    wt_path, branch, base_sha = create_worktree(
+                        self.cfg, project, task_id, plan.get("title", "task")
+                    )
                 task = self.store.update_task(
                     task_id,
                     worktree_path=str(wt_path),
@@ -879,69 +884,124 @@ class Orchestrator:
                 )
                 stage = "DEVELOPING"
 
-        # -------- Stage 4: Release (Terra Low + SHA-locked merge + deploy hook) --------
+        # -------- Stage 4: Release (Per-project Merge Queue + auto-rebase + SHA-locked merge + deploy) --------
         if stage == "RELEASING":
-            task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
-            assert task.head_sha and task.pr_number and task.pr_url
-            rel_role = self.cfg.role_with_preset("release", task.preset)
+            merge_lock = self._merge_lock(project.id)
+            if not merge_lock.acquire(blocking=False):
+                self._post_notification(
+                    role="release",
+                    parent_message_id=task.root_message_id,
+                    text=f"⏳ `{project.id}` 正在合并/部署另一个任务，已进入合并队列等待自动完成...",
+                    dedup_key=f"merge-queued-{task_id}",
+                )
+                merge_lock.acquire()
             try:
-                rel_prompt = build_release_prompt(
-                    project=project,
-                    plan=plan,
-                    audit_result=task.last_review or {},
-                    head_sha=task.head_sha,
-                    pr_url=task.pr_url,
-                    test_passed=last_test_passed or (start_stage == "RELEASING"),
-                    memory_context=self.memory.compose_for("release", task.project_id),
-                    bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
-                )
-                rel_res = self.runner.run_structured(
-                    task_id=task_id,
-                    stage="release",
-                    role_cfg=rel_role,
-                    prompt=rel_prompt,
-                    schema=RELEASE_SCHEMA,
-                    cwd=self.cfg.repos_dir / project.id,
-                    read_only=True,
-                    on_failover=self._make_failover_notifier(task, "release", "release"),
-                )
-            except CancelledError:
-                return self.store.get_task(task_id)  # type: ignore[return-value]
-            except Exception as exc:
-                self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
-                return self.store.get_task(task_id)  # type: ignore[return-value]
+                task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
+                assert task.head_sha and task.pr_number and task.pr_url
 
-            if rel_res.data.get("status") != "ok":
-                q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
-                self._pause_for_user(task_id, "RELEASING", "release", q)
-                return self.store.get_task(task_id)  # type: ignore[return-value]
+                # Auto-rebase onto latest default branch if another PR merged while this task was in dev/audit
+                if wt_path and wt_path.exists() and task.branch_name:
+                    try:
+                        with self._mirror_lock(project.id):
+                            rebased, new_sha, new_base = rebase_worktree_onto_default(
+                                self.cfg, project, wt_path, task.branch_name
+                            )
+                    except Exception as exc:
+                        self._pause_for_user(task_id, "DEVELOPING", "release", f"合并队列自动 rebase 失败：{exc}")
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+                    if rebased and new_sha:
+                        rebased_test = run_project_tests(self.cfg, project, wt_path)
+                        last_test_passed = rebased_test.passed
+                        if not rebased_test.passed:
+                            self._pause_for_user(
+                                task_id,
+                                "DEVELOPING",
+                                "release",
+                                f"🛑 合并队列自动 rebase 到最新 `{project.default_branch}` 后测试未通过，已阻止合并。\n"
+                                f"实测摘要：{rebased_test.summary}\n"
+                                f"失败输出：\n{(rebased_test.output or rebased_test.summary)[-4000:]}",
+                            )
+                            return self.store.get_task(task_id)  # type: ignore[return-value]
+                        task = self.store.update_task(task_id, head_sha=new_sha, base_sha=new_base or task.base_sha)
+                        self.store.log_event(
+                            task_id,
+                            "RELEASING",
+                            "rebased",
+                            f"rebased onto {project.default_branch} ({new_sha[:8]}), tests={rebased_test.summary}",
+                        )
+                        self._post_notification(
+                            role="release",
+                            parent_message_id=task.root_message_id,
+                            text=(
+                                f"🔄 合并队列已自动 rebase 至最新 `{project.default_branch}`（`{new_sha[:8]}`）"
+                                f"并复测通过：{rebased_test.summary}"
+                            ),
+                            dedup_key=f"rebased-{new_sha[:8]}",
+                        )
 
-            try:
-                merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
-                deploy_summary = run_post_merge_deploy(
-                    self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
+                rel_role = self.cfg.role_with_preset("release", task.preset)
+                try:
+                    rel_prompt = build_release_prompt(
+                        project=project,
+                        plan=plan,
+                        audit_result=task.last_review or {},
+                        head_sha=task.head_sha,
+                        pr_url=task.pr_url,
+                        test_passed=last_test_passed or (start_stage == "RELEASING"),
+                        memory_context=self.memory.compose_for("release", task.project_id),
+                        bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
+                    )
+                    rel_res = self.runner.run_structured(
+                        task_id=task_id,
+                        stage="release",
+                        role_cfg=rel_role,
+                        prompt=rel_prompt,
+                        schema=RELEASE_SCHEMA,
+                        cwd=self.cfg.repos_dir / project.id,
+                        read_only=True,
+                        on_failover=self._make_failover_notifier(task, "release", "release"),
+                    )
+                except CancelledError:
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                except Exception as exc:
+                    self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                if rel_res.data.get("status") != "ok":
+                    q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
+                    self._pause_for_user(task_id, "RELEASING", "release", q)
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                try:
+                    with self._mirror_lock(project.id):
+                        merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
+                    deploy_summary = run_post_merge_deploy(
+                        self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
+                    )
+                except Exception as exc:
+                    self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                with self._mirror_lock(project.id):
+                    remove_worktree(self.cfg, project, wt_path)
+                task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
+                release_payload = dict(rel_res.data)
+                release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
+                self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
+                self.notifier.post(
+                    role="release",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
+                        f"- PR：{task.pr_url}\n"
+                        f"- 说明：{rel_res.data.get('release_note', '')}\n"
+                        f"- 结果：{deploy_summary}"
+                    ),
+                    dedup_key=f"release-done-{merged_sha[:8]}",
                 )
-            except Exception as exc:
-                self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
-                return self.store.get_task(task_id)  # type: ignore[return-value]
-
-            remove_worktree(self.cfg, project, wt_path)
-            task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
-            release_payload = dict(rel_res.data)
-            release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
-            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
-            self.notifier.post(
-                role="release",
-                parent_message_id=task.root_message_id,
-                text=(
-                    f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
-                    f"- PR：{task.pr_url}\n"
-                    f"- 说明：{rel_res.data.get('release_note', '')}\n"
-                    f"- 结果：{deploy_summary}"
-                ),
-                dedup_key=f"release-done-{merged_sha[:8]}",
-            )
-            return task
+                return task
+            finally:
+                merge_lock.release()
 
         return self.store.get_task(task_id)  # type: ignore[return-value]
 
