@@ -27,7 +27,7 @@ FEISHU_ORIGIN = "https://open.feishu.cn/open-apis"
 
 
 def build_feishu_card(text: str, *, title: str = "", template: str = "") -> dict[str, Any]:
-    """Build a schema 1.0 interactive markdown card for Feishu."""
+    """Build a Feishu Card 2.0 interactive markdown card (supports inline `code`, lists, links, @mentions)."""
     card_markdown = re.sub(r'<at\s+user_id="([^"]+)"\s*>\s*</at>', r"<at id=\1></at>", text)
     if not template:
         if any(marker in text for marker in ("🚀", "✅", "审核通过")):
@@ -43,9 +43,14 @@ def build_feishu_card(text: str, *, title: str = "", template: str = "") -> dict
         first = re.sub(r"^\s*<at[^>]*>\s*</at>\s*", "", text, count=1).splitlines()[0] if text else "DevFlow"
         resolved_title = re.sub(r"[*`]", "", first).strip()[:60] or "DevFlow"
     return {
-        "config": {"wide_screen_mode": True},
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "default"},
         "header": {"template": template, "title": {"tag": "plain_text", "content": resolved_title}},
-        "elements": [{"tag": "markdown", "content": card_markdown}],
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 12px 12px 12px",
+            "elements": [{"tag": "markdown", "content": card_markdown}],
+        },
     }
 
 

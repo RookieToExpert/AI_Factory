@@ -8,10 +8,12 @@ from devflow.web import _model_metrics, resolve_web_base_url, task_web_url
 
 
 def test_feishu_card_at_color_and_title():
-    card = build_feishu_card('<at user_id="ou_test"></at> ✅ **完成**')
+    card = build_feishu_card('<at user_id="ou_test"></at> ✅ **完成** `DF-1`')
+    assert card["schema"] == "2.0"
     assert card["header"]["template"] == "green"
-    assert card["header"]["title"]["content"] == "✅ 完成"
-    assert "<at id=ou_test></at>" in card["elements"][0]["content"]
+    assert card["header"]["title"]["content"] == "✅ 完成 DF-1"
+    assert "<at id=ou_test></at>" in card["body"]["elements"][0]["content"]
+    assert "`DF-1`" in card["body"]["elements"][0]["content"]
 
 
 def test_feishu_card_color_inference():
