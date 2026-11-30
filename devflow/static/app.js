@@ -16,6 +16,15 @@ const state = {
   autoScroll: true,
   selectedLogFile: "",
   agentsMdRaw: false,
+  boardVersion: "",
+  boardTimer: null,
+  boardInFlight: false,
+  boardSeq: 0,
+  boardScopeKey: "",
+  activeTaskCount: 0,
+  drawerSignature: "",
+  drawerEventId: 0,
+  lastBoard: null,
 };
 
 const ICONS = {
@@ -220,6 +229,8 @@ async function api(path, opts = {}) {
     ...opts,
   });
   if (res.status === 401) {
+    state.auth.authenticated = false;
+    stopBoardPoll();
     showLogin();
     throw new Error("需要输入局域网访问令牌登录");
   }
@@ -384,8 +395,56 @@ async function render() {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
   } finally {
     clearTimeout(renderLoadingTimer);
+    if (state.tab === "tasks") scheduleBoardPoll(); else stopBoardPoll();
   }
 }
+
+function stopBoardPoll() {
+  if (state.boardTimer) { clearTimeout(state.boardTimer); state.boardTimer = null; }
+}
+
+function scheduleBoardPoll() {
+  stopBoardPoll();
+  if (state.tab !== "tasks" || document.visibilityState !== "visible" || !state.auth.authenticated) return;
+  const drawerTask = (state.lastBoard?.tasks || []).find((task) => task.id === state.drawerTaskId);
+  const drawerOpen = state.drawerTaskId && !document.querySelector('#drawer.hidden') && (!drawerTask || !["DONE", "FAILED", "CANCELLED"].includes(drawerTask.status));
+  const active = state.activeTaskCount > 0 || drawerOpen;
+  state.boardTimer = setTimeout(() => refreshTasksBoard(true), active ? 2000 : 5000);
+}
+
+async function refreshTasksBoard(silent = false) {
+  if (state.boardInFlight || state.tab !== "tasks" || document.visibilityState !== "visible") return;
+  state.boardInFlight = true;
+  const seq = ++state.boardSeq;
+  try {
+    const scopeKey = state.projectFilter || "*";
+    if (state.boardScopeKey !== scopeKey) { state.boardScopeKey = scopeKey; state.boardVersion = ""; }
+    const scope = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
+    const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
+    if (seq !== state.boardSeq) return;
+    if (!data.unchanged) {
+      applyBoardSnapshot(data);
+      if (state.drawerTaskId) await refreshDrawer({ silent: true });
+    }
+    const badge = $("#health-badge");
+    if (badge && state.auth.authenticated) { badge.textContent = "服务在线"; badge.className = "badge badge-ok"; }
+  } catch (_err) {
+    const badge = $("#health-badge");
+    if (badge) { badge.textContent = "连接异常"; badge.className = "badge badge-danger"; }
+  } finally {
+    state.boardInFlight = false;
+    scheduleBoardPoll();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshTasksBoard(true); else stopBoardPoll();
+});
+let focusRefreshTimer = null;
+window.addEventListener("focus", () => {
+  clearTimeout(focusRefreshTimer);
+  focusRefreshTimer = setTimeout(() => refreshTasksBoard(true), 100);
+});
 
 async function renderBots(container) {
   const bots = await api("/api/bots");
@@ -443,123 +502,115 @@ function openWorkflowModal() {
 
 /* ==================== TAB 1: TASKS ==================== */
 async function renderTasks(container) {
-  const [overview, projects, tasks] = await Promise.all([
-    api("/api/overview"),
-    api("/api/projects"),
-    api(`/api/tasks?limit=120${state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : ""}`),
-  ]);
-  state.projects = projects;
-
-  const projectOpts = [
-    `<option value="">全部项目</option>`,
-    ...projects.map((p) => `<option value="${esc(p.id)}" ${state.projectFilter === p.id ? "selected" : ""}>${esc(p.label)} (${esc(p.id)})</option>`),
-  ].join("");
-
-  const statsHtml = `
-    <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${overview.active_tasks || 0}</div></div>
-      <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(overview.counts.AWAITING_GO || 0) + (overview.counts.NEEDS_USER || 0)}</div></div>
-      <div class="stat-card"><div class="stat-label">已完成</div><div class="stat-value">${overview.counts.DONE || 0}</div></div>
-      <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${overview.project_count || 0}</div></div>
-      <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${overview.schedule_count || 0}</div></div>
-    </div>
-  `;
-
-  const toolbarHtml = `
-    <div class="toolbar">
-      <div class="toolbar-group">
-        <button id="btn-new-task" class="btn btn-primary">+ 新建任务</button>
-        <select id="filter-project" style="width:auto">${projectOpts}</select>
-      </div>
-      <div class="toolbar-group">
-        <button id="view-kanban" class="btn btn-sm ${state.viewMode === "kanban" ? "btn-primary" : ""}">看板</button>
-        <button id="view-list" class="btn btn-sm ${state.viewMode === "list" ? "btn-primary" : ""}">列表</button>
-      </div>
-    </div>
-  `;
-
-  let bodyHtml = "";
-  if (state.viewMode === "kanban") {
-    const columns = [
-      { title: "规划中", statuses: ["PLANNING"] },
-      { title: "待确认 Plan", statuses: ["AWAITING_GO"] },
-      { title: "执行中", statuses: ["DEVELOPING", "AUDITING", "RELEASING"] },
-      { title: "待人工介入", statuses: ["NEEDS_USER"] },
-      { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
-    ];
-    bodyHtml = `<div class="kanban">${columns.map((col) => {
-      const items = tasks.filter((t) => col.statuses.includes(t.status));
-      return `
-        <div class="column">
-          <div class="column-header"><span>${esc(col.title)}</span><span class="badge">${items.length}</span></div>
-          ${items.length ? items.map((t) => `
-            <article class="task-card" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <div class="task-top">
-                <span class="task-id">${esc(t.id)}</span>
-                ${statusBadge(t.status)}
-              </div>
-              <div class="task-text">${esc(t.request_text)}</div>
-              <div class="task-foot">
-                <span>${esc(t.project_id || "未识别")}</span>
-                <span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span>
-              </div>
-            </article>
-          `).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}
-        </div>
-      `;
-    }).join("")}</div>`;
-  } else {
-    bodyHtml = `
-      <table>
-        <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead>
-        <tbody>
-          ${tasks.map((t) => `
-            <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <td><strong>${esc(t.id)}</strong></td>
-              <td>${statusBadge(t.status)}</td>
-              <td>${esc(t.project_id || "-")}</td>
-              <td>${esc(t.request_text.slice(0, 80))}</td>
-              <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
-              <td class="muted small">${esc(fmtTime(t.updated_at))}</td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table>
-    `;
-  }
-
-  container.innerHTML = statsHtml + toolbarHtml + bodyHtml;
-
-  $("#filter-project").onchange = (e) => {
-    state.projectFilter = e.target.value;
-    render();
-  };
-  $("#view-kanban").onclick = () => {
-    state.viewMode = "kanban";
-    localStorage.setItem("devflow-view", "kanban");
-    render();
-  };
-  $("#view-list").onclick = () => {
-    state.viewMode = "list";
-    localStorage.setItem("devflow-view", "list");
-    render();
-  };
-  $("#btn-new-task").onclick = () => openNewTaskModal();
-  $$(`[data-task-id]`).forEach((el) => {
-    el.onclick = () => openTaskDrawer(el.dataset.taskId);
-    el.onkeydown = (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openTaskDrawer(el.dataset.taskId, state.drawerSub);
-      }
-    };
-  });
+  const scopeKey = state.projectFilter || "*";
+  const board = await api(`/api/board?limit=120${state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : ""}`);
+  state.boardScopeKey = scopeKey;
+  state.projects = board.projects || [];
+  mountTasksShell(container);
+  applyBoardSnapshot(board);
+  if (state.drawerTaskId && !$("#drawer").classList.contains("hidden")) await refreshDrawer({ silent: true });
   const params = new URLSearchParams(window.location.search);
   const deepTask = params.get("task");
   if (deepTask && !state.drawerTaskId) {
     const allowed = ["plan", "logs", "diff", "events"];
     await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
   }
+}
+
+function boardStatsHtml(data) {
+  const counts = data.counts || {};
+  return `<div class="stats-row">
+    <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${data.active_tasks || 0}</div></div>
+    <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(counts.AWAITING_GO || 0) + (counts.NEEDS_USER || 0)}</div></div>
+    <div class="stat-card"><div class="stat-label">已完成</div><div class="stat-value">${counts.DONE || 0}</div></div>
+    <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${data.project_count || 0}</div></div>
+    <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${data.schedule_count || 0}</div></div>
+  </div>`;
+}
+
+function boardTasksHtml(tasks) {
+  if (state.viewMode === "list") {
+    const rows = tasks.map((t) => `<tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
+      <td><strong>${esc(t.id)}</strong></td><td>${statusBadge(t.status)}</td><td>${esc(t.project_id || "-")}</td>
+      <td>${esc(String(t.request_text || "").slice(0, 80))}</td>
+      <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
+      <td class="muted small">${esc(fmtTime(t.updated_at))}</td></tr>`).join("");
+    return `<table><thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  const columns = [
+    { title: "规划中", statuses: ["PLANNING"] },
+    { title: "待确认 Plan", statuses: ["AWAITING_GO"] },
+    { title: "执行中", statuses: ["DEVELOPING", "AUDITING", "RELEASING"] },
+    { title: "待人工介入", statuses: ["NEEDS_USER"] },
+    { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
+  ];
+  const columnHtml = columns.map((col) => {
+    const items = tasks.filter((t) => col.statuses.includes(t.status));
+    const cards = items.length ? items.map((t) => `<article class="task-card" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
+      <div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div>
+      <div class="task-text">${esc(t.request_text)}</div>
+      <div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div>
+    </article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`;
+    return `<div class="column"><div class="column-header"><span>${esc(col.title)}</span><span class="badge">${items.length}</span></div>${cards}</div>`;
+  }).join("");
+  return `<div class="kanban">${columnHtml}</div>`;
+}
+
+function bindTaskCards() {
+  $$(`[data-task-id]`).forEach((el) => {
+    el.onclick = () => openTaskDrawer(el.dataset.taskId);
+    el.onkeydown = (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      openTaskDrawer(el.dataset.taskId, state.drawerSub);
+    };
+  });
+}
+
+function updateBoardProjectOptions(projects) {
+  const select = $("#filter-project");
+  if (!select || document.activeElement === select) return;
+  const signature = projects.map((p) => `${p.id}:${p.label}`).join("|");
+  if (select.dataset.signature === signature) return;
+  select.dataset.signature = signature;
+  select.innerHTML = [`<option value="">全部项目</option>`, ...projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`)].join("");
+  select.value = state.projectFilter;
+}
+
+function mountTasksShell(container) {
+  if ($("#tasks-body") && $("#tasks-toolbar")) return;
+  container.innerHTML = `<div id="tasks-stats"></div><div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto"></select></div><div class="toolbar-group"><button id="view-kanban" class="btn btn-sm">看板</button><button id="view-list" class="btn btn-sm">列表</button></div></div><div id="tasks-body"></div>`;
+  $("#filter-project").onchange = (e) => { state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
+  $("#filter-project").onblur = () => updateBoardProjectOptions(state.projects || []);
+  $("#view-kanban").onclick = () => { state.viewMode = "kanban"; localStorage.setItem("devflow-view", "kanban"); applyBoardSnapshot(state.lastBoard || {}); };
+  $("#view-list").onclick = () => { state.viewMode = "list"; localStorage.setItem("devflow-view", "list"); applyBoardSnapshot(state.lastBoard || {}); };
+  $("#btn-new-task").onclick = () => openNewTaskModal();
+}
+
+function applyBoardSnapshot(data) {
+  if (!data || data.unchanged) return;
+  state.lastBoard = data;
+  state.activeTaskCount = data.active_tasks || 0;
+  state.boardVersion = data.version || state.boardVersion;
+  state.projects = data.projects || state.projects;
+  const stats = $("#tasks-stats");
+  const body = $("#tasks-body");
+  if (!stats || !body) return;
+  const focusedTaskId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.taskId : "";
+  const kanban = $(".kanban");
+  const columnScroll = $$(".column").map((el) => el.scrollTop);
+  const mainScroll = $("#content").scrollTop;
+  stats.innerHTML = boardStatsHtml(data);
+  body.innerHTML = boardTasksHtml(data.tasks || []);
+  updateBoardProjectOptions(data.projects || []);
+  $("#view-kanban").classList.toggle("btn-primary", state.viewMode === "kanban");
+  $("#view-list").classList.toggle("btn-primary", state.viewMode === "list");
+  bindTaskCards();
+  const nextKanban = $(".kanban");
+  if (kanban && nextKanban) nextKanban.scrollLeft = kanban.scrollLeft;
+  $$(".column").forEach((el, index) => { el.scrollTop = columnScroll[index] || 0; });
+  $("#content").scrollTop = mainScroll;
+  if (focusedTaskId) { const next = $$(`[data-task-id]`).find((el) => el.dataset.taskId === focusedTaskId); if (next) next.focus(); }
 }
 
 function openNewTaskModal() {
@@ -597,7 +648,7 @@ function openNewTaskModal() {
           });
           closeModal();
           toast("已提交任务，Supervisor 正在生成方案…");
-          setTimeout(render, 600);
+          setTimeout(() => state.tab === "tasks" ? refreshTasksBoard(true) : render(), 600);
         } catch (err) {
           toast("提交失败：" + err.message, "error");
         }
@@ -626,14 +677,38 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   await refreshDrawer();
 }
 
-async function refreshDrawer() {
+function drawerTaskSignature(task) {
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message].map((v) => String(v ?? "")).join("|");
+}
+
+function syncLogFileOptions(task) {
+  const select = $("#log-file-sel");
+  if (!select) return;
+  const selected = state.selectedLogFile;
+  const files = (task.log_files || []).slice().reverse();
+  select.innerHTML = [`<option value="">自动追踪最新日志</option>`, ...files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`)].join("");
+  select.value = files.includes(selected) ? selected : "";
+}
+
+async function refreshDrawer({ silent = false } = {}) {
   if (!state.drawerTaskId) return;
-  stopSSE();
+  if (!silent) stopSSE();
   const task = await api(`/api/tasks/${encodeURIComponent(state.drawerTaskId)}`);
+  const signature = drawerTaskSignature(task);
+  const changed = signature !== state.drawerSignature || task.events?.length !== state.drawerEventId;
+  if (silent && !changed) return;
+  state.drawerSignature = signature;
+  state.drawerEventId = task.events?.length || 0;
   $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
-  renderDrawerActions(task);
+  const actionSignature = `${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
+  if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
+    const draft = $("#act-text")?.value || "";
+    renderDrawerActions(task);
+    $("#drawer-actions").dataset.signature = actionSignature;
+    if (draft && $("#act-text")) $("#act-text").value = draft;
+  }
   $$("#drawer-tabs button").forEach((b) => {
     const selected = b.dataset.sub === state.drawerSub;
     b.classList.toggle("active", selected);
@@ -654,7 +729,15 @@ async function refreshDrawer() {
       next.click();
     };
   });
-  await renderDrawerBody(task);
+  if (silent && state.drawerSub === "logs") {
+    syncLogFileOptions(task);
+    if (!state.sse && task.log_files?.length) connectLogSSE(task.id);
+  } else if (!silent || changed) {
+    const body = $("#drawer-body");
+    const scrollTop = body?.scrollTop || 0;
+    await renderDrawerBody(task);
+    if (body) body.scrollTop = scrollTop;
+  }
 }
 
 function renderDrawerActions(task) {
@@ -715,8 +798,8 @@ async function sendTaskAction(taskId, action, text) {
     });
     toast(`已发送操作：${action}`);
     setTimeout(() => {
-      refreshDrawer();
-      render();
+      refreshDrawer({ silent: true });
+      if (state.tab === "tasks") refreshTasksBoard(true); else render();
     }, 600);
   } catch (err) {
     toast("操作失败：" + err.message);
@@ -1381,6 +1464,7 @@ async function renderModels(container) {
 function bindGlobalEvents() {
   $$("#nav button").forEach((btn) => {
     btn.onclick = () => {
+      if (state.tab !== btn.dataset.tab) stopBoardPoll();
       state.tab = btn.dataset.tab;
       localStorage.setItem("devflow-tab", state.tab);
       setHash(state.tab);
@@ -1396,6 +1480,8 @@ function bindGlobalEvents() {
   $("#btn-logout").onclick = () => withBusy($("#btn-logout"), async () => {
     try {
       await api("/api/auth/logout", { method: "POST" });
+      state.auth.authenticated = false;
+      stopBoardPoll();
       showLogin();
     } catch (err) {
       toast("退出失败：" + err.message, "error");

@@ -77,6 +77,11 @@ def test_static_ui_contract_and_contrast():
         assert hook in js
     assert '刷新 同步镜像' not in js
     assert '运行 立即运行' not in js
+    for hook in ("/api/board", "mountTasksShell", "applyBoardSnapshot", "visibilitychange", "refreshDrawer({ silent: true })", "boardInFlight"):
+        assert hook in js
+    poll_start = js.index("async function refreshTasksBoard")
+    poll_end = js.index("async function renderBots", poll_start)
+    assert "await render()" not in js[poll_start:poll_end]
     try:
         subprocess.run(["node", "--check", str(STATIC / "app.js")], check=True, capture_output=True, text=True)
     except FileNotFoundError:

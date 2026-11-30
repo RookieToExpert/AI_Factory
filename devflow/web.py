@@ -52,6 +52,35 @@ def _workflow_dict(w):
     return {"id": w.id, "name": w.name, "description": w.description, "builtin": w.builtin, "steps": [{"id": s.id, "kind": s.kind, "bot_id": s.bot_id, "description": s.description, "max_loops": s.max_loops, "on_reject": s.on_reject} for s in w.steps]}
 
 
+def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
+    counts = orch.store.task_status_counts()
+    active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
+    projects = [{"id": p.id, "label": p.label} for p in orch.cfg.projects.values()]
+    tasks = orch.store.list_tasks(limit, project_id=project_id)
+    task_data = [_task_dict(t, cfg) for t in tasks]
+    active_tasks = sum(counts.get(s, 0) for s in active_statuses)
+    task_summary = [{k: d.get(k) for k in (
+        "id", "status", "project_id", "updated_at", "request_text", "pr_number",
+        "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
+        "rework_count",
+    )} for d in task_data]
+    summary = {
+        "counts": counts,
+        "active_tasks": active_tasks,
+        "project_count": len(projects),
+        "schedule_count": orch.store.schedule_count(),
+        "projects": projects,
+        "tasks": task_summary,
+        "event_id": orch.store.latest_event_id(),
+        "project_id": project_id,
+        "limit": limit,
+    }
+    version = hashlib.sha256(json.dumps(summary, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()[:16]
+    if since and since == version:
+        return {"unchanged": True, "version": version, "active_tasks": active_tasks}
+    return {**summary, "version": version, "unchanged": False}
+
+
 def _token(cfg):
     p = cfg.web_token_path; p.parent.mkdir(parents=True, exist_ok=True)
     if not p.exists() or not p.read_text(encoding="utf-8").strip():
@@ -234,6 +263,16 @@ def make_handler(orch, scheduler):
                 return self._serve_static(name)
             if not self._guard(): return
             qs = parse_qs(u.query)
+            if path == "/api/board":
+                try:
+                    limit = int(qs.get("limit", [120])[0])
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "invalid limit"})
+                if not 1 <= limit <= 200:
+                    return self._send(400, {"error": "invalid limit"})
+                project_id = qs.get("project_id", [None])[0] or None
+                since = qs.get("since", [None])[0] or None
+                return self._send(200, _board_payload(orch, cfg, limit=limit, project_id=project_id, since=since))
             if path == "/api/overview":
                 tasks = orch.store.list_tasks(1000); counts = {}
                 for t in tasks: counts[t.status] = counts.get(t.status,0)+1

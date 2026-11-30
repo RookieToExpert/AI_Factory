@@ -212,10 +212,28 @@ class TaskStore:
                         return self._row_to_task(row)
         return None
 
-    def list_tasks(self, limit: int = 10) -> list[Task]:
+    def list_tasks(self, limit: int = 10, project_id: str | None = None) -> list[Task]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            if project_id:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
             return [Task(**dict(r)) for r in rows]
+
+    def task_status_counts(self) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            return {str(r["status"]): int(r["count"]) for r in conn.execute("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")}
+
+    def schedule_count(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM schedules").fetchone()[0])
+
+    def latest_event_id(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
 
     def update_task(self, task_id: str, **fields: Any) -> Task:
         if not fields:
