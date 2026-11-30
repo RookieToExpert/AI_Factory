@@ -336,6 +336,62 @@ def parse_message_text(content_json: str, message_type: str = "text") -> str:
     return _AT_PLACEHOLDER.sub("", text).strip()
 
 
+def _resolve_bot_identities(feishu_cfg: FeishuConfig) -> tuple[dict[str, str], dict[str, str]]:
+    """Query Feishu /bot/v3/info once to map each configured bot's real open_id and display name to its role."""
+    role_by_open_id: dict[str, str] = {}
+    role_by_name: dict[str, str] = {}
+    for role, bot_cfg in feishu_cfg.bots.items():
+        role_by_name[role.lower()] = role
+        if bot_cfg.name:
+            role_by_name[bot_cfg.name.lower().lstrip("@").strip()] = role
+        try:
+            info = _feishu_api("/bot/v3/info", None, token=BotSender(bot_cfg).get_token()).get("bot") or {}
+            open_id = str(info.get("open_id") or "").strip()
+            app_name = str(info.get("app_name") or "").lstrip("@").strip().lower()
+            if open_id:
+                role_by_open_id[open_id] = role
+            if app_name:
+                role_by_name[app_name] = role
+        except Exception as exc:
+            log.warning("Could not fetch Feishu bot identity for role=%s: %s", role, exc)
+    return role_by_open_id, role_by_name
+
+
+def resolve_mentioned_roles(
+    mentions: list[Any],
+    role_by_open_id: dict[str, str],
+    role_by_name: dict[str, str],
+) -> tuple[bool, tuple[str, ...]]:
+    """Resolve Feishu message mentions to configured bot roles using open_id first, then display name."""
+    mentioned_roles: list[str] = []
+    unknown_mention = False
+    for mention in mentions or []:
+        if isinstance(mention, dict):
+            raw_id = mention.get("id") or {}
+            open_id = str(raw_id.get("open_id") if isinstance(raw_id, dict) else "").strip()
+            raw_name = mention.get("name", "")
+        else:
+            id_obj = getattr(mention, "id", None)
+            open_id = str(getattr(id_obj, "open_id", "") or "").strip()
+            raw_name = getattr(mention, "name", "")
+        name = str(raw_name or "").lstrip("@").strip().lower()
+        role = role_by_open_id.get(open_id) if open_id else None
+        if not role and name:
+            role = role_by_name.get(name)
+        if role:
+            if role not in mentioned_roles:
+                mentioned_roles.append(role)
+        elif not open_id and not name:
+            unknown_mention = True
+    # When bot open_ids were resolved, match only our bots (ignoring @colleagues).
+    # If /bot/v3/info failed at boot (empty open_id map), fall back conservatively to any mention.
+    if role_by_open_id:
+        mentioned_bot = bool(mentioned_roles) or (bool(mentions) and unknown_mention)
+    else:
+        mentioned_bot = bool(mentioned_roles) or bool(mentions)
+    return mentioned_bot, tuple(mentioned_roles)
+
+
 def run_supervisor_ws(
     feishu_cfg: FeishuConfig,
     on_message: Callable[[IncomingMessage], None],
@@ -345,6 +401,8 @@ def run_supervisor_ws(
 
     sup_bot = feishu_cfg.bots["supervisor"]
     app_id, app_secret = sup_bot.load_credentials()
+    role_by_open_id, role_by_name = _resolve_bot_identities(feishu_cfg)
+    log.info("Resolved %d Feishu bot identities for mention routing", len(role_by_open_id))
 
     def _handle_p2_message(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
         try:
@@ -380,23 +438,7 @@ def run_supervisor_ws(
                 log.info("Ignoring empty text after parsing msg=%s", msg.message_id)
                 return
 
-            role_by_name: dict[str, str] = {}
-            for role, bot in feishu_cfg.bots.items():
-                role_by_name[role.lower()] = role
-                if bot.name:
-                    role_by_name[bot.name.lower().lstrip("@")] = role
-            mentioned_roles_list: list[str] = []
-            unknown_name = False
-            for mention in mentions:
-                raw_name = mention.get("name") if isinstance(mention, dict) else getattr(mention, "name", "")
-                name = str(raw_name or "").lstrip("@").strip().lower()
-                if not name:
-                    unknown_name = True
-                    continue
-                role = role_by_name.get(name)
-                if role and role not in mentioned_roles_list:
-                    mentioned_roles_list.append(role)
-            mentioned_bot = bool(mentioned_roles_list) or (bool(mentions) and unknown_name)
+            mentioned_bot, mentioned_roles = resolve_mentioned_roles(mentions, role_by_open_id, role_by_name)
             incoming = IncomingMessage(
                 message_id=msg.message_id or "",
                 chat_id=chat_id,
@@ -406,7 +448,7 @@ def run_supervisor_ws(
                 sender_open_id=sender_id,
                 text=text,
                 mentioned_bot=mentioned_bot,
-                mentioned_roles=tuple(mentioned_roles_list),
+                mentioned_roles=mentioned_roles,
             )
             threading.Thread(
                 target=_safe_dispatch,

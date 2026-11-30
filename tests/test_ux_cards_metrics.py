@@ -113,3 +113,35 @@ def test_probe_python_without_global_pytest_suggests_venv_setup(tmp_path: Path, 
     res = probe_github_repo(cfg, "owner/demo")
     assert res["setup_commands"][0] == ["python3", "-m", "venv", ".venv"]
     assert res["test_commands"] == [[".venv/bin/pytest", "-v"]]
+
+
+
+def test_resolve_mentioned_roles_matches_by_open_id_and_ignores_humans():
+    from devflow.feishu import resolve_mentioned_roles
+
+    by_id = {"ou_bot_sup": "supervisor", "ou_bot_audit": "audit"}
+    by_name = {"supervisor": "supervisor", "audit": "audit"}
+
+    # Bot display name in Feishu differs from config.yaml name -> still matches via open_id!
+    ok, roles = resolve_mentioned_roles(
+        [{"id": {"open_id": "ou_bot_sup"}, "name": "CustomDisplayName"}],
+        by_id,
+        by_name,
+    )
+    assert ok is True and roles == ("supervisor",)
+
+    # Mentioning a human colleague must NOT trigger a new top-level task
+    ok_human, roles_human = resolve_mentioned_roles(
+        [{"id": {"open_id": "ou_colleague"}, "name": "Alice"}],
+        by_id,
+        by_name,
+    )
+    assert ok_human is False and roles_human == ()
+
+    # If /bot/v3/info failed at boot (empty open_id map), fall back conservatively so @bot is never dropped
+    ok_fb, roles_fb = resolve_mentioned_roles(
+        [{"id": {"open_id": "ou_bot_sup"}, "name": "CustomDisplayName"}],
+        {},
+        by_name,
+    )
+    assert ok_fb is True and roles_fb == ()
