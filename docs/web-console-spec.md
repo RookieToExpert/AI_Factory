@@ -201,3 +201,10 @@ Write thorough unit & integration tests (all offline/mocked, fast < 2s):
 - Do NOT modify or touch `state.db`, `bots/`, `logs/`, `repos/`, or `worktrees/` outside temp test directories.
 - Do NOT restart `local.devflow` or touch any LaunchAgents.
 - Keep `devflow` clean, well-typed, readable, and minimal — zero unnecessary dependencies.
+
+#### 6.1 Control Room 设计系统
+
+- 方向：暗色石墨与亮色纸面双主题，琥珀 `signal` 只表示需要人工处理，组件结构参考 shadcn/ui，不引入构建链。
+- Token 使用六位 hex。表面用 `--bg`、`--surface-1`、`--surface-2`，文字用 `--text`、`--text-2`，状态用 `--run`、`--ok`、`--danger`、`--idle`。
+- 字体通过 `npm pack` 获取 IBM Plex Sans、Sans Condensed、Mono 的 latin woff2，仓库只保留七个字体文件和 `OFL.txt`。更新时重新 pack，只复制 woff2，并必须更改文件名以绕过 immutable 缓存。
+- 所有图标由 `app.js` 内联 SVG 提供，界面禁止 emoji。所有浮层、标签页、焦点环、减弱动态效果和键盘操作遵循 Web Interface Guidelines。

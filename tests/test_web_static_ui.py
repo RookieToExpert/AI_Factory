@@ -1,0 +1,67 @@
+"""Static UI and asset delivery regression tests."""
+from __future__ import annotations
+
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import urlopen
+import re
+import subprocess
+
+from devflow.feishu import Notifier
+from devflow.pipeline import Orchestrator
+from devflow.runners import ProcessRegistry
+from devflow.scheduler import ScheduleRunner
+from devflow.store import TaskStore
+from devflow.web import start_web_server
+from tests.test_web_console import _DummyRunner, _write_temp_config
+
+ROOT = Path(__file__).parents[1]
+STATIC = ROOT / "devflow" / "static"
+
+
+def _get(url: str):
+    try:
+        return urlopen(url, timeout=5)
+    except HTTPError as exc:
+        return exc
+
+
+def test_static_assets_and_font_cache_headers(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path)
+    orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        for path, mime in (("/", "text/html"), ("/static/styles.css", "text/css"), ("/static/app.js", "text/javascript")):
+            with urlopen(handle.url + path, timeout=5) as response:
+                assert response.status == 200
+                assert response.headers["Content-Type"].startswith(mime)
+                assert response.headers["Cache-Control"] == "no-cache"
+        for font in sorted((STATIC / "fonts").glob("*.woff2")):
+            with urlopen(f"{handle.url}/static/fonts/{font.name}", timeout=5) as response:
+                assert response.status == 200
+                assert response.headers["Content-Type"].startswith("font/woff2")
+                assert "immutable" in response.headers["Cache-Control"]
+                assert response.read() == font.read_bytes()
+        for path in ("/static/fonts/../web.py", "/static/..%2fweb.py", "/static/fonts/x.ttf", "/static/fonts/missing.woff2", "/static/web.py"):
+            response = _get(handle.url + path)
+            assert response.status == 404
+    finally:
+        handle.stop()
+
+
+def test_static_ui_contract_and_contrast():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    assert not re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", html + js)
+    for token in ("@font-face", "IBM Plex Mono", ":focus-visible", "prefers-reduced-motion", "color-scheme", "tabular-nums", ".form-grid", ".pipeline"):
+        assert token in css
+    assert "Inter" not in css
+    assert 'role="dialog"' in html and 'aria-modal="true"' in html
+    assert 'aria-live="polite"' in html and 'data-theme' in html
+    refs = re.findall(r"url\(['\"]?/static/fonts/([^'\")]+)", css)
+    assert refs and all((STATIC / "fonts" / ref).is_file() for ref in refs)
+    try:
+        subprocess.run(["node", "--check", str(STATIC / "app.js")], check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        pass
