@@ -263,3 +263,23 @@ def test_web_console_crud_hot_reload_and_sse(tmp_path: Path):
         assert code == 200 and "cleaned_task_ids" in cleaned
     finally:
         handle.stop()
+
+
+
+def test_cmd_web_token_existing_and_rotate(tmp_path: Path, capsys):
+    import argparse
+    from devflow.main import cmd_web_token
+
+    cfg_path, _ = _write_temp_config(tmp_path, require_auth_local=False)
+    assert cmd_web_token(argparse.Namespace(config=str(cfg_path), rotate=False)) == 0
+    first = capsys.readouterr().out.strip()
+    assert len(first) >= 20
+
+    # Calling again when token file already exists must not raise UnboundLocalError
+    assert cmd_web_token(argparse.Namespace(config=str(cfg_path), rotate=False)) == 0
+    second = capsys.readouterr().out.strip()
+    assert second == first
+
+    assert cmd_web_token(argparse.Namespace(config=str(cfg_path), rotate=True)) == 0
+    rotated = capsys.readouterr().out.strip()
+    assert rotated and rotated != first

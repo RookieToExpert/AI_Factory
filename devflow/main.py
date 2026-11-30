@@ -156,15 +156,17 @@ def cmd_web(args: argparse.Namespace) -> int:
 
 
 def cmd_web_token(args: argparse.Namespace) -> int:
+    import os
+    import secrets
+
     cfg = load_config(args.config)
     path = cfg.web_token_path
-    if args.rotate and path.exists(): path.unlink()
+    if args.rotate and path.exists():
+        path.unlink()
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        import secrets, os
-        path.write_text(secrets.token_urlsafe(32), encoding="utf-8"); os.chmod(path, 0o600)
-    else:
-        os.chmod(path, 0o600)
+        path.write_text(secrets.token_urlsafe(32), encoding="utf-8")
+    os.chmod(path, 0o600)
     print(path.read_text(encoding="utf-8").strip())
     return 0
 

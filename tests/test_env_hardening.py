@@ -12,9 +12,10 @@ from devflow.prompts import build_dev_prompt
 
 
 def _cfg(tmp_path: Path) -> AppConfig:
+    import os
     return AppConfig(
         data_dir=tmp_path,
-        env_path="/usr/bin:/bin",
+        env_path=os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
         proxy=ProxyConfig(),
         feishu=FeishuConfig("", "", False, {}),
         roles={},
