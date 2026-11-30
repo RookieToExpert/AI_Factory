@@ -265,6 +265,32 @@ def test_web_console_crud_hot_reload_and_sse(tmp_path: Path):
         handle.stop()
 
 
+def test_task_query_and_api_pagination_contract(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    active = store.create_task(chat_id="c", root_message_id="active", thread_id=None, project_id="rayctl", request_text="active request", preset=None)
+    done = store.create_task(chat_id="c", root_message_id="done", thread_id=None, project_id="rayctl", request_text="finished request", preset=None)
+    store.update_task(done.id, status="DONE", pr_number=42)
+    items, total = store.query_tasks(statuses=["DONE"], q="42", limit=10)
+    assert total == 1 and items[0].id == done.id
+    assert store.count_tasks_by_status()["DONE"] == 1
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        code, payload, headers = _http_json(f"{handle.url}/api/tasks?scope=active&limit=1")
+        assert code == 200 and isinstance(payload, list) and len(payload) == 1 and headers["X-Total-Count"] == "1"
+        code, payload, headers = _http_json(f"{handle.url}/api/tasks?scope=terminal&paged=1&limit=10")
+        assert code == 200 and payload["total"] == 1 and payload["items"][0]["id"] == done.id and headers["X-Total-Count"] == "1"
+        code, payload, _ = _http_json(f"{handle.url}/api/tasks?status=DONE&q=%25&limit=10")
+        assert code == 200 and payload == []
+        for query in ("limit=0", "limit=201", "offset=-1", "scope=bad"):
+            code, _, _ = _http_json(f"{handle.url}/api/tasks?{query}")
+            assert code == 400
+    finally:
+        handle.stop()
+
+
 
 def test_cmd_web_token_existing_and_rotate(tmp_path: Path, capsys):
     import argparse

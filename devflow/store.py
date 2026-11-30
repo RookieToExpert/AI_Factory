@@ -217,6 +217,43 @@ class TaskStore:
             rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
             return [Task(**dict(r)) for r in rows]
 
+    def query_tasks(
+        self, *, project_id: str | None = None, statuses: list[str] | tuple[str, ...] | None = None,
+        exclude_statuses: list[str] | tuple[str, ...] | None = None, q: str | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> tuple[list[Task], int]:
+        """Query tasks with SQL-side filtering and a stable, paginated order."""
+        limit = max(1, int(limit)); offset = max(0, int(offset))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?"); params.append(project_id)
+        if statuses:
+            values = [str(x) for x in statuses if str(x)]
+            if values:
+                clauses.append("status IN (" + ",".join("?" for _ in values) + ")"); params.extend(values)
+        if exclude_statuses:
+            values = [str(x) for x in exclude_statuses if str(x)]
+            if values:
+                clauses.append("status NOT IN (" + ",".join("?" for _ in values) + ")"); params.extend(values)
+        if q:
+            needle = str(q).lower()
+            clauses.append("(instr(lower(id), ?) > 0 OR instr(lower(request_text), ?) > 0 OR instr(lower(coalesce(project_id, '')), ?) > 0 OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)")
+            params.extend([needle] * 4)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._lock, self._connect() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM tasks" + where, params).fetchone()[0])
+            rows = conn.execute("SELECT * FROM tasks" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+            return [Task(**dict(r)) for r in rows], total
+
+    def count_tasks_by_status(self) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            return {str(row["status"]): int(row["count"]) for row in conn.execute("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")}
+
+    def count_tasks_with_worktree(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM tasks WHERE worktree_path IS NOT NULL AND worktree_path != ''").fetchone()[0])
+
     def update_task(self, task_id: str, **fields: Any) -> Task:
         if not fields:
             t = self.get_task(task_id)

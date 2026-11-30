@@ -3,6 +3,12 @@ const state = {
   viewMode: localStorage.getItem("devflow-view") || "kanban",
   theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
+  statusFilter: "all",
+  taskSearch: "",
+  listPage: 1,
+  listPageSize: 20,
+  kanbanTerminalLimit: 5,
+  kanbanTerminalCollapsed: localStorage.getItem("devflow-kanban-terminal-collapsed") === "1",
   memSub: "global",
   memKey: "",
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
@@ -443,11 +449,16 @@ function openWorkflowModal() {
 
 /* ==================== TAB 1: TASKS ==================== */
 async function renderTasks(container) {
-  const [overview, projects, tasks] = await Promise.all([
-    api("/api/overview"),
-    api("/api/projects"),
-    api(`/api/tasks?limit=120${state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : ""}`),
-  ]);
+  const queryProject = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
+  const listStatus = state.statusFilter === "active" ? "&scope=active" : state.statusFilter === "terminal" ? "&scope=terminal" : state.statusFilter === "done" ? "&status=DONE" : state.statusFilter === "failed" ? "&status=FAILED,CANCELLED" : "";
+  const listQuery = `&limit=${state.listPageSize}&offset=${(state.listPage - 1) * state.listPageSize}&paged=1${queryProject}${listStatus}${state.taskSearch ? `&q=${encodeURIComponent(state.taskSearch)}` : ""}`;
+  const requests = state.viewMode === "kanban"
+    ? [api("/api/overview"), api("/api/projects"), api(`/api/tasks?scope=active&limit=200${queryProject}`), api(`/api/tasks?scope=terminal&paged=1&limit=${state.kanbanTerminalLimit}${queryProject}`)]
+    : [api("/api/overview"), api("/api/projects"), api(`/api/tasks${listQuery}`)];
+  const [overview, projects, taskPayload, terminalPayload] = await Promise.all(requests);
+  const tasks = state.viewMode === "kanban" ? taskPayload : (taskPayload.items || []);
+  const total = state.viewMode === "kanban" ? (terminalPayload ? terminalPayload.total : tasks.length) : (taskPayload.total || 0);
+  const terminalTasks = state.viewMode === "kanban" ? (terminalPayload.items || []) : [];
   state.projects = projects;
 
   const projectOpts = [
@@ -459,7 +470,7 @@ async function renderTasks(container) {
     <div class="stats-row">
       <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${overview.active_tasks || 0}</div></div>
       <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(overview.counts.AWAITING_GO || 0) + (overview.counts.NEEDS_USER || 0)}</div></div>
-      <div class="stat-card"><div class="stat-label">已完成</div><div class="stat-value">${overview.counts.DONE || 0}</div></div>
+      <button class="stat-card stat-card-action" id="stat-done"><div class="stat-label">已完成</div><div class="stat-value">${overview.counts.DONE || 0}</div></button>
       <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${overview.project_count || 0}</div></div>
       <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${overview.schedule_count || 0}</div></div>
     </div>
@@ -487,30 +498,20 @@ async function renderTasks(container) {
       { title: "待人工介入", statuses: ["NEEDS_USER"] },
       { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
     ];
-    bodyHtml = `<div class="kanban">${columns.map((col) => {
-      const items = tasks.filter((t) => col.statuses.includes(t.status));
-      return `
-        <div class="column">
-          <div class="column-header"><span>${esc(col.title)}</span><span class="badge">${items.length}</span></div>
-          ${items.length ? items.map((t) => `
-            <article class="task-card" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <div class="task-top">
-                <span class="task-id">${esc(t.id)}</span>
-                ${statusBadge(t.status)}
-              </div>
-              <div class="task-text">${esc(t.request_text)}</div>
-              <div class="task-foot">
-                <span>${esc(t.project_id || "未识别")}</span>
-                <span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span>
-              </div>
-            </article>
-          `).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}
-        </div>
-      `;
+    bodyHtml = `<div class="kanban${state.kanbanTerminalCollapsed ? " is-terminal-collapsed" : ""}">${columns.map((col, index) => {
+      const isTerminal = index === columns.length - 1;
+      const items = isTerminal ? terminalTasks : tasks.filter((t) => col.statuses.includes(t.status));
+      const count = isTerminal ? (terminalPayload.total || 0) : items.length;
+      return `<div class="column${isTerminal ? " terminal-column" : ""}">
+        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span>${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-expanded="${!state.kanbanTerminalCollapsed}">${state.kanbanTerminalCollapsed ? "展开" : "折叠"}</button>` : ""}</span></div>
+        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
+        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div>` : ""}
+      </div>`;
     }).join("")}</div>`;
   } else {
     bodyHtml = `
-      <table>
+      <div class="list-toolbar"><div class="status-filters">${[["all","全部"],["active","进行中"],["terminal","已结束"],["done","已完成"],["failed","失败·取消"]].map(([value,label]) => `<button class="btn btn-sm ${state.statusFilter === value ? "btn-primary" : ""}" data-status-filter="${value}">${label}</button>`).join("")}</div><div class="search-group"><input id="task-search" value="${esc(state.taskSearch)}" placeholder="搜索任务 ID、需求或 PR 号"><button class="btn btn-sm" id="clear-task-search">清除</button></div></div>
+      ${tasks.length ? `<table>
         <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead>
         <tbody>
           ${tasks.map((t) => `
@@ -525,6 +526,7 @@ async function renderTasks(container) {
           `).join("")}
         </tbody>
       </table>
+      <div class="pagination"><button class="btn btn-sm" id="page-prev" ${state.listPage <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.listPage} 页，共 ${Math.max(1, Math.ceil(total / state.listPageSize))} 页 · ${total} 条</span><button class="btn btn-sm" id="page-next" ${state.listPage >= Math.max(1, Math.ceil(total / state.listPageSize)) ? "disabled" : ""}>下一页</button></div>` : `<div class="card empty-state">暂无匹配任务</div>`}
     `;
   }
 
@@ -532,8 +534,10 @@ async function renderTasks(container) {
 
   $("#filter-project").onchange = (e) => {
     state.projectFilter = e.target.value;
+    state.listPage = 1;
     render();
   };
+  $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   $("#view-kanban").onclick = () => {
     state.viewMode = "kanban";
     localStorage.setItem("devflow-view", "kanban");
@@ -544,6 +548,20 @@ async function renderTasks(container) {
     localStorage.setItem("devflow-view", "list");
     render();
   };
+  if (state.viewMode === "kanban") {
+    const toggle = $("#toggle-terminal");
+    if (toggle) toggle.onclick = () => { state.kanbanTerminalCollapsed = !state.kanbanTerminalCollapsed; localStorage.setItem("devflow-kanban-terminal-collapsed", state.kanbanTerminalCollapsed ? "1" : "0"); render(); };
+    const more = $("#load-terminal");
+    if (more) more.onclick = () => { state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10); render(); };
+    const all = $("#all-terminal");
+    if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
+  } else {
+    $$('[data-status-filter]').forEach((el) => { el.onclick = () => { state.statusFilter = el.dataset.statusFilter; state.listPage = 1; render(); }; });
+    $("#task-search").onkeydown = (event) => { if (event.key === "Enter") { state.taskSearch = event.target.value.trim(); state.listPage = 1; render(); } };
+    $("#clear-task-search").onclick = () => { state.taskSearch = ""; state.listPage = 1; render(); };
+    $("#page-prev").onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
+    $("#page-next").onclick = () => { if (state.listPage < Math.ceil(total / state.listPageSize)) { state.listPage += 1; render(); } };
+  }
   $("#btn-new-task").onclick = () => openNewTaskModal();
   $$(`[data-task-id]`).forEach((el) => {
     el.onclick = () => openTaskDrawer(el.dataset.taskId);
