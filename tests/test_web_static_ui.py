@@ -67,6 +67,8 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-body{flex:1;min-width:0;overflow-wrap:anywhere}" in css
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
+    for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
+        assert token in css + js
     for hook in (
         'data-sync="${esc(p.id)}">同步镜像</button>',
         'data-test-check="${esc(p.id)}">预检测试</button>',

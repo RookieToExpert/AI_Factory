@@ -235,17 +235,40 @@ def make_handler(orch, scheduler):
             if not self._guard(): return
             qs = parse_qs(u.query)
             if path == "/api/overview":
-                tasks = orch.store.list_tasks(1000); counts = {}
-                for t in tasks: counts[t.status] = counts.get(t.status,0)+1
+                counts = orch.store.count_tasks_by_status()
                 usage = shutil.disk_usage(cfg.data_dir)
-                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":sum(1 for t in tasks if t.worktree_path)})
+                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
             if path == "/api/tasks":
                 try:
-                    limit = min(max(int(qs.get("limit", [50])[0]), 1), 200)
+                    limit = int(qs.get("limit", [50])[0])
                 except ValueError:
                     return self._send(400, {"error": "invalid limit"})
-                tasks=orch.store.list_tasks(limit); status=qs.get("status",[None])[0]; pid=qs.get("project_id",[None])[0]
-                return self._send(200,[ _task_dict(t,cfg) for t in tasks if (not status or t.status==status) and (not pid or t.project_id==pid)])
+                if not 1 <= limit <= 200:
+                    return self._send(400, {"error": "invalid limit"})
+                try:
+                    offset = int(qs.get("offset", [0])[0])
+                except ValueError:
+                    return self._send(400, {"error": "invalid offset"})
+                if offset < 0:
+                    return self._send(400, {"error": "invalid offset"})
+                scope = qs.get("scope", ["all"])[0]
+                if scope not in {"all", "active", "terminal"}:
+                    return self._send(400, {"error": "invalid scope"})
+                known = {"PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER", "DONE", "FAILED", "CANCELLED"}
+                raw_status = qs.get("status", [None])[0]
+                statuses = [x.strip().upper() for x in raw_status.split(",") if x.strip()] if raw_status else None
+                if statuses and any(x not in known for x in statuses):
+                    return self._send(400, {"error": "invalid status"})
+                active = ["PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER"]
+                terminal = ["DONE", "FAILED", "CANCELLED"]
+                if scope == "active": statuses = [x for x in (statuses or active) if x in active] or ["__NO_MATCH__"]
+                if scope == "terminal": statuses = [x for x in (statuses or terminal) if x in terminal] or ["__NO_MATCH__"]
+                tasks, total = orch.store.query_tasks(project_id=qs.get("project_id", [None])[0], statuses=statuses, q=qs.get("q", [None])[0], limit=limit, offset=offset)
+                payload = [_task_dict(t,cfg) for t in tasks]
+                headers = {"X-Total-Count": str(total)}
+                if qs.get("paged", ["0"])[0] == "1":
+                    return self._send(200, {"items": payload, "total": total, "limit": limit, "offset": offset}, headers=headers)
+                return self._send(200, payload, headers=headers)
             m = re.fullmatch(r"/api/tasks/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
