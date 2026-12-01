@@ -55,11 +55,12 @@ class RunResult:
 
 
 class ProcessRegistry:
-    """Tracks active subprocesses by task_id so `stop`/`cancel` can SIGKILL immediately."""
+    """Tracks active subprocesses and cancel hooks by task_id so `stop`/`cancel` terminates immediately."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
         self._cancelled: set[str] = set()
 
     def clear_cancel(self, task_id: str) -> None:
@@ -82,14 +83,44 @@ class ProcessRegistry:
             if self._procs.get(task_id) is proc:
                 self._procs.pop(task_id, None)
 
+    def register_cancel_hook(self, task_id: str, hook: Callable[[], None]) -> None:
+        call_now = False
+        with self._lock:
+            if task_id in self._cancelled:
+                call_now = True
+            else:
+                self._cancel_hooks.setdefault(task_id, []).append(hook)
+        if call_now:
+            try:
+                hook()
+            except Exception:
+                log.exception("Cancel hook failed for %s", task_id)
+
+    def unregister_cancel_hook(self, task_id: str, hook: Callable[[], None]) -> None:
+        with self._lock:
+            hooks = self._cancel_hooks.get(task_id)
+            if not hooks:
+                return
+            self._cancel_hooks[task_id] = [h for h in hooks if h is not hook]
+            if not self._cancel_hooks[task_id]:
+                self._cancel_hooks.pop(task_id, None)
+
     def cancel(self, task_id: str) -> bool:
         with self._lock:
             self._cancelled.add(task_id)
             proc = self._procs.pop(task_id, None)
+            hooks = list(self._cancel_hooks.get(task_id) or ())
+        triggered = False
         if proc is not None:
             _kill_pg(proc)
-            return True
-        return False
+            triggered = True
+        for hook in hooks:
+            triggered = True
+            try:
+                hook()
+            except Exception:
+                log.exception("Cancel hook failed for %s", task_id)
+        return triggered
 
 
 def _kill_pg(proc: subprocess.Popen[str]) -> None:
@@ -232,9 +263,32 @@ def format_host_capabilities(caps: dict[str, Any]) -> str:
 
 
 class CLIRunner:
-    def __init__(self, cfg: AppConfig, registry: ProcessRegistry) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        registry: ProcessRegistry,
+        *,
+        codex_app_server: Any = None,
+    ) -> None:
         self.cfg = cfg
         self.registry = registry
+        self._app_server_lock = threading.Lock()
+        self._codex_app_server = codex_app_server
+
+    def _resolve_codex_backend(self) -> str:
+        env_override = os.environ.get("DEVFLOW_CODEX_BACKEND", "").strip().lower()
+        if env_override in {"exec", "app_server"}:
+            return env_override
+        val = str(getattr(self.cfg.pipeline, "codex_backend", "exec")).strip().lower()
+        return val if val in {"exec", "app_server"} else "exec"
+
+    def _get_codex_app_server(self) -> Any:
+        with self._app_server_lock:
+            if self._codex_app_server is None:
+                from .codex_app_server import CodexAppServerBackend
+
+                self._codex_app_server = CodexAppServerBackend(self.cfg, self.registry)
+            return self._codex_app_server
 
     def run_structured(
         self,
@@ -488,21 +542,36 @@ class CLIRunner:
                     on_heartbeat=on_heartbeat,
                 )
             elif role_cfg.cli == "codex":
-                raw, data, session_id = self._run_codex(
-                    task_id=task_id,
-                    role_cfg=role_cfg,
-                    prompt=prompt,
-                    schema_file=schema_file,
-                    out_file=out_file,
-                    cwd=cwd,
-                    read_only=read_only,
-                    env=env,
-                    live_log=live_log,
-                    resume_session_id=resume_session_id,
-                    on_session_id=on_session_id,
-                    on_heartbeat=on_heartbeat,
-                    images=images,
-                )
+                if self._resolve_codex_backend() == "app_server":
+                    raw, data, session_id = self._get_codex_app_server().run_turn(
+                        task_id=task_id,
+                        role_cfg=role_cfg,
+                        prompt=prompt,
+                        schema=schema,
+                        cwd=cwd,
+                        read_only=read_only,
+                        live_log=live_log,
+                        resume_session_id=resume_session_id,
+                        on_session_id=on_session_id,
+                        on_heartbeat=on_heartbeat,
+                        images=images,
+                    )
+                else:
+                    raw, data, session_id = self._run_codex(
+                        task_id=task_id,
+                        role_cfg=role_cfg,
+                        prompt=prompt,
+                        schema_file=schema_file,
+                        out_file=out_file,
+                        cwd=cwd,
+                        read_only=read_only,
+                        env=env,
+                        live_log=live_log,
+                        resume_session_id=resume_session_id,
+                        on_session_id=on_session_id,
+                        on_heartbeat=on_heartbeat,
+                        images=images,
+                    )
             elif role_cfg.cli == "claude":
                 raw, data = self._run_claude(
                     task_id=task_id,

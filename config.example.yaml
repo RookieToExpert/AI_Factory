@@ -112,6 +112,7 @@ pipeline:
   merge_method: squash
   abort_on_empty_diff: true
   abort_on_identical_diff: true
+  codex_backend: exec  # exec | app_server（原生 JSON-RPC 长驻后端，可按需开启）
 
 projects:
   ai_factory:

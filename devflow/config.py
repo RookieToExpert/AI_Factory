@@ -75,6 +75,7 @@ class PipelineConfig:
     merge_method: str = "squash"
     abort_on_empty_diff: bool = True
     abort_on_identical_diff: bool = True
+    codex_backend: str = "exec"  # exec | app_server
 
 
 @dataclass(frozen=True)
@@ -239,12 +240,16 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             service_tier=str(r.get("service_tier", "")),
         )
     p_raw = raw.get("pipeline", {})
+    codex_backend = str(p_raw.get("codex_backend", "exec")).strip().lower() or "exec"
+    if codex_backend not in {"exec", "app_server"}:
+        codex_backend = "exec"
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),
         max_rework=int(p_raw.get("max_rework", 2)),
         merge_method=str(p_raw.get("merge_method", "squash")),
         abort_on_empty_diff=bool(p_raw.get("abort_on_empty_diff", True)),
         abort_on_identical_diff=bool(p_raw.get("abort_on_identical_diff", True)),
+        codex_backend=codex_backend,
     )
     projects = {
         pid: ProjectConfig(
