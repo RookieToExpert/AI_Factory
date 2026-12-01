@@ -131,6 +131,11 @@ projects:
     #   - {source: ~/.cache/ai_factory, target: .cache/ai_factory}
     deploy:
       type: none
+      # Optional post-deploy live verification (supported on all deploy types):
+      # health_checks:
+      #   - {url: "http://127.0.0.1:8787/api/tasks?paged=1", expect_status: 200, expect_json_keys: [items, total]}
+      # Optional deferred daemon reload when no tasks are active:
+      # reload_when_idle_cmd: [launchctl, kickstart, -k, "gui/501/local.devflow"]
 
 workflows:
   standard_delivery:

@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from .config import AppConfig, ProjectConfig, RoleConfig
-from .deploy import run_post_merge_deploy
+from .deploy import run_post_merge_deploy, schedule_idle_reload
 from .feishu import IncomingMessage, Notifier
 from .web import task_web_url
 from .git_ops import (
@@ -52,6 +52,9 @@ _APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意"
 _CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
+_TRIVIAL_ACK_WORDS = frozenset({
+    "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
+})
 
 
 _WARM_DEV_SESSION_TTL_SEC = 600
@@ -259,12 +262,45 @@ class Orchestrator:
             return
 
         if task.status in TERMINAL_STATES:
-            self.notifier.post(
+            feedback = msg.text.strip()
+            if not feedback or normalized in _TRIVIAL_ACK_WORDS:
+                return
+            prev_status = task.status
+            prev_pr = f"（上次 PR：{task.pr_url}）" if task.pr_url else ""
+            self.store.append_user_note(
+                task.id,
+                "FOLLOWUP",
+                f"[基于已结束状态 {prev_status}{prev_pr} 的后续反馈] {feedback}",
+            )
+            self.registry.clear_cancel(task.id)
+            self.store.update_task(
+                task.id,
+                status="PLANNING",
+                paused_stage=None,
+                branch_name=None,
+                worktree_path=None,
+                base_sha=None,
+                head_sha=None,
+                pr_number=None,
+                pr_url=None,
+                rework_count=0,
+                last_diff_hash=None,
+                last_question=None,
+                error_message=None,
+            )
+            self.store.log_event(task.id, "PLANNING", "reopened", f"同话题继续反馈: {feedback[:120]}")
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
-                text=f"`{task.id}` 已结束（`{task.status}`）。如需新需求请在群里新发消息 `@supervisor`。",
-                dedup_key=f"terminal-{msg.message_id}",
+                text=(
+                    f"🔄 已在同一话题重新打开 `{task.id}`"
+                    + (f"（项目：`{task.project_id}`）" if task.project_id else "")
+                    + "，总指挥正在基于最新主干代码与你的反馈修订方案..."
+                ),
+                dedup_key=f"reopen-{msg.message_id}",
+                fallback_url=task_web_url(self.cfg, task.id, "plan"),
             )
+            self.run_plan_stage(task.id)
             return
 
         if task.status in ACTIVE_STATES:
@@ -999,6 +1035,16 @@ class Orchestrator:
                     ),
                     dedup_key=f"release-done-{merged_sha[:8]}",
                 )
+                try:
+                    schedule_idle_reload(
+                        self.cfg,
+                        project,
+                        task_id=task_id,
+                        root_message_id=task.root_message_id,
+                        merged_sha=merged_sha,
+                    )
+                except Exception:
+                    log.exception("Failed to schedule idle reload for %s", task_id)
                 return task
             finally:
                 merge_lock.release()
