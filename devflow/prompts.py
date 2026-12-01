@@ -252,6 +252,7 @@ def build_dev_prompt(
     custom_system_prompt: str = "",
     last_test_output: str = "",
     attachments: list[str] | None = None,
+    merge_conflict_note: str = "",
 ) -> str:
     notes_block = ""
     if user_notes:
@@ -283,6 +284,13 @@ Blocking Issues：
 {last_test_output[-4000:]}
 ```
 """
+    conflict_block = ""
+    if merge_conflict_note:
+        conflict_block = f"""
+
+## 合并队列冲突自动修复任务（第 {attempt} 轮，必须先合入最新主干并保留双方功能）
+{merge_conflict_note[-4000:]}
+"""
     return f"""你是开发工程师（{bot_name or 'dev'}），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
 {custom_system_prompt}
 
@@ -290,7 +298,7 @@ Blocking Issues：
 ```json
 {json.dumps(plan, ensure_ascii=False, indent=2)}
 ```
-{notes_block}{attach_block}{rework_block}{test_feedback}{memory_block}
+{notes_block}{attach_block}{conflict_block}{rework_block}{test_feedback}{memory_block}
 
 ## 开发与验证要求
 1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。

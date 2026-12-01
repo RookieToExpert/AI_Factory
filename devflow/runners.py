@@ -805,8 +805,9 @@ class CLIRunner:
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
                 "--output-schema", str(schema_file),
                 "-o", str(out_file),
-                "--skip-git-repo-check",
                 *image_args,
+                "--skip-git-repo-check",
+                "--",
                 resume_session_id,
                 prompt_arg,
             ]
@@ -821,8 +822,9 @@ class CLIRunner:
                 "-C", str(cwd),
                 "--output-schema", str(schema_file),
                 "-o", str(out_file),
-                "--skip-git-repo-check",
                 *image_args,
+                "--skip-git-repo-check",
+                "--",
                 prompt_arg,
             ]
 

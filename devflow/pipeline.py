@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from .config import AppConfig, ProjectConfig, RoleConfig
-from .deploy import run_post_merge_deploy
+from .deploy import run_post_merge_deploy, schedule_idle_reload
 from .feishu import IncomingMessage, Notifier
 from .web import task_web_url
 from .git_ops import (
@@ -52,6 +52,9 @@ _APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意"
 _CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
+_TRIVIAL_ACK_WORDS = frozenset({
+    "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
+})
 
 
 _WARM_DEV_SESSION_TTL_SEC = 600
@@ -259,12 +262,45 @@ class Orchestrator:
             return
 
         if task.status in TERMINAL_STATES:
-            self.notifier.post(
+            feedback = msg.text.strip()
+            if not feedback or normalized in _TRIVIAL_ACK_WORDS:
+                return
+            prev_status = task.status
+            prev_pr = f"（上次 PR：{task.pr_url}）" if task.pr_url else ""
+            self.store.append_user_note(
+                task.id,
+                "FOLLOWUP",
+                f"[基于已结束状态 {prev_status}{prev_pr} 的后续反馈] {feedback}",
+            )
+            self.registry.clear_cancel(task.id)
+            self.store.update_task(
+                task.id,
+                status="PLANNING",
+                paused_stage=None,
+                branch_name=None,
+                worktree_path=None,
+                base_sha=None,
+                head_sha=None,
+                pr_number=None,
+                pr_url=None,
+                rework_count=0,
+                last_diff_hash=None,
+                last_question=None,
+                error_message=None,
+            )
+            self.store.log_event(task.id, "PLANNING", "reopened", f"同话题继续反馈: {feedback[:120]}")
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
-                text=f"`{task.id}` 已结束（`{task.status}`）。如需新需求请在群里新发消息 `@supervisor`。",
-                dedup_key=f"terminal-{msg.message_id}",
+                text=(
+                    f"🔄 已在同一话题重新打开 `{task.id}`"
+                    + (f"（项目：`{task.project_id}`）" if task.project_id else "")
+                    + "，总指挥正在基于最新主干代码与你的反馈修订方案..."
+                ),
+                dedup_key=f"reopen-{msg.message_id}",
+                fallback_url=task_web_url(self.cfg, task.id, "plan"),
             )
+            self.run_plan_stage(task.id)
             return
 
         if task.status in ACTIVE_STATES:
@@ -304,7 +340,9 @@ class Orchestrator:
                 stage = "AUDITING"
             elif target_role == "dev":
                 stage = "DEVELOPING"
-            elif target_role == "release" and task.pr_url:
+            elif target_role == "release" and task.pr_url and not (
+                task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+            ):
                 stage = "RELEASING"
             if normalized not in {"retry", "继续", "resume"}:
                 self.store.append_user_note(task.id, f"{stage}@{target_role}" if target_role else stage, msg.text.strip())
@@ -562,11 +600,23 @@ class Orchestrator:
         last_test_report_text = ""
         last_test_passed = False
         last_failed_test_output = ""
+        merge_conflict_note = ""
+        if start_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower():
+            try:
+                with self._mirror_lock(project.id):
+                    ensure_clean_mirror(self.cfg, project)
+            except Exception:
+                pass
+            merge_conflict_note = (
+                f"合并队列检测到与最新 `origin/{project.default_branch}` 存在代码冲突（本地 `origin/{project.default_branch}` 引用已同步至最新）。"
+                f"请直接在当前工作区执行 `git merge origin/{project.default_branch}`（或 `git rebase origin/{project.default_branch}`）解决所有冲突，"
+                f"完整保留主干已有新功能和本任务改动，提交解决结果并跑通全部测试命令。\n\n上次失败详情：\n{task.last_question}"
+            )
         prev_commit_sha: str | None = task.head_sha
         last_incremental_diff = ""
 
-        # -------- Stage 2 & 3 bounded loop (Hard Circuit Breaker #1 & #3) --------
-        while stage in ("DEVELOPING", "AUDITING"):
+        # -------- Stages 2 -> 3 -> 4 bounded loop (Dev -> Audit -> Merge Queue with auto conflict bounce-back) --------
+        while stage in ("DEVELOPING", "AUDITING", "RELEASING"):
             task = self.store.get_task(task_id)
             assert task is not None
             if task.status == "CANCELLED" or self.registry.is_cancelled(task_id):
@@ -595,6 +645,11 @@ class Orchestrator:
                             parts.append(f"审核打回意见（第 {round_num} 轮修复，必须逐条解决）：\n{issues}")
                         if task.user_notes:
                             parts.append(f"用户最新补充：{task.user_notes[-1]['text']}")
+                        if merge_conflict_note:
+                            parts.append(
+                                f"## 合并队列冲突自动修复（第 {round_num} 轮，必须先合入最新 origin/{project.default_branch} 并保留双方功能）\n"
+                                f"{merge_conflict_note[-4000:]}"
+                            )
                         if round_num > 1 and last_failed_test_output:
                             parts.append(
                                 f"## 编排器实测失败输出（第 {round_num} 轮修复，必须修复至全绿）\n"
@@ -613,6 +668,7 @@ class Orchestrator:
                             bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
                             last_test_output=(last_failed_test_output[-4000:] if round_num > 1 else ""),
                             attachments=[str(p) for p in attach_paths],
+                            merge_conflict_note=merge_conflict_note,
                         )
 
                     def _save_dev_sid(sid: str) -> None:
@@ -732,6 +788,7 @@ class Orchestrator:
                     continue
 
                 last_failed_test_output = ""
+                merge_conflict_note = ""
 
                 # Push & open/update GitHub PR
                 try:
@@ -853,7 +910,7 @@ class Orchestrator:
                         dedup_key=f"audit-pass-{round_num}-{(task.head_sha or '')[:8]}",
                     )
                     stage = "RELEASING"
-                    break
+                    continue
 
                 # changes_requested -> check Hard Circuit Breaker #1 (max_rework)
                 issues = audit_data.get("blocking_issues") or [audit_data.get("summary", "存在阻塞问题")]
@@ -884,124 +941,162 @@ class Orchestrator:
                 )
                 stage = "DEVELOPING"
 
-        # -------- Stage 4: Release (Per-project Merge Queue + auto-rebase + SHA-locked merge + deploy) --------
-        if stage == "RELEASING":
-            merge_lock = self._merge_lock(project.id)
-            if not merge_lock.acquire(blocking=False):
-                self._post_notification(
-                    role="release",
-                    parent_message_id=task.root_message_id,
-                    text=f"⏳ `{project.id}` 正在合并/部署另一个任务，已进入合并队列等待自动完成...",
-                    dedup_key=f"merge-queued-{task_id}",
-                )
-                merge_lock.acquire()
-            try:
-                task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
-                assert task.head_sha and task.pr_number and task.pr_url
+            # -------- Stage 4: Release (Per-project Merge Queue + auto-rebase + auto conflict bounce-back) --------
+            if stage == "RELEASING":
+                merge_lock = self._merge_lock(project.id)
+                if not merge_lock.acquire(blocking=False):
+                    self._post_notification(
+                        role="release",
+                        parent_message_id=task.root_message_id,
+                        text=f"⏳ `{project.id}` 正在合并/部署另一个任务，已进入合并队列等待自动完成...",
+                        dedup_key=f"merge-queued-{task_id}",
+                    )
+                    merge_lock.acquire()
+                bounce_to_dev = False
+                try:
+                    task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
+                    assert task.head_sha and task.pr_number and task.pr_url
 
-                # Auto-rebase onto latest default branch if another PR merged while this task was in dev/audit
-                if wt_path and wt_path.exists() and task.branch_name:
+                    # Auto-rebase onto latest default branch if another PR merged while this task was in dev/audit
+                    if wt_path and wt_path.exists() and task.branch_name:
+                        try:
+                            with self._mirror_lock(project.id):
+                                rebased, new_sha, new_base = rebase_worktree_onto_default(
+                                    self.cfg, project, wt_path, task.branch_name
+                                )
+                        except Exception as exc:
+                            self.store.log_event(task_id, "RELEASING", "rebase_conflict", str(exc)[:300])
+                            if task.rework_count >= self.cfg.pipeline.max_rework:
+                                self._pause_for_user(
+                                    task_id,
+                                    "DEVELOPING",
+                                    "release",
+                                    f"🛑 合并队列自动 rebase 失败且已达返工上限（{self.cfg.pipeline.max_rework} 轮）：\n{exc}",
+                                )
+                                return self.store.get_task(task_id)  # type: ignore[return-value]
+                            new_rework = task.rework_count + 1
+                            self.store.update_task(task_id, rework_count=new_rework)
+                            merge_conflict_note = (
+                                f"合并队列检测到与最新 `origin/{project.default_branch}` 存在代码冲突（本地 `origin/{project.default_branch}` 引用已同步至最新）。"
+                                f"请直接在当前工作区执行 `git merge origin/{project.default_branch}`（或 `git rebase origin/{project.default_branch}`）解决所有冲突，"
+                                f"完整保留主干已有新功能和本任务改动，提交解决结果并跑通全部测试命令。\n\n冲突详情：\n{exc}"
+                            )
+                            self._post_notification(
+                                role="release",
+                                parent_message_id=task.root_message_id,
+                                text=(
+                                    f"⚠️ 合并队列检测到与最新 `{project.default_branch}` 存在冲突，"
+                                    f"已自动退回开发 Bot 解决冲突并复测（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）。"
+                                ),
+                                dedup_key=f"rebase-bounce-{new_rework}-{(task.head_sha or '')[:8]}",
+                            )
+                            stage = "DEVELOPING"
+                            bounce_to_dev = True
+                        if bounce_to_dev:
+                            continue
+                        if rebased and new_sha:
+                            rebased_test = run_project_tests(self.cfg, project, wt_path)
+                            last_test_passed = rebased_test.passed
+                            if not rebased_test.passed:
+                                self._pause_for_user(
+                                    task_id,
+                                    "DEVELOPING",
+                                    "release",
+                                    f"🛑 合并队列自动 rebase 到最新 `{project.default_branch}` 后测试未通过，已阻止合并。\n"
+                                    f"实测摘要：{rebased_test.summary}\n"
+                                    f"失败输出：\n{(rebased_test.output or rebased_test.summary)[-4000:]}",
+                                )
+                                return self.store.get_task(task_id)  # type: ignore[return-value]
+                            task = self.store.update_task(task_id, head_sha=new_sha, base_sha=new_base or task.base_sha)
+                            self.store.log_event(
+                                task_id,
+                                "RELEASING",
+                                "rebased",
+                                f"rebased onto {project.default_branch} ({new_sha[:8]}), tests={rebased_test.summary}",
+                            )
+                            self._post_notification(
+                                role="release",
+                                parent_message_id=task.root_message_id,
+                                text=(
+                                    f"🔄 合并队列已自动 rebase 至最新 `{project.default_branch}`（`{new_sha[:8]}`）"
+                                    f"并复测通过：{rebased_test.summary}"
+                                ),
+                                dedup_key=f"rebased-{new_sha[:8]}",
+                            )
+
+                    rel_role = self.cfg.role_with_preset("release", task.preset)
+                    try:
+                        rel_prompt = build_release_prompt(
+                            project=project,
+                            plan=plan,
+                            audit_result=task.last_review or {},
+                            head_sha=task.head_sha,
+                            pr_url=task.pr_url,
+                            test_passed=last_test_passed or (start_stage == "RELEASING"),
+                            memory_context=self.memory.compose_for("release", task.project_id),
+                            bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
+                        )
+                        rel_res = self.runner.run_structured(
+                            task_id=task_id,
+                            stage="release",
+                            role_cfg=rel_role,
+                            prompt=rel_prompt,
+                            schema=RELEASE_SCHEMA,
+                            cwd=self.cfg.repos_dir / project.id,
+                            read_only=True,
+                            on_failover=self._make_failover_notifier(task, "release", "release"),
+                        )
+                    except CancelledError:
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+                    except Exception as exc:
+                        self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                    if rel_res.data.get("status") != "ok":
+                        q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
+                        self._pause_for_user(task_id, "RELEASING", "release", q)
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+
                     try:
                         with self._mirror_lock(project.id):
-                            rebased, new_sha, new_base = rebase_worktree_onto_default(
-                                self.cfg, project, wt_path, task.branch_name
-                            )
+                            merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
+                        deploy_summary = run_post_merge_deploy(
+                            self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
+                        )
                     except Exception as exc:
-                        self._pause_for_user(task_id, "DEVELOPING", "release", f"合并队列自动 rebase 失败：{exc}")
+                        self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
                         return self.store.get_task(task_id)  # type: ignore[return-value]
-                    if rebased and new_sha:
-                        rebased_test = run_project_tests(self.cfg, project, wt_path)
-                        last_test_passed = rebased_test.passed
-                        if not rebased_test.passed:
-                            self._pause_for_user(
-                                task_id,
-                                "DEVELOPING",
-                                "release",
-                                f"🛑 合并队列自动 rebase 到最新 `{project.default_branch}` 后测试未通过，已阻止合并。\n"
-                                f"实测摘要：{rebased_test.summary}\n"
-                                f"失败输出：\n{(rebased_test.output or rebased_test.summary)[-4000:]}",
-                            )
-                            return self.store.get_task(task_id)  # type: ignore[return-value]
-                        task = self.store.update_task(task_id, head_sha=new_sha, base_sha=new_base or task.base_sha)
-                        self.store.log_event(
-                            task_id,
-                            "RELEASING",
-                            "rebased",
-                            f"rebased onto {project.default_branch} ({new_sha[:8]}), tests={rebased_test.summary}",
-                        )
-                        self._post_notification(
-                            role="release",
-                            parent_message_id=task.root_message_id,
-                            text=(
-                                f"🔄 合并队列已自动 rebase 至最新 `{project.default_branch}`（`{new_sha[:8]}`）"
-                                f"并复测通过：{rebased_test.summary}"
-                            ),
-                            dedup_key=f"rebased-{new_sha[:8]}",
-                        )
 
-                rel_role = self.cfg.role_with_preset("release", task.preset)
-                try:
-                    rel_prompt = build_release_prompt(
-                        project=project,
-                        plan=plan,
-                        audit_result=task.last_review or {},
-                        head_sha=task.head_sha,
-                        pr_url=task.pr_url,
-                        test_passed=last_test_passed or (start_stage == "RELEASING"),
-                        memory_context=self.memory.compose_for("release", task.project_id),
-                        bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
-                    )
-                    rel_res = self.runner.run_structured(
-                        task_id=task_id,
-                        stage="release",
-                        role_cfg=rel_role,
-                        prompt=rel_prompt,
-                        schema=RELEASE_SCHEMA,
-                        cwd=self.cfg.repos_dir / project.id,
-                        read_only=True,
-                        on_failover=self._make_failover_notifier(task, "release", "release"),
-                    )
-                except CancelledError:
-                    return self.store.get_task(task_id)  # type: ignore[return-value]
-                except Exception as exc:
-                    self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
-                    return self.store.get_task(task_id)  # type: ignore[return-value]
-
-                if rel_res.data.get("status") != "ok":
-                    q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
-                    self._pause_for_user(task_id, "RELEASING", "release", q)
-                    return self.store.get_task(task_id)  # type: ignore[return-value]
-
-                try:
                     with self._mirror_lock(project.id):
-                        merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
-                    deploy_summary = run_post_merge_deploy(
-                        self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
+                        remove_worktree(self.cfg, project, wt_path)
+                    task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
+                    release_payload = dict(rel_res.data)
+                    release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
+                    self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
+                    self.notifier.post(
+                        role="release",
+                        parent_message_id=task.root_message_id,
+                        text=(
+                            f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
+                            f"- PR：{task.pr_url}\n"
+                            f"- 说明：{rel_res.data.get('release_note', '')}\n"
+                            f"- 结果：{deploy_summary}"
+                        ),
+                        dedup_key=f"release-done-{merged_sha[:8]}",
                     )
-                except Exception as exc:
-                    self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
-                    return self.store.get_task(task_id)  # type: ignore[return-value]
-
-                with self._mirror_lock(project.id):
-                    remove_worktree(self.cfg, project, wt_path)
-                task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
-                release_payload = dict(rel_res.data)
-                release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
-                self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
-                self.notifier.post(
-                    role="release",
-                    parent_message_id=task.root_message_id,
-                    text=(
-                        f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
-                        f"- PR：{task.pr_url}\n"
-                        f"- 说明：{rel_res.data.get('release_note', '')}\n"
-                        f"- 结果：{deploy_summary}"
-                    ),
-                    dedup_key=f"release-done-{merged_sha[:8]}",
-                )
-                return task
-            finally:
-                merge_lock.release()
+                    try:
+                        schedule_idle_reload(
+                            self.cfg,
+                            project,
+                            task_id=task_id,
+                            root_message_id=task.root_message_id,
+                            merged_sha=merged_sha,
+                        )
+                    except Exception:
+                        log.exception("Failed to schedule idle reload for %s", task_id)
+                    return task
+                finally:
+                    merge_lock.release()
 
         return self.store.get_task(task_id)  # type: ignore[return-value]
 

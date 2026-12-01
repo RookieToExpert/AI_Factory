@@ -195,3 +195,55 @@ def test_rebased_failing_tests_block_merge(tmp_path: Path):
         assert task.status == "NEEDS_USER"
         assert "rebase" in (task.last_question or "")
         mock_merge.assert_not_called()
+
+
+
+def test_rebase_conflict_automatically_bounces_back_to_dev_and_merges(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    seen_dev_prompts: list[str] = []
+
+    class ConflictFixRunner:
+        def run_structured(self, *, stage, role_cfg, prompt, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                seen_dev_prompts.append(prompt)
+                return RunResult(
+                    {"status": "ok", "summary": "resolved conflict", "changed_files": ["app.js"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            return RunResult(
+                {"status": "ok", "release_note": "merged cleanly", "risk_check": "ok", "question": ""},
+                "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=ConflictFixRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-conflict"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/c1", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", side_effect=[("head1", "diff1", "hash1"), ("head2", "diff2", "hash2")]),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(55, "https://example/55")),
+        patch("devflow.pipeline.rebase_worktree_onto_default", side_effect=[RuntimeError("UU app.js 合并冲突"), (False, "head2", "base2")]),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged55") as mock_merge,
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("cf1", "rayctl fix conflict"))
+        orch.handle_incoming(_msg("cf2", "go", root_id="cf1"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="cf1", parent_id=None)
+        assert task is not None
+        assert task.status == "DONE"
+        assert task.rework_count == 1
+        assert len(seen_dev_prompts) == 2
+        assert "UU app.js" in seen_dev_prompts[1]
+        mock_merge.assert_called_once_with(cfg, cfg.projects["rayctl"], 55, "head2")

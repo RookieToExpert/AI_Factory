@@ -113,3 +113,7 @@ def test_codex_runner_attaches_image_flags(tmp_path: Path):
         )
     assert "-i" in seen_argv[0]
     assert str(img) in seen_argv[0]
+    # Variadic `-i <FILE>...` must be terminated before the positional prompt argument
+    assert seen_argv[0].index("-i") < seen_argv[0].index("--skip-git-repo-check")
+    assert seen_argv[0].index("--skip-git-repo-check") < seen_argv[0].index("--")
+    assert seen_argv[0][-1] == "check ui"
