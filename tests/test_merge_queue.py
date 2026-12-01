@@ -246,4 +246,9 @@ def test_rebase_conflict_automatically_bounces_back_to_dev_and_merges(tmp_path: 
         assert task.rework_count == 1
         assert len(seen_dev_prompts) == 2
         assert "UU app.js" in seen_dev_prompts[1]
+        assert "专门解决合并冲突" in seen_dev_prompts[1]
+        assert "切勿推倒重写原功能" in seen_dev_prompts[1]
+        dev_msgs = [m["text"] for m in notifier.posts if m["role"] == "dev"]
+        assert any("开始解决与最新" in t for t in dev_msgs)
+        assert any("合并冲突已解决并通过测试" in t for t in dev_msgs)
         mock_merge.assert_called_once_with(cfg, cfg.projects["rayctl"], 55, "head2")
