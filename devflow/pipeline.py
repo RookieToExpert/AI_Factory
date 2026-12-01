@@ -350,10 +350,18 @@ class Orchestrator:
             # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
             if stage == "DEVELOPING" and task.rework_count >= self.cfg.pipeline.max_rework:
                 self.store.update_task(task.id, rework_count=max(0, self.cfg.pipeline.max_rework - 1))
+            is_conflict_resume = (
+                stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+            )
+            resume_text = (
+                f"🔀 `{task.id}` 已收到你的指示，将在原分支交由开发 Bot 解决与最新主干的合并冲突并复测..."
+                if is_conflict_resume
+                else f"`{task.id}` 已收到你的指示，从 `{stage}` 阶段继续执行..."
+            )
             self.notifier.post(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
-                text=f"`{task.id}` 已收到你的指示，从 `{stage}` 阶段继续执行...",
+                text=resume_text,
                 dedup_key=f"resume-{msg.message_id}",
             )
             if stage == "PLANNING":
@@ -624,22 +632,33 @@ class Orchestrator:
 
             if stage == "DEVELOPING":
                 round_num = self._next_dev_round(task)
+                is_conflict_round = bool(merge_conflict_note)
                 task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
                 dev_role = self.cfg.role_with_preset("dev", task.preset)
+                start_text = (
+                    f"🔀 `{task_id}` 开始解决与最新 `{project.default_branch}` 的合并冲突"
+                    f"（第 {round_num} 轮 · `{project.id}` · `{dev_role.model}` / `{dev_role.effort}`, 原分支 `{branch}`）..."
+                    if is_conflict_round
+                    else (
+                        f"🛠 `{task_id}` 开始第 {round_num} 轮开发 (`{project.id}` · "
+                        f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
+                    )
+                )
                 self.notifier.post(
                     role="dev",
                     parent_message_id=task.root_message_id,
-                    text=(
-                        f"🛠 `{task_id}` 开始第 {round_num} 轮开发 (`{project.id}` · "
-                        f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
-                    ),
+                    text=start_text,
                     dedup_key=f"dev-start-{round_num}-{task.updated_at}",
                 )
                 try:
                     warm_sid = _eligible_warm_dev_session(task, dev_role)
                     attach_paths = self._extract_attachment_paths(task)
                     if warm_sid:
-                        parts = ["继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"]
+                        parts = [
+                            "当前分支原有功能已经开发完毕，本轮**仅做合并冲突解决与复测**，不要推倒重写原功能；解完冲突、跑通全部项目测试并输出严格 JSON。"
+                            if is_conflict_round
+                            else "继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"
+                        ]
                         if round_num > 1 and task.last_review:
                             issues = "\n".join(f"- {i}" for i in task.last_review.get("blocking_issues", []))
                             parts.append(f"审核打回意见（第 {round_num} 轮修复，必须逐条解决）：\n{issues}")
@@ -691,7 +710,9 @@ class Orchestrator:
                         on_failover=self._make_failover_notifier(task, "dev", f"dev-r{round_num}"),
                         resume_session_id=warm_sid,
                         on_session_id=_save_dev_sid,
-                        on_heartbeat=self._make_heartbeat_notifier(task, "dev", f"第{round_num}轮开发"),
+                        on_heartbeat=self._make_heartbeat_notifier(
+                            task, "dev", "合并冲突解决" if is_conflict_round else f"第{round_num}轮开发"
+                        ),
                         **extra_dev_kwargs,
                     )
                     if dev_res.cli == "codex" and dev_res.session_id and dev_res.model == dev_role.model:
@@ -820,16 +841,22 @@ class Orchestrator:
                     f"r{round_num} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
                     {"dev": last_dev_result, "tests": test_report.summary, "_meta": {"cli": dev_res.cli, "model": dev_res.model, "effort": dev_res.effort, "duration_sec": dev_res.duration_sec}},
                 )
+                done_header = (
+                    f"✅ 合并冲突已解决并通过测试（第 {round_num} 轮 · `{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）"
+                    if is_conflict_round
+                    else f"✅ 第 {round_num} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）"
+                )
+                done_tail = "移交审计 Bot 复核冲突解决结果。" if is_conflict_round else "移交审计 Bot 独立审查。"
                 self.notifier.post(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=(
-                        f"✅ 第 {round_num} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）\n"
+                        f"{done_header}\n"
                         f"- 摘要：{last_dev_result.get('summary', '')}\n"
                         f"- 实测：{test_report.summary}\n"
                         f"- Commit：`{head_sha[:8]}`\n"
                         f"- PR：{pr_url}\n"
-                        "移交审计 Bot 独立审查。"
+                        f"{done_tail}"
                     ),
                     dedup_key=f"dev-done-{round_num}-{head_sha[:8]}",
                 )
