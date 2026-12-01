@@ -122,6 +122,56 @@ process.stdout.write(JSON.stringify(cases));
         handle.stop()
 
 
+def test_render_tasks_list_and_kanban_paths_in_node():
+    """Exercise renderTasks with a tiny DOM/API harness, including empty pages."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("async function renderTasks");
+const end = source.indexOf("\nasync function openTaskDrawer", start);
+const state = {viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
+let responses = [], calls = 0;
+const localStorage = {setItem(){}};
+const esc = (v) => String(v ?? "");
+const fmtTime = () => "now";
+const statusBadge = () => "";
+const openTaskDrawer = async () => {};
+const render = () => {};
+const $$ = () => [];
+const buildTaskListUrl = () => "/api/tasks?limit=2&offset=0&paged=1";
+const window = {location: {search: ""}};
+function $(selector) {
+  if (selector.startsWith("#") && !current.innerHTML.includes(`id="${selector.slice(1)}"`)) return null;
+  return {onclick:null, onchange:null, onkeydown:null};
+}
+async function api() { calls += 1; return responses.shift() || {}; }
+eval(source.slice(start, end));
+const current = {innerHTML: ""};
+(async () => {
+  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 0, items: []},];
+  await renderTasks(current);
+  if (!current.innerHTML.includes("task-search") || !current.innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
+  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  state.listPage = 1; await renderTasks(current);
+  if (!current.innerHTML.includes("T1") || !current.innerHTML.includes("page-next")) throw new Error("non-empty list path");
+  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 5, items: []}, {active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  state.listPage = 4; await renderTasks(current);
+  if (state.listPage !== 3) throw new Error("page clamp path");
+  state.viewMode = "kanban"; state.listPage = 1;
+  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 0, items: []}, {total: 0, items: []}];
+  await renderTasks(current);
+  if (!current.innerHTML.includes("kanban")) throw new Error("kanban path");
+  process.stdout.write(String(calls));
+})();
+'''
+    try:
+        result = subprocess.run(["node", "-e", script, str(js_path)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+    except FileNotFoundError:
+        return
+
+
 def test_markdown_renderer_and_agents_contract():
     js_path = STATIC / "app.js"
     css = (STATIC / "styles.css").read_text(encoding="utf-8")
