@@ -440,3 +440,29 @@ def merge_pr_locked(
     repo_dir = ensure_clean_mirror(cfg, project)
     merged_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, timeout=30).stdout.strip()
     return merged_sha
+
+
+def snapshot_worktree_head(cfg: AppConfig, wt_path: Path) -> str | None:
+    """Return current HEAD commit SHA if wt_path is a git worktree, else None."""
+    if not wt_path.exists() or not (wt_path / ".git").exists():
+        return None
+    env = build_subprocess_env(cfg)
+    proc = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def verify_and_clean_worktree(cfg: AppConfig, wt_path: Path, expected_head_sha: str | None) -> str:
+    """Ensure read-only acceptance left HEAD untouched and clean any stray workspace artifacts."""
+    if not expected_head_sha or not wt_path.exists() or not (wt_path / ".git").exists():
+        return ""
+    env = build_subprocess_env(cfg)
+    head_now = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
+    if head_now != expected_head_sha:
+        raise RuntimeError(
+            f"发布验收阶段意外改动了分支提交（预期 `{expected_head_sha[:8]}`，实际 `{head_now[:8]}`），已阻止合并。"
+        )
+    status_out = _run(["git", "status", "--porcelain"], cwd=wt_path, env=env, timeout=30).stdout.strip()
+    if status_out:
+        _run(["git", "checkout", "--", "."], cwd=wt_path, env=env, timeout=30, check=False)
+        _run(["git", "clean", "-fd"], cwd=wt_path, env=env, timeout=30, check=False)
+    return status_out

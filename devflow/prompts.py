@@ -89,12 +89,26 @@ RELEASE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "status": {"type": "string", "enum": ["ok", "needs_user", "blocked"]},
+        "status": {
+            "type": "string",
+            "enum": ["ok", "changes_requested", "needs_user", "blocked"],
+        },
+        "project_kind": {"type": "string"},
+        "acceptance_checks": {"type": "array", "items": {"type": "string"}},
+        "blocking_issues": {"type": "array", "items": {"type": "string"}},
         "release_note": {"type": "string"},
         "risk_check": {"type": "string"},
         "question": {"type": "string"},
     },
-    "required": ["status", "release_note", "risk_check", "question"],
+    "required": [
+        "status",
+        "project_kind",
+        "acceptance_checks",
+        "blocking_issues",
+        "release_note",
+        "risk_check",
+        "question",
+    ],
 }
 
 
@@ -383,13 +397,14 @@ def build_audit_prompt(
 1. **必须打回 (`changes_requested`)** 的情况：
    - 编排器实测失败、编译失败、破坏既有行为；
    - 漏掉 Plan 中的核心验收项；
-   - 存在明确逻辑 Bug、并发竞争、资源泄漏、安全/越权/凭据泄露风险。
+   - 存在明确逻辑 Bug、并发竞争、资源泄漏、安全/越权/凭据泄露风险；
+   - **反敷衍与反回退（Reward Hacking / 冲突丢功能）**：严禁放行“删除或未实现原有功能，却通过假注释、占位符或死代码凑单测关键词”的伪通过改动；若本轮涉及合并冲突解决或重构既有模块，必须核验主干原有核心功能没有被误删或静默回退，且原本可读的源码/样式没有被压缩成无法审阅的超长单行。此项红线**不受收敛纪律豁免**。
 2. **应该放行 (`approved`)** 的情况：
    - 实测通过、满足 Plan 验收标准、无实质正确性或安全隐患。风格偏好/锦上添花只放在 `non_blocking_notes`，**不要为了代码风格打回**。
 3. **需要人工拍板 (`needs_user`)** 的情况：
    - 发现产品语义/安全边界需要负责人确认，或外部环境问题导致测试无法判定。
 4. 输出严格 JSON（中文）。`blocking_issues` 为空时才可返回 `approved`。`question` 仅在 `needs_user`/`blocked` 时填写，否则 `""`。
-5. **收敛纪律**：第 1 轮（全量首审）必须一次性全面通读所有主源码改动，将全部阻塞问题一次性完整列出，严禁“挤牙膏”留到后续轮次再提。第 2 轮及以后（返工复审）必须以收敛为原则，聚焦核验：(a) 历史审核记录中列出的阻塞项是否已彻底修复；(b) 本轮增量 Diff 是否引入新的正确性/安全回归。严禁推翻上一轮自己提出的要求，严禁不断加码新增低优先级历史挑刺；仅当新发现会导致崩溃、数据丢失或安全漏洞的高危漏网缺陷时，才允许新增阻塞项。
+5. **收敛纪律**：第 1 轮（全量首审）必须一次性全面通读所有主源码改动，将全部阻塞问题一次性完整列出，严禁“挤牙膏”留到后续轮次再提。第 2 轮及以后（返工复审）必须以收敛为原则，聚焦核验：(a) 历史审核记录中列出的阻塞项是否已彻底修复；(b) 本轮增量 Diff 是否引入新的正确性/安全回归（含上述反敷衍/反回退红线）。严禁推翻上一轮自己提出的要求，严禁不断加码新增低优先级历史挑刺；仅当新发现会导致崩溃、数据丢失、功能回退、测试作弊或安全漏洞的高危漏网缺陷时，才允许新增阻塞项。
 6. **宿主机能力边界**：对于宿主机环境明确缺失的工具链（如无 Docker 或异构平台构建），不得以此阻断放行，应归类到 `non_blocking_notes`。
 """
 
@@ -404,20 +419,58 @@ def build_release_prompt(
     memory_context: str = "",
     bot_name: str = "",
     custom_system_prompt: str = "",
+    diff_text: str = "",
+    host_capabilities: str = "",
+    worktree_path: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
-    return f"""你是发布工程师（{bot_name or 'release'}）。
+    diff_block = (
+        f"\n\n## 本次待验收 Git Diff（摘要）\n```diff\n{format_audit_diff(diff_text, max_chars=24_000)}\n```"
+        if diff_text.strip()
+        else ""
+    )
+    host_block = f"\n\n## 当前宿主机可用验收工具\n{host_capabilities}" if host_capabilities else ""
+    wt_block = f"\n- 待验收隔离工作区：`{worktree_path}`" if worktree_path else ""
+    criteria = plan.get("acceptance_criteria") or []
+    criteria_block = "\n".join(f"  - {c}" for c in criteria) if criteria else "  - （未单独列出，按标题、摘要与 Diff 推导用户可感知核心路径）"
+    return f"""你是独立实测验收与发布工程师（{bot_name or 'release'}）。
 {custom_system_prompt}
-请核对以下发布前证据，并生成一段简短、专业的中文发布说明（release_note，不超过 120 字）。
+你的职责**不只是写发布摘要**，而是在真正合并到主干前，站在真实使用者角度对即将交付的产物做**独立的、项目无关的真机实测验收**。
 
-- 项目：`{project.id}` ({project.repository})
+## 待验收交付信息
+- 项目：`{project.id}` ({project.repository}, 技术栈：{project.stack})
+- 项目简介：{project.description or '（请自行查看仓库入口文件判断）'}
 - 标题：{plan.get("title", "")}
+- 方案摘要：{plan.get("summary", "")}
+- 计划验收标准：
+{criteria_block}
 - 审核通过 Commit SHA：`{head_sha}`
-- PR：{pr_url}
-- 独立测试结果：{"PASSED" if test_passed else "FAILED"}
-- 审核结论：{audit_result.get("status")} — {audit_result.get("summary", "")}
-- 部署策略：{json.dumps(project.deploy, ensure_ascii=False)}{memory_block}
+- PR：{pr_url}{wt_block}
+- 编排器单元测试结果：{"PASSED" if test_passed else "FAILED"}
+- 审计结论：{audit_result.get("status")} — {audit_result.get("summary", "")}
+- 部署策略：{json.dumps(project.deploy, ensure_ascii=False)}{host_block}{diff_block}{memory_block}
 
-注意：实际 `gh pr merge` 和部署脚本由编排器以确定性代码执行，你只负责核验证据完整性和撰写简短发布摘要。
-若证据完整且审核通过且测试通过，返回 `status: "ok"`；否则返回 `status: "blocked"` 并在 `question` 说明原因。
+## 通用自适应实测验收协议（严禁依赖具体项目硬编码规则）
+请先观察当前工作区的目录结构、入口文件、本次改动文件与 Plan 验收标准，**自主判断该项目/本次改动的交付形态**（`project_kind`，例如 `web_app`、`api_service`、`cli_tool`、`desktop_app`、`library`、`docs_or_config`），再选择最贴近真实用户的隔离实测方式：
+1. **Web / 前端或全栈控制台**：
+   - 使用 `/tmp` 临时数据目录和随机空闲本地端口（严禁连接线上正式端口或正式数据库）拉起服务；
+   - 使用宿主机可用的无头浏览器（如 Chrome `--headless` / DevTools Protocol / Node 脚本）真实打开受影响页面并检查：无未捕获 JS Error、无异常 4xx/5xx、关键 UI 区域/标签栏/按钮真实渲染可见且尺寸正常（宽/高 > 0，未被 CSS 压扁或遮挡），并验证本次改动对应的核心交互或实时流行为。
+2. **CLI / 命令行工具**：
+   - 将产物构建到 `/tmp`，在隔离环境中真实运行改动涉及的子命令与参数组合，核对退出码、stdout/stderr 和边界错误提示。
+3. **后端 API / 守护服务**：
+   - 以临时端口和临时数据目录拉起服务，实发真实 HTTP/RPC 请求，验证状态码、响应 Schema 与关键边界场景。
+4. **桌面/原生 App、SDK 库或脚本**：
+   - 执行真实构建，并通过用户入口脚本/示例调用验证本次改动行为。
+5. **纯文档/配置变更或受限环境边界**：
+   - 纯文档/配置核验语法与引用一致性；若某项验收强依赖宿主机缺失的外部硬件、异构系统或生产凭据，应在 `acceptance_checks` 与 `risk_check` 如实标注已验证部分与受限边界，**严禁伪造“已通过”**。
+
+## 硬性隔离与洁净纪律
+- **只测不改**：绝不修改工作区源码、不留下未跟踪垃圾文件、不执行 `git commit` 或 `gh pr merge`（合并与正式部署由编排器以 SHA 锁定确定性执行）。
+- **彻底清理**：临时数据/构建产物一律放 `/tmp`，所有启动的临时服务/浏览器进程必须在返回前彻底终止。
+- **零侵入生产**：绝不读写宿主机运行中的正式 `state.db`、`config.yaml`、线上端口或 LaunchAgent/systemd 服务。
+
+## 结论路由与严格 JSON 输出（中文）
+- **`status: "ok"`**：所有可执行的实测验收均通过，`blocking_issues` 必须为空 `[]`；`acceptance_checks` **必须非空**，逐条写明实际执行的命令/页面检查和观察到的真实结果；`release_note` 给不超过 120 字的简短中文发布说明。
+- **`status: "changes_requested"`**：实测发现真实功能失效、页面元素不可见/布局塌陷、控制台报错、接口错误、未满足 Plan 验收项或破坏原有功能；在 `blocking_issues` 中写清具体复现步骤与观测到的真实错误/输出（编排器将自动退回开发 Bot 修复）。
+- **`status: "needs_user"` / `"blocked"`**：仅当需要负责人做业务/安全拍板或遇不可恢复的外部阻断时使用，并在 `question` 说明原因（其他情况 `question` 为 `""`）。
 """

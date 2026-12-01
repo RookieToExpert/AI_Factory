@@ -165,16 +165,43 @@ def build_subprocess_env(cfg: AppConfig) -> dict[str, str]:
 
 
 def detect_host_capabilities(cfg: AppConfig) -> dict[str, Any]:
-    """Detect the host platform and common build/test tools available to the pipeline."""
+    """Detect the host platform and common build/test/acceptance tools available to the pipeline."""
     env = build_subprocess_env(cfg)
     path = env.get("PATH", "")
-    tools = ("git", "python3", "pytest", "go", "node", "npm", "swift", "xcodebuild", "docker", "podman", "cargo", "rustc", "make")
+    tools = (
+        "git",
+        "python3",
+        "pytest",
+        "go",
+        "node",
+        "npm",
+        "curl",
+        "swift",
+        "xcodebuild",
+        "docker",
+        "podman",
+        "cargo",
+        "rustc",
+        "make",
+    )
     available = [tool for tool in tools if shutil.which(tool, path=path)]
+    browsers: list[str] = []
+    for candidate in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(candidate, path=path)
+        if found and found not in browsers:
+            browsers.append(found)
+    for app_bin in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if Path(app_bin).is_file() and app_bin not in browsers:
+            browsers.append(app_bin)
     return {
         "os": platform.system(),
         "arch": platform.machine(),
         "available": available,
         "missing": [tool for tool in tools if tool not in available],
+        "browsers": browsers,
     }
 
 
@@ -184,7 +211,15 @@ def format_host_capabilities(caps: dict[str, Any]) -> str:
     arch = caps.get("arch", "unknown")
     available = ", ".join(str(x) for x in caps.get("available", [])) or "无"
     missing = ", ".join(str(x) for x in caps.get("missing", [])) or "无"
-    return f"- 宿主机系统：{os_name} ({arch})\n- 可用工具：{available}\n- 未安装工具：{missing}"
+    lines = [
+        f"- 宿主机系统：{os_name} ({arch})",
+        f"- 可用工具：{available}",
+        f"- 未安装工具：{missing}",
+    ]
+    if "browsers" in caps:
+        browsers = ", ".join(str(x) for x in caps.get("browsers", [])) or "无"
+        lines.append(f"- 可用无头浏览器：{browsers}")
+    return "\n".join(lines)
 
 
 class CLIRunner:
@@ -211,6 +246,7 @@ class CLIRunner:
     ) -> RunResult:
         candidates = [role_cfg, *role_cfg.fallback]
         last_cap_err: Exception | None = None
+        any_progress = False
         max_consec_no_progress = 5
         no_progress_backoffs = (10, 15, 25, 40)
         progress_cooldown_sec = 8
@@ -225,7 +261,7 @@ class CLIRunner:
             initial_sid: str | None,
             record_session: bool,
         ) -> RunResult | None:
-            nonlocal last_cap_err
+            nonlocal any_progress, last_cap_err
             same_model_sid: str | None = initial_sid
             consec_no_progress = 0
             total_resumes = 0
@@ -253,6 +289,7 @@ class CLIRunner:
                     )
                 except ModelCapacityError as exc:
                     last_cap_err = exc
+                    any_progress = any_progress or exc.had_progress
                     if exc.session_id and candidate.cli == "codex":
                         same_model_sid = exc.session_id
                     if exc.had_progress:
@@ -356,6 +393,10 @@ class CLIRunner:
                 return res
 
         assert last_cap_err is not None
+        if isinstance(last_cap_err, ModelCapacityError):
+            # A later no-progress retry or fallback must not erase evidence that an
+            # earlier attempt made real progress during this run_structured call.
+            last_cap_err.had_progress = any_progress
         raise last_cap_err
 
     def _run_once(

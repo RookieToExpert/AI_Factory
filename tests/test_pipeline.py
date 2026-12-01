@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 import pytest
@@ -76,6 +77,56 @@ class ScriptedRunner:
             model=role_cfg.model,
             effort=role_cfg.effort,
             session_id=resume_session_id or "sess-123",
+        )
+
+
+class CapacityScriptedRunner:
+    """Scripted pipeline runner that can pause development on capacity errors."""
+
+    def __init__(self, responses: list[dict], dev_capacity: list[bool | None]) -> None:
+        self.responses = list(responses)
+        self.dev_capacity = list(dev_capacity)
+        self.calls: list[dict] = []
+
+    def run_structured(
+        self,
+        *,
+        task_id,
+        stage,
+        role_cfg,
+        prompt,
+        schema,
+        cwd,
+        add_dirs=None,
+        read_only=False,
+        on_failover=None,
+        resume_session_id=None,
+        on_session_id=None,
+        on_heartbeat=None,
+        images=None,
+    ):
+        self.calls.append({
+            "task_id": task_id,
+            "stage": stage,
+            "prompt": prompt,
+            "resume_session_id": resume_session_id,
+        })
+        if stage.startswith("dev-r") and self.dev_capacity:
+            capacity = self.dev_capacity.pop(0)
+            if capacity is not None:
+                sid = f"sid-dev-{len(self.calls)}"
+                if on_session_id:
+                    on_session_id(sid)
+                raise ModelCapacityError("at capacity", session_id=sid, had_progress=capacity)
+        data = self.responses.pop(0)
+        return RunResult(
+            data=data,
+            raw_output="{}",
+            duration_sec=0.1,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            session_id=resume_session_id or "sid-success",
         )
 
 
@@ -594,3 +645,143 @@ def test_brief_plan_card_is_concise(tmp_path: Path):
     assert len(brief) < 2000
     assert "X-Relay-Token" not in brief
     assert "plan.md" in brief
+
+
+def _delivery_patches(tmp_path: Path, *, commits: list[tuple[str, str, str]]):
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    stack = ExitStack()
+    stack.enter_context(patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"))
+    stack.enter_context(patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/task", "base111")))
+    stack.enter_context(patch("devflow.pipeline.commit_worktree_changes", side_effect=commits))
+    stack.enter_context(patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "PASS", "ok")))
+    stack.enter_context(patch("devflow.pipeline.push_and_upsert_pr", return_value=(7, "https://github.com/x/y/pull/7")))
+    stack.enter_context(patch("devflow.pipeline.merge_pr_locked", return_value="merge999"))
+    stack.enter_context(patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"))
+    stack.enter_context(patch("devflow.pipeline.remove_worktree"))
+    return stack
+
+
+def test_capacity_pauses_keep_round_one_and_retry_full_plan(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = CapacityScriptedRunner(
+        [
+            _ok_plan(),
+            {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+            {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+            {"status": "ok", "release_note": "done", "risk_check": "ok", "question": ""},
+        ],
+        [False, False, False],
+    )
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    with _delivery_patches(tmp_path, commits=[("h1", "d1", "hash1")]):
+        orch.handle_incoming(_msg("cap-a-1", "rayctl fix capacity"))
+        orch.handle_incoming(_msg("cap-a-2", "go", root_id="cap-a-1"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="cap-a-1", parent_id=None)
+        assert task is not None and task.status == "NEEDS_USER"
+        assert task.dev_round == 0
+        assert task.dev_session_id is None
+
+        for idx in range(3):
+            orch.handle_incoming(_msg(f"cap-a-resume-{idx}", "继续", root_id="cap-a-1"))
+            task = store.get_task(task.id)
+            assert task is not None
+            if idx < 2:
+                assert task.status == "NEEDS_USER"
+                assert task.dev_round == 0
+                assert task.dev_session_id is None
+        assert task.status == "DONE"
+        assert task.dev_round == 1
+        assert [c["stage"] for c in runner.calls if c["stage"].startswith("dev-")] == ["dev-r1"] * 4
+        assert [c["stage"] for c in runner.calls if c["stage"].startswith("audit-")] == ["audit-r1"]
+        dev_starts = [p["dedup_key"] for p in notifier.posts if p["role"] == "dev" and "开始第 1 轮" in p["text"]]
+        assert len(dev_starts) == 4 and len(set(dev_starts)) == 4
+        assert "已批准的架构方案" in runner.calls[2]["prompt"]
+
+
+def test_capacity_after_audit_rework_retries_same_second_round(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = CapacityScriptedRunner(
+        [
+            _ok_plan(),
+            {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+            {"status": "changes_requested", "summary": "fix", "blocking_issues": ["bug"], "non_blocking_notes": [], "question": ""},
+            {"status": "ok", "summary": "r2", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+            {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+            {"status": "ok", "release_note": "done", "risk_check": "ok", "question": ""},
+        ],
+        [None, False],
+    )
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    with _delivery_patches(tmp_path, commits=[("h1", "d1", "hash1"), ("h2", "d2", "hash2")]):
+        orch.handle_incoming(_msg("cap-b-1", "rayctl fix rework"))
+        orch.handle_incoming(_msg("cap-b-2", "go", root_id="cap-b-1"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="cap-b-1", parent_id=None)
+        assert task is not None and task.status == "NEEDS_USER"
+        assert task.rework_count == 1
+        assert task.dev_round == 1
+        orch.handle_incoming(_msg("cap-b-3", "继续", root_id="cap-b-1"))
+        task = store.get_task(task.id)
+        assert task is not None and task.status == "DONE"
+        assert task.dev_round == 2
+        assert [c["stage"] for c in runner.calls if c["stage"].startswith("dev-")] == ["dev-r1", "dev-r2", "dev-r2"]
+
+
+def test_progress_capacity_keeps_session_but_not_round(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = CapacityScriptedRunner(
+        [
+            _ok_plan(),
+            {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+            {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+            {"status": "ok", "release_note": "done", "risk_check": "ok", "question": ""},
+        ],
+        [True],
+    )
+    orch = Orchestrator(cfg, store, notifier, runner=runner)
+    with _delivery_patches(tmp_path, commits=[("h1", "d1", "hash1")]):
+        orch.handle_incoming(_msg("cap-c-1", "rayctl keep session"))
+        orch.handle_incoming(_msg("cap-c-2", "go", root_id="cap-c-1"))
+        task = store.find_by_thread_or_root(thread_id=None, root_id="cap-c-1", parent_id=None)
+        assert task is not None and task.status == "NEEDS_USER"
+        assert task.dev_round == 0
+        assert task.dev_session_id == "sid-dev-2"
+        orch.handle_incoming(_msg("cap-c-3", "继续", root_id="cap-c-1"))
+        assert runner.calls[2]["resume_session_id"] == "sid-dev-2"
+        assert "继续当前工作区" in runner.calls[2]["prompt"]
+        task = store.get_task(task.id)
+        assert task is not None and task.status == "DONE" and task.dev_round == 1
+
+
+def test_run_structured_preserves_any_prior_progress_in_final_capacity_error(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+    role = RoleConfig(
+        "dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30,
+        fallback=(RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60, 30, 30),),
+    )
+    calls = 0
+
+    def fake_run_once(*, role_cfg, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise ModelCapacityError("at capacity", session_id=f"sid-{calls}", had_progress=(calls == 1))
+
+    with patch.object(runner, "_run_once", side_effect=fake_run_once), patch("devflow.runners.time.sleep"):
+        with pytest.raises(ModelCapacityError) as caught:
+            runner.run_structured(
+                task_id="T-PROGRESS",
+                stage="dev-r1",
+                role_cfg=role,
+                prompt="do work",
+                schema={"type": "object"},
+                cwd=tmp_path,
+            )
+    assert calls == 16
+    assert caught.value.had_progress is True

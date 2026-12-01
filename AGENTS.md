@@ -3,7 +3,7 @@
 ## 1. 项目定位
 **AI Factory（包名 `devflow`）** 是一个**完全通用、项目解耦、零外部重依赖**的多 CLI 自动化研发编排器 + 局域网 Web 总控台：
 - 支持通过配置与 REST API 动态托管任意 Git 仓库、自定义 Bot（`agy` / `codex` / `claude`）和声明式工作流（`standard_delivery` / `quick_fix` / `readonly_audit` 及自定义流程）。
-- 以确定性 Python 状态机驱动 **Plan → 人工确认 → 隔离 Worktree 开发 → 编排器独立测试 → 独立 Audit 审查 → SHA 锁定 PR 合并与可插拔部署**。
+- 以确定性 Python 状态机驱动 **Plan → 人工确认 → 隔离 Worktree 开发 → 编排器独立测试 → 独立 Audit 审查（含反敷衍与反回退红线） → Release 独立自适应实测验收 → SHA 锁定 PR 合并与可插拔部署**。
 - 面向**公开开源仓库**（`RookieToExpert/AI_Factory`）：严禁写入任何个人路径、真实姓名、企业域名、内网 IP、飞书 ID、密钥或特定业务项目的硬编码。
 
 ## 2. 目录与模块地图
