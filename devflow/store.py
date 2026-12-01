@@ -238,6 +238,10 @@ class TaskStore:
     def count_tasks_by_status(self) -> dict[str, int]:
         return self.task_status_counts()
 
+    def count_tasks_with_worktree(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM tasks WHERE worktree_path IS NOT NULL AND worktree_path != ''").fetchone()[0])
+
     def query_tasks(self, *, project_id=None, statuses=None, exclude_statuses=None, q=None, limit=50, offset=0):
         clauses, params = [], []
         if project_id:
