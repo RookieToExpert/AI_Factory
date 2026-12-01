@@ -309,3 +309,39 @@ def test_cmd_web_token_existing_and_rotate(tmp_path: Path, capsys):
     assert cmd_web_token(argparse.Namespace(config=str(cfg_path), rotate=True)) == 0
     rotated = capsys.readouterr().out.strip()
     assert rotated and rotated != first
+
+
+def test_web_board_snapshot_auth_filter_version_and_no_subprocess(tmp_path: Path, monkeypatch):
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=True)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    first = store.create_task(chat_id="chat", root_message_id="root-board-1", thread_id="root-board-1", project_id="rayctl", request_text="第一项", preset=None)
+    second = store.create_task(chat_id="chat", root_message_id="root-board-2", thread_id="root-board-2", project_id=None, request_text="第二项", preset=None)
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        code, _, _ = _http_json(f"{base}/api/board")
+        assert code == 401
+        token = _token(cfg)
+        code, _, headers = _http_json(f"{base}/api/auth/login", method="POST", body={"token": token})
+        assert code == 200
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        auth = {"Cookie": cookie}
+        calls = []
+        monkeypatch.setattr("devflow.web.subprocess.run", lambda *args, **kwargs: calls.append(args) or (_ for _ in ()).throw(AssertionError("board must not invoke subprocess")))
+        code, board, _ = _http_json(f"{base}/api/board?limit=120", headers=auth)
+        assert code == 200 and board["version"] and board["tasks"]
+        assert {task["id"] for task in board["tasks"]} == {first.id, second.id}
+        code, unchanged, _ = _http_json(f"{base}/api/board?limit=120&since={board['version']}", headers=auth)
+        assert code == 200 and unchanged["unchanged"] is True and unchanged["version"] == board["version"]
+        code, filtered, _ = _http_json(f"{base}/api/board?project_id=rayctl", headers=auth)
+        assert code == 200 and [task["id"] for task in filtered["tasks"]] == [first.id]
+        code, _, _ = _http_json(f"{base}/api/board?limit=0", headers=auth)
+        assert code == 400
+        store.update_task(first.id, status="DONE")
+        store.log_event(first.id, "test", "updated", "changed")
+        code, changed, _ = _http_json(f"{base}/api/board?since={board['version']}", headers=auth)
+        assert code == 200 and changed["version"] != board["version"] and changed["tasks"][0]["status"] == "DONE"
+        assert calls == []
+    finally:
+        handle.stop()
