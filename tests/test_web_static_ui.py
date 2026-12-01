@@ -85,6 +85,43 @@ def test_static_ui_contract_and_contrast():
         pass
 
 
+def test_task_list_urls_and_http_contract(tmp_path: Path):
+    """List URLs must use a query delimiter and remain accepted by the API."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("function buildTaskListUrl");
+const end = source.indexOf("\nconst initialHash", start);
+eval(source.slice(start, end));
+const cases = [
+  buildTaskListUrl({limit: 20, offset: 0}),
+  buildTaskListUrl({limit: 20, offset: 20, scope: "terminal", projectId: "demo", q: "fix bug"}),
+  buildTaskListUrl({limit: 20, offset: 0, status: "FAILED,CANCELLED", paged: 1})
+];
+for (const url of cases) {
+  if (!url.startsWith("/api/tasks?")) throw new Error(url);
+  if (!url.includes("paged=1")) throw new Error(url);
+}
+process.stdout.write(JSON.stringify(cases));
+'''
+    try:
+        result = subprocess.run(["node", "-e", script, str(js_path)], check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        return
+    import json
+    urls = json.loads(result.stdout)
+    _, cfg = _write_temp_config(tmp_path)
+    orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        for path in urls:
+            with urlopen(handle.url + path, timeout=5) as response:
+                assert response.status == 200
+    finally:
+        handle.stop()
+
+
 def test_markdown_renderer_and_agents_contract():
     js_path = STATIC / "app.js"
     css = (STATIC / "styles.css").read_text(encoding="utf-8")

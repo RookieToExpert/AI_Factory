@@ -1,6 +1,6 @@
 const state = {
   tab: localStorage.getItem("devflow-tab") || "tasks",
-  viewMode: localStorage.getItem("devflow-view") || "kanban",
+  viewMode: ["kanban", "list"].includes(localStorage.getItem("devflow-view")) ? localStorage.getItem("devflow-view") : "kanban",
   theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
   statusFilter: "all",
@@ -51,6 +51,14 @@ function parseHash(value = window.location.hash) {
   return { tab: parts[0] || "tasks" };
 }
 function setHash(route) { window.location.hash = `/${String(route).replace(/^\//, "")}`; }
+function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset), paged: String(paged) });
+  if (scope) params.set("scope", scope);
+  if (status || statuses) params.set("status", status || statuses);
+  if (projectId) params.set("project_id", projectId);
+  if (q || query) params.set("q", q || query);
+  return `/api/tasks?${params}`;
+}
 const initialHash = parseHash();
 if (initialHash.tab) state.tab = initialHash.tab;
 if (initialHash.taskId && /^[A-Za-z0-9_.-]+$/.test(initialHash.taskId)) { state.drawerTaskId = initialHash.taskId; state.drawerSub = initialHash.sub; }
@@ -458,13 +466,22 @@ function openWorkflowModal() {
 
 /* ==================== TAB 1: TASKS ==================== */
 async function renderTasks(container) {
+  const listUrl = buildTaskListUrl({
+    scope: state.statusFilter === "active" || state.statusFilter === "terminal" ? state.statusFilter : undefined,
+    status: state.statusFilter === "done" ? "DONE" : state.statusFilter === "failed" ? "FAILED,CANCELLED" : undefined,
+    projectId: state.projectFilter,
+    q: state.taskSearch,
+    offset: (state.listPage - 1) * state.listPageSize,
+  });
   const queryProject = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
-  const listStatus = state.statusFilter === "active" ? "&scope=active" : state.statusFilter === "terminal" ? "&scope=terminal" : state.statusFilter === "done" ? "&status=DONE" : state.statusFilter === "failed" ? "&status=FAILED,CANCELLED" : "";
-  const listQuery = `&limit=${state.listPageSize}&offset=${(state.listPage - 1) * state.listPageSize}&paged=1${queryProject}${listStatus}${state.taskSearch ? `&q=${encodeURIComponent(state.taskSearch)}` : ""}`;
   const requests = state.viewMode === "kanban"
     ? [api("/api/overview"), api("/api/projects"), api(`/api/tasks?scope=active&paged=1&limit=200${queryProject}`), api(`/api/tasks?scope=terminal&paged=1&limit=${state.kanbanTerminalLimit}${queryProject}`)]
-    : [api("/api/overview"), api("/api/projects"), api(`/api/tasks${listQuery}`)];
+    : [api("/api/overview"), api("/api/projects"), api(listUrl)];
   const [overview, projects, taskPayload, terminalPayload] = await Promise.all(requests);
+  if (state.viewMode === "list" && taskPayload.total > 0 && !taskPayload.items.length && state.listPage > 1) {
+    state.listPage = Math.max(1, Math.ceil(taskPayload.total / state.listPageSize));
+    return renderTasks(container);
+  }
   if (state.viewMode === "kanban" && taskPayload && taskPayload.total > (taskPayload.items || []).length) {
     const pageSize = 200;
     const pages = [];
@@ -577,10 +594,14 @@ async function renderTasks(container) {
     if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   } else {
     $$('[data-status-filter]').forEach((el) => { el.onclick = () => { state.statusFilter = el.dataset.statusFilter; state.listPage = 1; render(); }; });
-    $("#task-search").onkeydown = (event) => { if (event.key === "Enter") { state.taskSearch = event.target.value.trim(); state.listPage = 1; render(); } };
-    $("#clear-task-search").onclick = () => { state.taskSearch = ""; state.listPage = 1; render(); };
-    $("#page-prev").onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
-    $("#page-next").onclick = () => { if (state.listPage < Math.ceil(total / state.listPageSize)) { state.listPage += 1; render(); } };
+    const search = $("#task-search");
+    if (search) search.onkeydown = (event) => { if (event.key === "Enter") { state.taskSearch = event.target.value.trim(); state.listPage = 1; render(); } };
+    const clearSearch = $("#clear-task-search");
+    if (clearSearch) clearSearch.onclick = () => { state.taskSearch = ""; state.listPage = 1; render(); };
+    const prev = $("#page-prev");
+    if (prev) prev.onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
+    const next = $("#page-next");
+    if (next) next.onclick = () => { if (state.listPage < Math.ceil(total / state.listPageSize)) { state.listPage += 1; render(); } };
   }
   $("#btn-new-task").onclick = () => openNewTaskModal();
   $$(`[data-task-id]`).forEach((el) => {
