@@ -54,6 +54,13 @@ function setHash(route) { window.location.hash = `/${String(route).replace(/^\//
 const initialHash = parseHash();
 if (initialHash.tab) state.tab = initialHash.tab;
 if (initialHash.taskId && /^[A-Za-z0-9_.-]+$/.test(initialHash.taskId)) { state.drawerTaskId = initialHash.taskId; state.drawerSub = initialHash.sub; }
+const initialQuery = new URLSearchParams(window.location.search);
+const queryTaskId = initialQuery.get("task");
+if (!state.drawerTaskId && queryTaskId && /^[A-Za-z0-9_.-]+$/.test(queryTaskId)) {
+  state.drawerTaskId = queryTaskId;
+  state.drawerSub = initialQuery.get("sub") || "plan";
+  state.tab = "tasks";
+}
 
 const TAB_TITLES = {
   tasks: "任务看板",
@@ -237,7 +244,9 @@ async function api(path, opts = {}) {
     data = { error: text };
   }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -652,7 +661,16 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
     const targetHash = "#/" + "tasks/" + encodeURIComponent(taskId) + "/" + state.drawerSub;
     if (window.location.hash !== targetHash) setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
   }
-  await refreshDrawer();
+  try {
+    await refreshDrawer();
+  } catch (err) {
+    closeDrawer({ syncUrl: true });
+    if (err.status === 404) {
+      toast("任务不存在或已被清理", "error");
+      return;
+    }
+    throw err;
+  }
 }
 
 async function refreshDrawer() {
