@@ -48,6 +48,7 @@ from .runners import (
     CLIRunner,
     CancelledError,
     ModelCapacityError,
+    ModelRateLimitError,
     ProcessRegistry,
     detect_host_capabilities,
     format_host_capabilities,
@@ -747,7 +748,7 @@ class Orchestrator:
                         _save_dev_sid(dev_res.session_id)
                 except CancelledError:
                     return self.store.get_task(task_id)  # type: ignore[return-value]
-                except ModelCapacityError as exc:
+                except (ModelCapacityError, ModelRateLimitError) as exc:
                     if not exc.had_progress:
                         self.store.update_task(
                             task_id,
@@ -755,7 +756,8 @@ class Orchestrator:
                             dev_session_model=original_dev_session[1],
                             dev_session_at=original_dev_session[2],
                         )
-                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"开发执行异常：{exc}")
+                    prefix = "⚠️ 上游 429 频率/配额限流暂停（本轮未计入开发次数，请稍候再回复 `继续`）：" if isinstance(exc, ModelRateLimitError) else "开发执行异常："
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"{prefix}{exc}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
                 except Exception as exc:
                     self._pause_for_user(task_id, "DEVELOPING", "dev", f"开发执行异常：{exc}")

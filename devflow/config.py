@@ -45,6 +45,7 @@ class RoleConfig:
     description: str = ""
     system_prompt: str = ""
     mode: str = "read_only"
+    service_tier: str = ""
 
     @property
     def display_name(self) -> str:
@@ -173,6 +174,7 @@ class AppConfig:
                 heartbeat_sec=base.heartbeat_sec,
                 fallback=base.fallback,
                 name=base.name, description=base.description, system_prompt=base.system_prompt, mode=base.mode,
+                service_tier=base.service_tier,
             )
         return base
 
@@ -219,6 +221,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 heartbeat_sec=int(f.get("heartbeat_sec", hb_sec)),
                 name=str(f.get("name", role)), description=str(f.get("description", "")),
                 system_prompt=str(f.get("system_prompt", "")), mode=str(f.get("mode", "read_only")),
+                service_tier=str(f.get("service_tier", r.get("service_tier", ""))),
             )
             for f in (r.get("fallback") or [])
         )
@@ -233,6 +236,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             fallback=fb,
             name=str(r.get("name", "")), description=str(r.get("description", "")),
             system_prompt=str(r.get("system_prompt", "")), mode=str(r.get("mode", "workspace_write" if role == "dev" else "read_only")),
+            service_tier=str(r.get("service_tier", "")),
         )
     p_raw = raw.get("pipeline", {})
     pipeline = PipelineConfig(

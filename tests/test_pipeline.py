@@ -19,7 +19,7 @@ from devflow.config import (
 from devflow.feishu import IncomingMessage, Notifier, _split_feishu_chunks, parse_message_text
 from devflow.git_ops import TestReport
 from devflow.pipeline import Orchestrator, _eligible_warm_dev_session, extract_preset
-from devflow.runners import CLIRunner, ModelCapacityError, ProcessRegistry, RunResult
+from devflow.runners import CLIRunner, ModelCapacityError, ModelRateLimitError, ProcessRegistry, RunResult
 from devflow.store import TaskStore
 
 
@@ -457,7 +457,7 @@ def test_codex_same_model_cooldown_resume_before_failover(tmp_path: Path):
     mock_sleep.assert_called_once_with(8)
 
 
-def test_codex_five_stepped_retries_and_primary_comeback(tmp_path: Path):
+def test_codex_stepped_retries_and_primary_comeback(tmp_path: Path):
     cfg = _make_cfg(tmp_path)
     runner = CLIRunner(cfg, ProcessRegistry())
     role = RoleConfig(
@@ -468,11 +468,11 @@ def test_codex_five_stepped_retries_and_primary_comeback(tmp_path: Path):
 
     def fake_run_once(*, stage, role_cfg, resume_session_id=None, **kwargs):
         seen_calls.append((stage, role_cfg.model, resume_session_id))
-        # First 5 misses on primary (gpt-6.2-astra), next 5 misses on fallback (gpt-6.2-sol),
+        # First 2 misses on primary (gpt-6.2-astra), next 2 misses on fallback (gpt-6.2-sol),
         # then comeback on primary succeeds!
-        if len(seen_calls) <= 5:
+        if len(seen_calls) <= 2:
             raise ModelCapacityError("at capacity", session_id="sid-primary", had_progress=False)
-        if len(seen_calls) <= 10:
+        if len(seen_calls) <= 4:
             raise ModelCapacityError("at capacity", session_id="sid-fallback", had_progress=False)
         return RunResult(
             data={"status": "ok"},
@@ -500,13 +500,13 @@ def test_codex_five_stepped_retries_and_primary_comeback(tmp_path: Path):
         )
 
     assert res.model == "gpt-6.2-astra"
-    assert len(seen_calls) == 11
-    assert [m for _, m, _ in seen_calls[:5]] == ["gpt-6.2-astra"] * 5
-    assert [m for _, m, _ in seen_calls[5:10]] == ["gpt-6.2-sol"] * 5
-    assert seen_calls[10] == ("dev-r1-comeback", "gpt-6.2-astra", None)
+    assert len(seen_calls) == 5
+    assert [m for _, m, _ in seen_calls[:2]] == ["gpt-6.2-astra"] * 2
+    assert [m for _, m, _ in seen_calls[2:4]] == ["gpt-6.2-sol"] * 2
+    assert seen_calls[4] == ("dev-r1-comeback", "gpt-6.2-astra", None)
     assert failovers == [("gpt-6.2-astra", "gpt-6.2-sol"), ("gpt-6.2-sol", "gpt-6.2-astra")]
     sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
-    assert sleep_args == [10, 15, 25, 40, 10, 15, 25, 40, 60]
+    assert sleep_args == [15, 15, 60]
 
 
 def test_warm_dev_session_ttl_and_model_guard(tmp_path: Path):
@@ -783,5 +783,155 @@ def test_run_structured_preserves_any_prior_progress_in_final_capacity_error(tmp
                 schema={"type": "object"},
                 cwd=tmp_path,
             )
-    assert calls == 16
+    assert calls == 7
     assert caught.value.had_progress is True
+
+
+def test_rate_limit_429_halts_same_cli_storm_and_allows_cross_cli_failover(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+
+    # Same-CLI codex fallbacks MUST NOT retry or failover when 429 rate-limit hits
+    same_cli_role = RoleConfig(
+        "dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30,
+        fallback=(
+            RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60, 30, 30),
+            RoleConfig("dev", "codex", "gpt-6-astra", "high", 60, 30, 30),
+        ),
+    )
+    seen_same: list[str] = []
+
+    def fail_429(*, role_cfg, **kwargs):
+        seen_same.append(f"{role_cfg.cli}/{role_cfg.model}")
+        raise ModelRateLimitError("429 Too Many Requests", session_id="sid-429", had_progress=False)
+
+    with patch.object(runner, "_run_once", side_effect=fail_429), patch("devflow.runners.time.sleep") as mock_sleep:
+        with pytest.raises(ModelRateLimitError):
+            runner.run_structured(
+                task_id="T-429",
+                stage="dev-r1",
+                role_cfg=same_cli_role,
+                prompt="do work",
+                schema={"type": "object"},
+                cwd=tmp_path,
+            )
+    assert seen_same == ["codex/gpt-6.2-astra"]
+    mock_sleep.assert_not_called()
+
+    # Cross-CLI fallback (codex -> agy) IS allowed after codex hits 429
+    cross_cli_role = RoleConfig(
+        "dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30,
+        fallback=(
+            RoleConfig("dev", "codex", "gpt-6.2-sol", "high", 60, 30, 30),
+            RoleConfig("dev", "agy", "gemini-4-neon-high", "high", 60, 30, 30),
+        ),
+    )
+    seen_cross: list[str] = []
+
+    def cross_run(*, role_cfg, **kwargs):
+        seen_cross.append(f"{role_cfg.cli}/{role_cfg.model}")
+        if role_cfg.cli == "codex":
+            raise ModelRateLimitError("429 Too Many Requests", had_progress=False)
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+        )
+
+    with patch.object(runner, "_run_once", side_effect=cross_run), patch("devflow.runners.time.sleep") as mock_sleep2:
+        res = runner.run_structured(
+            task_id="T-429-CROSS",
+            stage="dev-r1",
+            role_cfg=cross_cli_role,
+            prompt="do work",
+            schema={"type": "object"},
+            cwd=tmp_path,
+        )
+    assert res.cli == "agy"
+    assert seen_cross == ["codex/gpt-6.2-astra", "agy/gemini-4-neon-high"]
+    mock_sleep2.assert_not_called()
+
+
+def test_codex_argv_disables_apps_and_service_tier_is_opt_in(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+    captured_argvs: list[list[str]] = []
+
+    def fake_exec(*, argv, **kwargs):
+        captured_argvs.append(list(argv))
+        return 0, '{"status": "ok"}', ""
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type": "object"}', encoding="utf-8")
+    out_file = tmp_path / "out.json"
+    live_log = tmp_path / "live.log"
+
+    default_role = RoleConfig("dev", "codex", "gpt-6.2-astra", "high")
+    priority_role = RoleConfig("dev", "codex", "gpt-6.2-astra", "high", service_tier="priority")
+
+    with patch.object(runner, "_exec", side_effect=fake_exec):
+        runner._run_codex(
+            task_id="T-ARGV1",
+            role_cfg=default_role,
+            prompt="hello",
+            schema_file=schema_file,
+            out_file=out_file,
+            cwd=tmp_path,
+            read_only=False,
+            env={},
+            live_log=live_log,
+        )
+        runner._run_codex(
+            task_id="T-ARGV2",
+            role_cfg=priority_role,
+            prompt="hello",
+            schema_file=schema_file,
+            out_file=out_file,
+            cwd=tmp_path,
+            read_only=False,
+            env={},
+            live_log=live_log,
+            resume_session_id="11111111-1111-1111-1111-111111111111",
+        )
+
+    assert "--disable" in captured_argvs[0] and "apps" in captured_argvs[0]
+    assert not any("service_tier=" in a for a in captured_argvs[0])
+    assert "--disable" in captured_argvs[1] and "apps" in captured_argvs[1]
+    assert 'service_tier="priority"' in captured_argvs[1]
+
+
+def test_rate_limit_in_developing_preserves_round_and_session(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+
+    class _RateLimitRunner(ScriptedRunner):
+        def run_structured(self, **kwargs):
+            if kwargs["stage"].startswith("dev-"):
+                if kwargs.get("on_session_id"):
+                    kwargs["on_session_id"]("sid-rl")
+                raise ModelRateLimitError("429 Too Many Requests", session_id="sid-rl", had_progress=False)
+            return super().run_structured(**kwargs)
+
+    runner = _RateLimitRunner([_ok_plan()])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+    wt = tmp_path / "wt-rl"
+    wt.mkdir()
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t-rl", "base1")),
+    ):
+        orch.handle_incoming(_msg("rl-1", "rayctl fix rl"))
+        orch.handle_incoming(_msg("rl-2", "go", root_id="rl-1"))
+
+    task = store.find_by_thread_or_root(thread_id=None, root_id="rl-1", parent_id=None)
+    assert task is not None
+    assert task.status == "NEEDS_USER"
+    assert task.paused_stage == "DEVELOPING"
+    assert task.dev_round == 0
+    assert task.dev_session_id is None
+    assert "429" in (task.last_question or "")
