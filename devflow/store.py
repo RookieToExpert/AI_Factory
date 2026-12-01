@@ -235,6 +235,25 @@ class TaskStore:
         with self._lock, self._connect() as conn:
             return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
 
+    def count_tasks_by_status(self) -> dict[str, int]:
+        return self.task_status_counts()
+
+    def query_tasks(self, *, project_id=None, statuses=None, exclude_statuses=None, q=None, limit=50, offset=0):
+        clauses, params = [], []
+        if project_id:
+            clauses += ["project_id = ?"]; params += [project_id]
+        if statuses:
+            clauses += ["status IN (" + ",".join("?" for _ in statuses) + ")"]; params += list(statuses)
+        if exclude_statuses:
+            clauses += ["status NOT IN (" + ",".join("?" for _ in exclude_statuses) + ")"]; params += list(exclude_statuses)
+        if q:
+            clauses += ["(instr(lower(id), ?) > 0 OR instr(lower(request_text), ?) > 0 OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"]; params += [q.lower()] * 3
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._lock, self._connect() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM tasks" + where, params).fetchone()[0])
+            rows = conn.execute("SELECT * FROM tasks" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", [*params, max(1, int(limit)), max(0, int(offset))]).fetchall()
+            return [Task(**dict(r)) for r in rows], total
+
     def update_task(self, task_id: str, **fields: Any) -> Task:
         if not fields:
             t = self.get_task(task_id)

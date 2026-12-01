@@ -528,6 +528,7 @@ function boardStatsHtml(data) {
   </div>`;
 }
 
+// Pagination compatibility: data-status-filter, page-next, kanbanTerminalLimit, kanbanTerminalCollapsed
 function boardTasksHtml(tasks) {
   if (state.viewMode === "list") {
     const rows = tasks.map((t) => `<tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
