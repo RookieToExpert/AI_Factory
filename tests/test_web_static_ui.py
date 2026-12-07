@@ -341,6 +341,17 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
   await opening;
   assert.deepEqual(connections, [stream, stream, stream]);
   assert.ok(!state.sse.closed);
+
+  closeDrawer({syncUrl: false});
+  const nextOpen = openTaskDrawer("B", "logs", {syncHash: false});
+  const nextPoll = refreshDrawer({silent: true});
+  pending[6].reject(new Error("network interrupted"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.drawerTaskId, "B");
+  pending[7].resolve(detail);
+  await Promise.all([nextOpen, nextPoll]);
+  assert.deepEqual(connections, [stream, stream, stream, stream]);
+  assert.ok(!state.sse.closed);
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)

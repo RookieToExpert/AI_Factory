@@ -31,6 +31,7 @@ const state = {
   activeTaskCount: 0,
   drawerRequest: 0,
   drawerRenderRequest: 0,
+  drawerPendingPolls: new Set(),
   drawerBodyRequest: 0,
   drawerDrafts: new Map(),
   drawerSignature: "",
@@ -813,14 +814,30 @@ async function refreshDrawer({ silent = false } = {}) {
   const request = ++state.drawerRequest;
   // Opening a drawer invalidates older requests immediately. A poll only
   // supersedes an in-flight load once it has detail available to render.
-  if (!silent) state.drawerRenderRequest = request;
+  if (!silent) {
+    state.drawerRenderRequest = request;
+    state.drawerPendingPolls = new Set();
+  }
+  const polls = state.drawerPendingPolls;
   const current = () => request >= state.drawerRenderRequest && taskId === state.drawerTaskId;
+  const detail = api(`/api/tasks/${encodeURIComponent(taskId)}`);
+  if (silent) polls.add(detail);
   let task;
   try {
-    task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+    task = await detail;
   } catch (err) {
+    // A concurrent poll for this opening can still initialize the drawer.
+    while (!silent && current() && polls.size) {
+      try {
+        await Promise.any(polls);
+      } catch {
+        // Check for additional polls started while these requests settled.
+      }
+    }
     if (current()) throw err;
     return;
+  } finally {
+    if (silent) polls.delete(detail);
   }
   if (!current()) return;
   state.drawerRenderRequest = request;
