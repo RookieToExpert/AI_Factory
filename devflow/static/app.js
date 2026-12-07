@@ -822,6 +822,8 @@ async function refreshDrawer({ silent = false } = {}) {
   const signature = drawerTaskSignature(task);
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
   const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
+  // A poll can supersede the initial detail request before the log terminal mounts.
+  if (state.drawerSub === "logs" && !$("#log-terminal")) silent = false;
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
