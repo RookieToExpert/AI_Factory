@@ -232,6 +232,8 @@ def test_happy_path_plan_go_dev_audit_release(tmp_path: Path):
         patch("devflow.pipeline.commit_worktree_changes", return_value=("head222", "diff --git a b", "hash1")),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "✅ go test", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(42, "https://github.com/x/y/pull/42")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged333") as mock_merge,
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed ok"),
         patch("devflow.pipeline.remove_worktree"),
@@ -372,6 +374,8 @@ def test_failed_tests_block_audit_approval(tmp_path: Path):
         patch("devflow.pipeline.commit_worktree_changes", side_effect=[("h1", "d1", "hash1"), ("h2", "d2", "hash2")]),
         patch("devflow.pipeline.run_project_tests", side_effect=[TestReport(False, "FAIL", "fail log"), TestReport(True, "PASS", "ok")]),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(9, "https://github.com/x/y/pull/9")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="m999"),
         patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
         patch("devflow.pipeline.remove_worktree"),
@@ -656,6 +660,8 @@ def _delivery_patches(tmp_path: Path, *, commits: list[tuple[str, str, str]]):
     stack.enter_context(patch("devflow.pipeline.commit_worktree_changes", side_effect=commits))
     stack.enter_context(patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "PASS", "ok")))
     stack.enter_context(patch("devflow.pipeline.push_and_upsert_pr", return_value=(7, "https://github.com/x/y/pull/7")))
+    stack.enter_context(patch("devflow.pipeline.verify_release_checkout"))
+    stack.enter_context(patch("devflow.pipeline.verify_and_clean_worktree", return_value=""))
     stack.enter_context(patch("devflow.pipeline.merge_pr_locked", return_value="merge999"))
     stack.enter_context(patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"))
     stack.enter_context(patch("devflow.pipeline.remove_worktree"))

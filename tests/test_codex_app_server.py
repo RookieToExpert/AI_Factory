@@ -67,6 +67,7 @@ for raw in sys.stdin:
                 "effort": params.get("effort"),
                 "cwd": params.get("cwd"),
                 "sandbox": (params.get("sandboxPolicy") or {}).get("type"),
+                "policy": params.get("sandboxPolicy"),
                 "input_types": [item.get("type") for item in (params.get("input") or [])],
                 "has_schema": isinstance(params.get("outputSchema"), dict),
             }
@@ -370,8 +371,30 @@ def test_app_server_auto_restarts_after_crash_and_cli_runner_routes_by_config(tm
         # Verify CLIRunner routing: default exec vs opt-in app_server
         runner = CLIRunner(cfg, registry, codex_app_server=backend)
         assert runner._resolve_codex_backend() == "exec"
+
+        def exec_release(**kwargs):
+            argv = kwargs["argv"]
+            assert argv[argv.index("-s") + 1] == "workspace-write"
+            assert argv[argv.index("-C") + 1] == str(tmp_path)
+            assert "sandbox_workspace_write.exclude_slash_tmp=true" in argv
+            assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in argv
+            roots = next(arg.split("=", 1)[1] for arg in argv
+                         if arg.startswith("sandbox_workspace_write.writable_roots="))
+            artifact, = json.loads(roots)
+            assert Path(artifact).is_dir() and artifact in argv[-1]
+            return 0, '{"status":"ok"}', ""
+
+        monkeypatch.setattr(runner, "_exec", exec_release)
+        release = dict(task_id="T-RELEASE", stage="release", role_cfg=role,
+                       prompt="accept", schema={"type": "object"}, cwd=tmp_path)
+        runner.run_structured(**release)
         monkeypatch.setenv("DEVFLOW_CODEX_BACKEND", "app_server")
         assert runner._resolve_codex_backend() == "app_server"
+        policy = runner.run_structured(**release).data["policy"]
+        workspace, artifacts = policy["writableRoots"]
+        assert workspace == str(tmp_path) and Path(artifacts).name == "artifacts"
+        assert policy["type"] == "workspaceWrite"
+        assert policy["excludeSlashTmp"] and policy["excludeTmpdirEnvVar"]
         res = runner.run_structured(
             task_id="T-ROUTE",
             stage="dev-r1",

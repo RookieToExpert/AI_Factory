@@ -526,6 +526,13 @@ class CLIRunner:
             schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
             out_file = tmp_dir / "last_message.json"
 
+            artifact_dir = None
+            if stage == "release":
+                if role_cfg.cli != "codex":
+                    raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 后端")
+                artifact_dir = tmp_dir.resolve() / "artifacts"
+                artifact_dir.mkdir()
+                prompt += f"\n本次验收专用临时产物目录：{artifact_dir}"
             if role_cfg.cli == "agy":
                 raw, data, session_id = self._run_agy(
                     task_id=task_id,
@@ -555,6 +562,7 @@ class CLIRunner:
                         on_session_id=on_session_id,
                         on_heartbeat=on_heartbeat,
                         images=images,
+                        artifact_dir=artifact_dir,
                     )
                 else:
                     raw, data, session_id = self._run_codex(
@@ -571,6 +579,7 @@ class CLIRunner:
                         on_session_id=on_session_id,
                         on_heartbeat=on_heartbeat,
                         images=images,
+                        artifact_dir=artifact_dir,
                     )
             elif role_cfg.cli == "claude":
                 raw, data = self._run_claude(
@@ -964,6 +973,7 @@ class CLIRunner:
         on_session_id: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[int, str], None] | None = None,
         images: list[Path] | None = None,
+        artifact_dir: Path | None = None,
     ) -> tuple[str, dict[str, Any], str | None]:
         prompt_arg = prompt
         if len(prompt.encode("utf-8")) > 200_000:
@@ -977,13 +987,22 @@ class CLIRunner:
                 image_args.extend(["-i", str(img)])
 
         sandbox_mode = "read-only" if read_only else "danger-full-access"
-        tier_args = ["-c", f'service_tier="{role_cfg.service_tier}"'] if role_cfg.service_tier else []
+        config_args = ["-c", f'service_tier="{role_cfg.service_tier}"'] if role_cfg.service_tier else []
+        if artifact_dir is not None:
+            sandbox_mode = "workspace-write"
+            config_args.extend([
+                "-c", 'approval_policy="never"',
+                "-c", f"shell_environment_policy.set.TMPDIR={json.dumps(str(artifact_dir))}",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(artifact_dir)])}",
+            ])
         if resume_session_id:
             argv = [
                 "codex", "exec", "resume",
                 "--ignore-user-config",
                 "--disable", "apps",
-                *tier_args,
+                *config_args,
                 "-c", f'sandbox_mode="{sandbox_mode}"',
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
@@ -1000,7 +1019,7 @@ class CLIRunner:
                 "codex", "exec",
                 "--ignore-user-config",
                 "--disable", "apps",
-                *tier_args,
+                *config_args,
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
                 "-s", sandbox_mode,

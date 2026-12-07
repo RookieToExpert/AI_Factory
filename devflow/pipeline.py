@@ -31,7 +31,7 @@ from .git_ops import (
     rebase_worktree_onto_default,
     remove_worktree,
     run_project_tests,
-    snapshot_worktree_head,
+    verify_release_checkout,
     verify_and_clean_worktree,
 )
 from .prompts import (
@@ -1029,6 +1029,12 @@ class Orchestrator:
                     task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
                     assert task.head_sha and task.pr_number and task.pr_url
 
+                    try:
+                        verify_release_checkout(self.cfg, wt_path, task.head_sha, task_id, project.id)
+                    except Exception as exc:
+                        self._pause_for_user(task_id, "RELEASING", "release", f"发布实测验收异常：{exc}")
+                        return self.store.get_task(task_id)
+
                     # Auto-rebase onto latest default branch if another PR merged while this task was in dev/audit
                     if wt_path and wt_path.exists() and task.branch_name:
                         try:
@@ -1097,14 +1103,14 @@ class Orchestrator:
                             )
 
                     rel_role = self.cfg.role_with_preset("release", task.preset)
-                    release_cwd = wt_path if (wt_path and wt_path.exists()) else (self.cfg.repos_dir / project.id)
-                    release_head_before = snapshot_worktree_head(self.cfg, release_cwd)
+                    release_cwd = wt_path
                     if not last_diff_text and wt_path and (wt_path / ".git").exists() and base_sha and task.head_sha:
                         try:
                             last_diff_text = get_diff_between(self.cfg, wt_path, base_sha, task.head_sha)
                         except Exception:
                             pass
                     try:
+                        verify_release_checkout(self.cfg, release_cwd, task.head_sha, task_id, project.id)
                         rel_prompt = build_release_prompt(
                             project=project,
                             plan=plan,
@@ -1130,7 +1136,7 @@ class Orchestrator:
                             on_failover=self._make_failover_notifier(task, "release", "release"),
                             on_heartbeat=self._make_heartbeat_notifier(task, "release", "实测验收与发布"),
                         )
-                        dirty_leftovers = verify_and_clean_worktree(self.cfg, release_cwd, release_head_before)
+                        dirty_leftovers = verify_and_clean_worktree(self.cfg, release_cwd, task.head_sha, task_id, project.id)
                         if dirty_leftovers:
                             log.warning(
                                 "Release acceptance left stray workspace files in %s; cleaned:\n%s",
