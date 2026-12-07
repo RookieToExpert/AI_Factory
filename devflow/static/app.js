@@ -983,14 +983,16 @@ async function renderDrawerBody(task) {
       ...files.map((f) => `<option value="${esc(f)}" ${state.selectedLogFile === f ? "selected" : ""}>${esc(f)}</option>`),
     ].join("");
     body.innerHTML = `
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <select id="log-file-sel" style="width:auto">${opts}</select>
-          <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-raw" style="width:auto" ${state.rawLogs ? "checked" : ""}>原始日志</label>
-          <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-scroll" style="width:auto" ${state.autoScroll ? "checked" : ""}>自动滚动</label>
+      <div class="logs-panel">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="log-file-sel" style="width:auto">${opts}</select>
+            <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-raw" style="width:auto" ${state.rawLogs ? "checked" : ""}>原始日志</label>
+            <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-scroll" style="width:auto" ${state.autoScroll ? "checked" : ""}>自动滚动</label>
+          </div>
         </div>
+        <div id="log-terminal" class="terminal">连接实时日志流中…</div>
       </div>
-      <div id="log-terminal" class="terminal">连接实时日志流中…</div>
     `;
     $("#log-file-sel").onchange = (e) => {
       state.selectedLogFile = e.target.value;

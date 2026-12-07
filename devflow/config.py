@@ -45,6 +45,7 @@ class RoleConfig:
     description: str = ""
     system_prompt: str = ""
     mode: str = "read_only"
+    service_tier: str = ""
 
     @property
     def display_name(self) -> str:
@@ -74,6 +75,7 @@ class PipelineConfig:
     merge_method: str = "squash"
     abort_on_empty_diff: bool = True
     abort_on_identical_diff: bool = True
+    codex_backend: str = "exec"  # exec | app_server
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,7 @@ class AppConfig:
                 heartbeat_sec=base.heartbeat_sec,
                 fallback=base.fallback,
                 name=base.name, description=base.description, system_prompt=base.system_prompt, mode=base.mode,
+                service_tier=base.service_tier,
             )
         return base
 
@@ -219,6 +222,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 heartbeat_sec=int(f.get("heartbeat_sec", hb_sec)),
                 name=str(f.get("name", role)), description=str(f.get("description", "")),
                 system_prompt=str(f.get("system_prompt", "")), mode=str(f.get("mode", "read_only")),
+                service_tier=str(f.get("service_tier", r.get("service_tier", ""))),
             )
             for f in (r.get("fallback") or [])
         )
@@ -233,14 +237,19 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             fallback=fb,
             name=str(r.get("name", "")), description=str(r.get("description", "")),
             system_prompt=str(r.get("system_prompt", "")), mode=str(r.get("mode", "workspace_write" if role == "dev" else "read_only")),
+            service_tier=str(r.get("service_tier", "")),
         )
     p_raw = raw.get("pipeline", {})
+    codex_backend = str(p_raw.get("codex_backend", "exec")).strip().lower() or "exec"
+    if codex_backend not in {"exec", "app_server"}:
+        codex_backend = "exec"
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),
         max_rework=int(p_raw.get("max_rework", 2)),
         merge_method=str(p_raw.get("merge_method", "squash")),
         abort_on_empty_diff=bool(p_raw.get("abort_on_empty_diff", True)),
         abort_on_identical_diff=bool(p_raw.get("abort_on_identical_diff", True)),
+        codex_backend=codex_backend,
     )
     projects = {
         pid: ProjectConfig(

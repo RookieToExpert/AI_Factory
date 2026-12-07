@@ -26,7 +26,16 @@ class CancelledError(RuntimeError):
 
 
 class ModelCapacityError(RuntimeError):
-    """Raised when upstream reports model capacity exhaustion / rate-limit deadlock."""
+    """Raised when upstream reports single-model capacity exhaustion / deadlock."""
+
+    def __init__(self, message: str, *, session_id: str | None = None, had_progress: bool = False) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.had_progress = had_progress
+
+
+class ModelRateLimitError(RuntimeError):
+    """Raised when upstream reports account/IP rate-limit or quota exhaustion (429 / retry limit)."""
 
     def __init__(self, message: str, *, session_id: str | None = None, had_progress: bool = False) -> None:
         super().__init__(message)
@@ -46,11 +55,12 @@ class RunResult:
 
 
 class ProcessRegistry:
-    """Tracks active subprocesses by task_id so `stop`/`cancel` can SIGKILL immediately."""
+    """Tracks active subprocesses and cancel hooks by task_id so `stop`/`cancel` terminates immediately."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[str]] = {}
+        self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
         self._cancelled: set[str] = set()
 
     def clear_cancel(self, task_id: str) -> None:
@@ -73,14 +83,44 @@ class ProcessRegistry:
             if self._procs.get(task_id) is proc:
                 self._procs.pop(task_id, None)
 
+    def register_cancel_hook(self, task_id: str, hook: Callable[[], None]) -> None:
+        call_now = False
+        with self._lock:
+            if task_id in self._cancelled:
+                call_now = True
+            else:
+                self._cancel_hooks.setdefault(task_id, []).append(hook)
+        if call_now:
+            try:
+                hook()
+            except Exception:
+                log.exception("Cancel hook failed for %s", task_id)
+
+    def unregister_cancel_hook(self, task_id: str, hook: Callable[[], None]) -> None:
+        with self._lock:
+            hooks = self._cancel_hooks.get(task_id)
+            if not hooks:
+                return
+            self._cancel_hooks[task_id] = [h for h in hooks if h is not hook]
+            if not self._cancel_hooks[task_id]:
+                self._cancel_hooks.pop(task_id, None)
+
     def cancel(self, task_id: str) -> bool:
         with self._lock:
             self._cancelled.add(task_id)
             proc = self._procs.pop(task_id, None)
+            hooks = list(self._cancel_hooks.get(task_id) or ())
+        triggered = False
         if proc is not None:
             _kill_pg(proc)
-            return True
-        return False
+            triggered = True
+        for hook in hooks:
+            triggered = True
+            try:
+                hook()
+            except Exception:
+                log.exception("Cancel hook failed for %s", task_id)
+        return triggered
 
 
 def _kill_pg(proc: subprocess.Popen[str]) -> None:
@@ -165,16 +205,43 @@ def build_subprocess_env(cfg: AppConfig) -> dict[str, str]:
 
 
 def detect_host_capabilities(cfg: AppConfig) -> dict[str, Any]:
-    """Detect the host platform and common build/test tools available to the pipeline."""
+    """Detect the host platform and common build/test/acceptance tools available to the pipeline."""
     env = build_subprocess_env(cfg)
     path = env.get("PATH", "")
-    tools = ("git", "python3", "pytest", "go", "node", "npm", "swift", "xcodebuild", "docker", "podman", "cargo", "rustc", "make")
+    tools = (
+        "git",
+        "python3",
+        "pytest",
+        "go",
+        "node",
+        "npm",
+        "curl",
+        "swift",
+        "xcodebuild",
+        "docker",
+        "podman",
+        "cargo",
+        "rustc",
+        "make",
+    )
     available = [tool for tool in tools if shutil.which(tool, path=path)]
+    browsers: list[str] = []
+    for candidate in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(candidate, path=path)
+        if found and found not in browsers:
+            browsers.append(found)
+    for app_bin in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if Path(app_bin).is_file() and app_bin not in browsers:
+            browsers.append(app_bin)
     return {
         "os": platform.system(),
         "arch": platform.machine(),
         "available": available,
         "missing": [tool for tool in tools if tool not in available],
+        "browsers": browsers,
     }
 
 
@@ -184,13 +251,44 @@ def format_host_capabilities(caps: dict[str, Any]) -> str:
     arch = caps.get("arch", "unknown")
     available = ", ".join(str(x) for x in caps.get("available", [])) or "无"
     missing = ", ".join(str(x) for x in caps.get("missing", [])) or "无"
-    return f"- 宿主机系统：{os_name} ({arch})\n- 可用工具：{available}\n- 未安装工具：{missing}"
+    lines = [
+        f"- 宿主机系统：{os_name} ({arch})",
+        f"- 可用工具：{available}",
+        f"- 未安装工具：{missing}",
+    ]
+    if "browsers" in caps:
+        browsers = ", ".join(str(x) for x in caps.get("browsers", [])) or "无"
+        lines.append(f"- 可用无头浏览器：{browsers}")
+    return "\n".join(lines)
 
 
 class CLIRunner:
-    def __init__(self, cfg: AppConfig, registry: ProcessRegistry) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        registry: ProcessRegistry,
+        *,
+        codex_app_server: Any = None,
+    ) -> None:
         self.cfg = cfg
         self.registry = registry
+        self._app_server_lock = threading.Lock()
+        self._codex_app_server = codex_app_server
+
+    def _resolve_codex_backend(self) -> str:
+        env_override = os.environ.get("DEVFLOW_CODEX_BACKEND", "").strip().lower()
+        if env_override in {"exec", "app_server"}:
+            return env_override
+        val = str(getattr(self.cfg.pipeline, "codex_backend", "exec")).strip().lower()
+        return val if val in {"exec", "app_server"} else "exec"
+
+    def _get_codex_app_server(self) -> Any:
+        with self._app_server_lock:
+            if self._codex_app_server is None:
+                from .codex_app_server import CodexAppServerBackend
+
+                self._codex_app_server = CodexAppServerBackend(self.cfg, self.registry)
+            return self._codex_app_server
 
     def run_structured(
         self,
@@ -211,10 +309,13 @@ class CLIRunner:
     ) -> RunResult:
         candidates = [role_cfg, *role_cfg.fallback]
         last_cap_err: Exception | None = None
-        max_consec_no_progress = 5
-        no_progress_backoffs = (10, 15, 25, 40)
+        last_rate_limit_err: ModelRateLimitError | None = None
+        rate_limited_clis: set[str] = set()
+        any_progress = False
+        max_consec_no_progress = 2
+        no_progress_backoffs = (15,)
         progress_cooldown_sec = 8
-        max_total_resumes = 80
+        max_total_resumes = 40
         primary_comeback_cooldown_sec = 60
 
         def _run_candidate(
@@ -225,7 +326,7 @@ class CLIRunner:
             initial_sid: str | None,
             record_session: bool,
         ) -> RunResult | None:
-            nonlocal last_cap_err
+            nonlocal any_progress, last_cap_err, last_rate_limit_err
             same_model_sid: str | None = initial_sid
             consec_no_progress = 0
             total_resumes = 0
@@ -251,8 +352,20 @@ class CLIRunner:
                         on_heartbeat=on_heartbeat,
                         images=images if total_resumes == 0 else None,
                     )
+                except ModelRateLimitError as exc:
+                    # Account/IP 429 or retry-limit exhaustion: stop immediately for this CLI
+                    # to avoid hammering the same provider/account with retry storms.
+                    last_rate_limit_err = exc
+                    any_progress = any_progress or exc.had_progress
+                    rate_limited_clis.add(candidate.cli)
+                    log.warning(
+                        "Upstream rate limit hit on %s/%s (progress=%s); halting same-CLI retries: %s",
+                        candidate.cli, candidate.model, exc.had_progress, exc,
+                    )
+                    return None
                 except ModelCapacityError as exc:
                     last_cap_err = exc
+                    any_progress = any_progress or exc.had_progress
                     if exc.session_id and candidate.cli == "codex":
                         same_model_sid = exc.session_id
                     if exc.had_progress:
@@ -300,6 +413,8 @@ class CLIRunner:
                     raise
 
         for idx, candidate in enumerate(candidates):
+            if candidate.cli in rate_limited_clis:
+                continue
             stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
             res = _run_candidate(
                 idx,
@@ -311,21 +426,28 @@ class CLIRunner:
             if res is not None:
                 return res
 
-            if idx + 1 < len(candidates):
-                nxt = candidates[idx + 1]
+            nxt = next((c for c in candidates[idx + 1 :] if c.cli not in rate_limited_clis), None)
+            if nxt is not None:
+                reason_err = last_rate_limit_err if candidate.cli in rate_limited_clis else last_cap_err
                 log.warning(
                     "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
-                    candidate.cli, candidate.model, last_cap_err, nxt.cli, nxt.model, nxt.effort,
+                    candidate.cli, candidate.model, reason_err, nxt.cli, nxt.model, nxt.effort,
                 )
                 if on_failover is not None:
                     try:
-                        on_failover(candidate, nxt, str(last_cap_err))
+                        on_failover(candidate, nxt, str(reason_err))
                     except Exception:
                         log.exception("on_failover callback failed")
                 continue
 
-        # If all codex candidates hit capacity, cool down once and give the top preferred model one comeback pass
-        if role_cfg.cli == "codex" and len(candidates) > 1:
+        # If all codex candidates hit single-model capacity (NOT 429 rate-limit),
+        # cool down once and give the top preferred model one comeback pass.
+        if (
+            role_cfg.cli == "codex"
+            and role_cfg.cli not in rate_limited_clis
+            and last_cap_err is not None
+            and len(candidates) > 1
+        ):
             primary = candidates[0]
             log.warning(
                 "All %d codex candidates hit capacity; cooling down %ss before one comeback pass on primary %s/%s (%s)",
@@ -355,7 +477,15 @@ class CLIRunner:
             if res is not None:
                 return res
 
+        if last_rate_limit_err is not None:
+            last_rate_limit_err.had_progress = any_progress
+            raise last_rate_limit_err
+
         assert last_cap_err is not None
+        if isinstance(last_cap_err, ModelCapacityError):
+            # A later no-progress retry or fallback must not erase evidence that an
+            # earlier attempt made real progress during this run_structured call.
+            last_cap_err.had_progress = any_progress
         raise last_cap_err
 
     def _run_once(
@@ -412,21 +542,36 @@ class CLIRunner:
                     on_heartbeat=on_heartbeat,
                 )
             elif role_cfg.cli == "codex":
-                raw, data, session_id = self._run_codex(
-                    task_id=task_id,
-                    role_cfg=role_cfg,
-                    prompt=prompt,
-                    schema_file=schema_file,
-                    out_file=out_file,
-                    cwd=cwd,
-                    read_only=read_only,
-                    env=env,
-                    live_log=live_log,
-                    resume_session_id=resume_session_id,
-                    on_session_id=on_session_id,
-                    on_heartbeat=on_heartbeat,
-                    images=images,
-                )
+                if self._resolve_codex_backend() == "app_server":
+                    raw, data, session_id = self._get_codex_app_server().run_turn(
+                        task_id=task_id,
+                        role_cfg=role_cfg,
+                        prompt=prompt,
+                        schema=schema,
+                        cwd=cwd,
+                        read_only=read_only,
+                        live_log=live_log,
+                        resume_session_id=resume_session_id,
+                        on_session_id=on_session_id,
+                        on_heartbeat=on_heartbeat,
+                        images=images,
+                    )
+                else:
+                    raw, data, session_id = self._run_codex(
+                        task_id=task_id,
+                        role_cfg=role_cfg,
+                        prompt=prompt,
+                        schema_file=schema_file,
+                        out_file=out_file,
+                        cwd=cwd,
+                        read_only=read_only,
+                        env=env,
+                        live_log=live_log,
+                        resume_session_id=resume_session_id,
+                        on_session_id=on_session_id,
+                        on_heartbeat=on_heartbeat,
+                        images=images,
+                    )
             elif role_cfg.cli == "claude":
                 raw, data = self._run_claude(
                     task_id=task_id,
@@ -491,12 +636,19 @@ class CLIRunner:
         write_lock = threading.Lock()
         capacity_event = threading.Event()
         capacity_msg_box: list[str] = []
+        rate_limit_event = threading.Event()
+        rate_limit_msg_box: list[str] = []
+        rate_limit_markers = (
+            "429 too many requests",
+            "usage_limit_reached",
+            "exceeded retry limit",
+            "too many requests",
+            "rate_limit_exceeded",
+        )
         capacity_markers = (
             "selected model is at capacity",
             "model_capacity_exhausted",
-            "usage_limit_reached",
-            "429 too many requests",
-            "exceeded retry limit",
+            "overloaded",
         )
         fatal_error_markers = (
             "is not supported when using codex",
@@ -522,18 +674,22 @@ class CLIRunner:
                 for line in stream:
                     sink.append(line)
                     lower = line.lower()
+                    is_rate_limit = any(m in lower for m in rate_limit_markers)
                     is_sse_err = (
                         "event.kind=response.completed" in lower
                         and "error.message=" in lower
                         and not any(f in lower for f in fatal_error_markers)
                     )
-                    is_cap = is_sse_err or any(m in lower for m in capacity_markers)
-                    if is_cap:
+                    is_cap = (not is_rate_limit) and (is_sse_err or any(m in lower for m in capacity_markers))
+                    if is_rate_limit:
+                        rate_limit_msg_box.append(line.strip()[:220])
+                        rate_limit_event.set()
+                    elif is_cap:
                         capacity_msg_box.append(line.strip()[:220])
                         capacity_event.set()
                     else:
                         made_progress = False
-                        # Clear transient capacity flag if the CLI recovered and produced a real turn/tool event
+                        # Clear transient flags if the CLI recovered and produced a real turn/tool event
                         # Ignore the 2-token startup websocket warmup event (output_token_count=0)
                         if "tool_call_received" in line or (
                             "response.completed" in line
@@ -541,6 +697,7 @@ class CLIRunner:
                             and "output_token_count=0" not in line
                         ):
                             capacity_event.clear()
+                            rate_limit_event.clear()
                             made_progress = True
                         label: str | None = None
                         if on_line is not None:
@@ -582,12 +739,29 @@ class CLIRunner:
             deadline = started + timeout_sec
             next_hb = started + heartbeat_sec if heartbeat_sec > 0 else float("inf")
             cap_grace_deadline: float | None = None
+            rate_limit_grace_deadline: float | None = None
             rc: int | None = None
             while True:
                 rc = proc.poll()
                 if rc is not None:
                     break
                 now = time.monotonic()
+                if rate_limit_event.is_set():
+                    if rate_limit_grace_deadline is None:
+                        rate_limit_grace_deadline = now + 3.0
+                    elif now >= rate_limit_grace_deadline:
+                        _kill_pg(proc)
+                        t_out.join(timeout=2)
+                        t_err.join(timeout=2)
+                        hint = rate_limit_msg_box[-1] if rate_limit_msg_box else "429 Too Many Requests"
+                        with write_lock:
+                            had_prog = bool(activity_state["had_progress"])
+                        raise ModelRateLimitError(
+                            f"{argv[0]} 触发上游 429 频率/配额限流（{hint}），已立即止损避免重试雪崩。日志：`{live_log}`",
+                            had_progress=had_prog,
+                        )
+                else:
+                    rate_limit_grace_deadline = None
                 if capacity_event.is_set():
                     if cap_grace_deadline is None:
                         # codex-cli 0.172.0 deadlocks on capacity errors without retrying; abort in 3s so outer cooldown+resume can recover quickly!
@@ -635,6 +809,14 @@ class CLIRunner:
             t_err.join(timeout=5)
             if self.registry.is_cancelled(task_id):
                 raise CancelledError(f"Task {task_id} cancelled")
+            if rc != 0 and rate_limit_event.is_set():
+                hint = rate_limit_msg_box[-1] if rate_limit_msg_box else "429 Too Many Requests"
+                with write_lock:
+                    had_prog = bool(activity_state["had_progress"])
+                raise ModelRateLimitError(
+                    f"{argv[0]} 触发上游 429 频率/配额限流（{hint}），已立即止损避免重试雪崩。日志：`{live_log}`",
+                    had_progress=had_prog,
+                )
             return rc, "".join(stdout_chunks), "".join(stderr_chunks)
         finally:
             self.registry.unregister(task_id, proc)
@@ -795,11 +977,13 @@ class CLIRunner:
                 image_args.extend(["-i", str(img)])
 
         sandbox_mode = "read-only" if read_only else "danger-full-access"
+        tier_args = ["-c", f'service_tier="{role_cfg.service_tier}"'] if role_cfg.service_tier else []
         if resume_session_id:
             argv = [
                 "codex", "exec", "resume",
                 "--ignore-user-config",
-                "-c", 'service_tier="priority"',
+                "--disable", "apps",
+                *tier_args,
                 "-c", f'sandbox_mode="{sandbox_mode}"',
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
@@ -815,7 +999,8 @@ class CLIRunner:
             argv = [
                 "codex", "exec",
                 "--ignore-user-config",
-                "-c", 'service_tier="priority"',
+                "--disable", "apps",
+                *tier_args,
                 "-m", role_cfg.model,
                 "-c", f"model_reasoning_effort={role_cfg.effort}",
                 "-s", sandbox_mode,
@@ -865,7 +1050,7 @@ class CLIRunner:
                 on_line=_on_codex_line,
                 on_heartbeat=on_heartbeat,
             )
-        except ModelCapacityError as exc:
+        except (ModelCapacityError, ModelRateLimitError) as exc:
             if not exc.session_id and captured_sid:
                 exc.session_id = captured_sid[0]
             raise

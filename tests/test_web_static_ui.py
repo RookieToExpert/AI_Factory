@@ -201,6 +201,23 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
         return
 
 
+def test_drawer_tabs_and_logs_layout_contract():
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert ".sheet{height:100dvh}" in css
+    assert ".drawer-header,.drawer-actions,.tabs,.subtabs{flex-shrink:0}" in css
+    assert ".tabs,.subtabs{overflow-x:auto;overflow-y:hidden}" in css
+    assert ".tabs button,.subtabs button{flex:0 0 auto}" in css
+    assert ".sheet>.tabs{padding:0 16px;margin-bottom:0}" in css
+    assert ".drawer-body{flex:1 1 0%;min-height:0;overflow:auto}" in css
+    assert ".logs-panel{display:flex;flex-direction:column;height:100%;min-height:320px}" in css
+    assert ".logs-panel>.toolbar{flex-shrink:0}" in css
+    assert ".logs-panel>.terminal{flex:1 1 0%;min-height:280px;overflow:auto}" in css
+    assert ".terminal,.diff-box{font-family:'IBM Plex Mono'" in css
+    assert "<div class=\"logs-panel\">" in js
+    assert '<div id="log-terminal" class="terminal">' in js
+
+
 def test_markdown_renderer_and_agents_contract():
     js_path = STATIC / "app.js"
     css = (STATIC / "styles.css").read_text(encoding="utf-8")

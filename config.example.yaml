@@ -81,29 +81,30 @@ roles:
   release:
     cli: codex
     model: gpt-6.1-terra
-    effort: low
+    effort: medium
+    description: 独立实测验收与发布工程师：在 PR 隔离 worktree 中根据项目形态自主执行端到端真机实测，通过后交由编排器 SHA 锁定合并与发布
     idle_timeout_sec: 120
     timeout_sec: 600
     heartbeat_sec: 180
     fallback:
       - cli: codex
         model: gpt-6.2-sol
-        effort: low
+        effort: medium
       - cli: codex
         model: gpt-6.1-sol
-        effort: low
+        effort: medium
 
 effort_presets:
   heavy:
     supervisor: xhigh
     dev: high
     audit: high
-    release: low
+    release: high
   fast:
     supervisor: medium
     dev: low
     audit: medium
-    release: low
+    release: medium
 
 pipeline:
   require_plan_approval: true
@@ -111,6 +112,7 @@ pipeline:
   merge_method: squash
   abort_on_empty_diff: true
   abort_on_identical_diff: true
+  codex_backend: exec  # exec | app_server（原生 JSON-RPC 长驻后端，可按需开启）
 
 projects:
   ai_factory:

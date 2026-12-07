@@ -31,6 +31,8 @@ from .git_ops import (
     rebase_worktree_onto_default,
     remove_worktree,
     run_project_tests,
+    snapshot_worktree_head,
+    verify_and_clean_worktree,
 )
 from .prompts import (
     AUDIT_SCHEMA,
@@ -42,7 +44,15 @@ from .prompts import (
     build_plan_prompt,
     build_release_prompt,
 )
-from .runners import CLIRunner, CancelledError, ProcessRegistry, detect_host_capabilities, format_host_capabilities
+from .runners import (
+    CLIRunner,
+    CancelledError,
+    ModelCapacityError,
+    ModelRateLimitError,
+    ProcessRegistry,
+    detect_host_capabilities,
+    format_host_capabilities,
+)
 from .store import ACTIVE_STATES, TERMINAL_STATES, Task, TaskStore
 from .memory import MemoryStore
 
@@ -149,20 +159,25 @@ class Orchestrator:
                     found.append(p)
         return found
 
-    def _next_dev_round(self, task: Task) -> int:
+    def _next_dev_round(self, task: Task, *, persist: bool = True) -> int:
         hist_rounds = sum(
             1 for event in self.store.list_events(task.id, limit=10000)
             if event.get("kind") in {"dev_done", "test_failed"}
         )
         next_round = max(task.dev_round, hist_rounds) + 1
-        self.store.update_task(task.id, dev_round=next_round)
+        if persist:
+            self.store.update_task(task.id, dev_round=next_round)
         return next_round
 
     def _collect_previous_reviews(self, task_id: str) -> list[dict[str, Any]]:
-        """Load audit verdicts from SQLite so review standards survive restarts and pauses."""
+        """Load audit and release acceptance verdicts from SQLite so review standards survive restarts and pauses."""
         reviews: list[dict[str, Any]] = []
         for event in self.store.list_events(task_id):
-            if event.get("stage") != "AUDITING" or event.get("kind") not in {"changes_requested", "approved", "needs_user", "blocked"}:
+            stage = event.get("stage")
+            kind = event.get("kind")
+            is_audit = stage == "AUDITING" and kind in {"changes_requested", "approved", "needs_user", "blocked"}
+            is_release_reject = stage == "RELEASING" and kind == "changes_requested"
+            if not (is_audit or is_release_reject):
                 continue
             try:
                 payload = json.loads(event.get("payload_json") or "")
@@ -631,10 +646,19 @@ class Orchestrator:
                 return task
 
             if stage == "DEVELOPING":
-                round_num = self._next_dev_round(task)
+                # Compute the candidate round without persisting it. A runner capacity
+                # failure, cancellation, or user-blocked result must be retryable as
+                # the same round. Persist only after the model returns a completed
+                # development result below.
+                round_num = self._next_dev_round(task, persist=False)
                 is_conflict_round = bool(merge_conflict_note)
                 task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
                 dev_role = self.cfg.role_with_preset("dev", task.preset)
+                dev_start_attempt = sum(
+                    1
+                    for event in self.store.list_events(task_id, limit=10000)
+                    if event.get("stage") == "DEVELOPING" and event.get("kind") == "needs_user"
+                )
                 start_text = (
                     f"🔀 `{task_id}` 开始解决与最新 `{project.default_branch}` 的合并冲突"
                     f"（第 {round_num} 轮 · `{project.id}` · `{dev_role.model}` / `{dev_role.effort}`, 原分支 `{branch}`）..."
@@ -648,7 +672,12 @@ class Orchestrator:
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=start_text,
-                    dedup_key=f"dev-start-{round_num}-{task.updated_at}",
+                    dedup_key=f"dev-start-{round_num}-{dev_start_attempt}-{task.updated_at}",
+                )
+                original_dev_session = (
+                    task.dev_session_id,
+                    task.dev_session_model,
+                    task.dev_session_at,
                 )
                 try:
                     warm_sid = _eligible_warm_dev_session(task, dev_role)
@@ -719,6 +748,17 @@ class Orchestrator:
                         _save_dev_sid(dev_res.session_id)
                 except CancelledError:
                     return self.store.get_task(task_id)  # type: ignore[return-value]
+                except (ModelCapacityError, ModelRateLimitError) as exc:
+                    if not exc.had_progress:
+                        self.store.update_task(
+                            task_id,
+                            dev_session_id=original_dev_session[0],
+                            dev_session_model=original_dev_session[1],
+                            dev_session_at=original_dev_session[2],
+                        )
+                    prefix = "⚠️ 上游 429 频率/配额限流暂停（本轮未计入开发次数，请稍候再回复 `继续`）：" if isinstance(exc, ModelRateLimitError) else "开发执行异常："
+                    self._pause_for_user(task_id, "DEVELOPING", "dev", f"{prefix}{exc}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
                 except Exception as exc:
                     self._pause_for_user(task_id, "DEVELOPING", "dev", f"开发执行异常：{exc}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -728,6 +768,11 @@ class Orchestrator:
                     q = last_dev_result.get("question") or last_dev_result.get("summary") or "开发遇到阻塞，需要你确认。"
                     self._pause_for_user(task_id, "DEVELOPING", "dev", q)
                     return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                # The development turn has completed and is entering commit/test.
+                # Only now make the round durable so interrupted capacity attempts do
+                # not consume a round number.
+                task = self.store.update_task(task_id, dev_round=round_num)
 
                 # Commit worktree & check Hard Circuit Breaker #3 (empty / identical diff)
                 try:
@@ -1052,6 +1097,13 @@ class Orchestrator:
                             )
 
                     rel_role = self.cfg.role_with_preset("release", task.preset)
+                    release_cwd = wt_path if (wt_path and wt_path.exists()) else (self.cfg.repos_dir / project.id)
+                    release_head_before = snapshot_worktree_head(self.cfg, release_cwd)
+                    if not last_diff_text and wt_path and (wt_path / ".git").exists() and base_sha and task.head_sha:
+                        try:
+                            last_diff_text = get_diff_between(self.cfg, wt_path, base_sha, task.head_sha)
+                        except Exception:
+                            pass
                     try:
                         rel_prompt = build_release_prompt(
                             project=project,
@@ -1061,7 +1113,11 @@ class Orchestrator:
                             pr_url=task.pr_url,
                             test_passed=last_test_passed or (start_stage == "RELEASING"),
                             memory_context=self.memory.compose_for("release", task.project_id),
-                            bot_name=rel_role.display_name, custom_system_prompt=rel_role.system_prompt,
+                            bot_name=rel_role.display_name,
+                            custom_system_prompt=rel_role.system_prompt,
+                            diff_text=last_diff_text,
+                            host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
+                            worktree_path=str(release_cwd),
                         )
                         rel_res = self.runner.run_structured(
                             task_id=task_id,
@@ -1069,17 +1125,104 @@ class Orchestrator:
                             role_cfg=rel_role,
                             prompt=rel_prompt,
                             schema=RELEASE_SCHEMA,
-                            cwd=self.cfg.repos_dir / project.id,
-                            read_only=True,
+                            cwd=release_cwd,
+                            read_only=False,
                             on_failover=self._make_failover_notifier(task, "release", "release"),
+                            on_heartbeat=self._make_heartbeat_notifier(task, "release", "实测验收与发布"),
                         )
+                        dirty_leftovers = verify_and_clean_worktree(self.cfg, release_cwd, release_head_before)
+                        if dirty_leftovers:
+                            log.warning(
+                                "Release acceptance left stray workspace files in %s; cleaned:\n%s",
+                                release_cwd,
+                                dirty_leftovers[:400],
+                            )
                     except CancelledError:
                         return self.store.get_task(task_id)  # type: ignore[return-value]
                     except Exception as exc:
-                        self._pause_for_user(task_id, "RELEASING", "release", f"发布核验异常：{exc}")
+                        self._pause_for_user(task_id, "RELEASING", "release", f"发布实测验收异常：{exc}")
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
-                    if rel_res.data.get("status") != "ok":
+                    rel_status = rel_res.data.get("status")
+                    acceptance_checks = [
+                        str(item).strip()
+                        for item in (rel_res.data.get("acceptance_checks") or [])
+                        if str(item).strip()
+                    ]
+                    if rel_status == "ok" and "acceptance_checks" in rel_res.data and not acceptance_checks:
+                        self._pause_for_user(
+                            task_id,
+                            "RELEASING",
+                            "release",
+                            "🛑 发布前实测验收未提供任何执行证据（`acceptance_checks` 为空），已阻止盲目合并。",
+                        )
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                    if rel_status == "changes_requested":
+                        blocking_issues = [
+                            str(item).strip()
+                            for item in (rel_res.data.get("blocking_issues") or [])
+                            if str(item).strip()
+                        ] or [
+                            str(rel_res.data.get("risk_check") or rel_res.data.get("question") or "发布前实测验收未通过")
+                        ]
+                        issues_md = "\n".join(f"  - {i}" for i in blocking_issues)
+                        acceptance_feedback = {
+                            "status": "changes_requested",
+                            "source": "release_acceptance",
+                            "project_kind": str(rel_res.data.get("project_kind") or ""),
+                            "summary": str(rel_res.data.get("risk_check") or "发布前实测验收未通过"),
+                            "blocking_issues": blocking_issues,
+                            "acceptance_checks": acceptance_checks,
+                            "non_blocking_notes": [],
+                            "question": "",
+                        }
+                        self.store.update_task(
+                            task_id,
+                            last_review_json=json.dumps(acceptance_feedback, ensure_ascii=False),
+                        )
+                        rel_reject_payload = dict(rel_res.data)
+                        rel_reject_payload["_meta"] = {
+                            "cli": rel_res.cli,
+                            "model": rel_res.model,
+                            "effort": rel_res.effort,
+                            "duration_sec": rel_res.duration_sec,
+                        }
+                        self.store.log_event(
+                            task_id,
+                            "RELEASING",
+                            "changes_requested",
+                            acceptance_feedback["summary"],
+                            rel_reject_payload,
+                        )
+                        if task.rework_count >= self.cfg.pipeline.max_rework:
+                            self._pause_for_user(
+                                task_id,
+                                "DEVELOPING",
+                                "release",
+                                f"🛑 发布前实测验收未通过且已达最大返工上限（{self.cfg.pipeline.max_rework} 轮），已阻止合并。\n"
+                                f"PR：{task.pr_url}\n"
+                                f"实测阻塞项：\n{issues_md}",
+                            )
+                            return self.store.get_task(task_id)  # type: ignore[return-value]
+                        new_rework = task.rework_count + 1
+                        self.store.update_task(task_id, rework_count=new_rework)
+                        self._post_notification(
+                            role="release",
+                            parent_message_id=task.root_message_id,
+                            text=(
+                                f"🧪 发布前实测验收未通过（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工 · "
+                                f"`{rel_res.model}` / `{rel_res.effort}`, {rel_res.duration_sec}s）\n"
+                                f"- 阻塞项：\n{issues_md}\n"
+                                "退回开发 Bot 修复。"
+                            ),
+                            dedup_key=f"release-reject-{new_rework}-{(task.head_sha or '')[:8]}",
+                        )
+                        stage = "DEVELOPING"
+                        bounce_to_dev = True
+                        continue
+
+                    if rel_status != "ok":
                         q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
                         self._pause_for_user(task_id, "RELEASING", "release", q)
                         return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -1100,13 +1243,18 @@ class Orchestrator:
                     release_payload = dict(rel_res.data)
                     release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
                     self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
+                    checks_line = (
+                        f"\n- 实测验收：{'；'.join(acceptance_checks[:3])}"
+                        if acceptance_checks
+                        else ""
+                    )
                     self.notifier.post(
                         role="release",
                         parent_message_id=task.root_message_id,
                         text=(
                             f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
                             f"- PR：{task.pr_url}\n"
-                            f"- 说明：{rel_res.data.get('release_note', '')}\n"
+                            f"- 说明：{rel_res.data.get('release_note', '')}{checks_line}\n"
                             f"- 结果：{deploy_summary}"
                         ),
                         dedup_key=f"release-done-{merged_sha[:8]}",
