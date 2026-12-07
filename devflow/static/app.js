@@ -822,8 +822,8 @@ async function refreshDrawer({ silent = false } = {}) {
   const signature = drawerTaskSignature(task);
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
   const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
-  // A poll can supersede the initial detail request before the log terminal mounts.
-  if (state.drawerSub === "logs" && !$("#log-terminal")) silent = false;
+  // A poll can supersede the initial detail request before the log terminal or its stream is ready.
+  if (state.drawerSub === "logs" && (!$("#log-terminal") || !state.sse)) silent = false;
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
@@ -867,7 +867,6 @@ async function refreshDrawer({ silent = false } = {}) {
   });
   if (silent && state.drawerSub === "logs") {
     syncLogFileOptions(task);
-    if (!state.sse && task.log_files?.length) connectLogSSE(task.id);
   } else if (!silent || changed) {
     const body = $("#drawer-body");
     const scrollTop = body?.scrollTop || 0;

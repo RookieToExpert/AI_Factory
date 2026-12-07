@@ -278,11 +278,11 @@ async function show(id) {
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
 
 
-def test_silent_refresh_initializes_logs_while_first_detail_is_pending():
+def test_silent_refresh_initializes_and_reconnects_logs_on_open():
     script = r'''
 const assert = require("node:assert/strict");
 const source = require("fs").readFileSync(process.argv[1], "utf8");
-const state = {drawerTaskId: "B", drawerSub: "logs", drawerRequest: 0, drawerBodyRequest: 0};
+const state = {drawerTaskId: null, drawerSub: "logs", drawerRequest: 0, drawerBodyRequest: 0};
 const body = {innerHTML: ""};
 const nodes = {"#drawer-body": body, "#drawer-actions": {dataset: {}}, "#drawer-meta": {}, "#drawer-title": {}};
 function $(id) {
@@ -291,16 +291,22 @@ function $(id) {
 }
 const $$ = () => [];
 const esc = String, statusBadge = String, fmtTime = String;
-const stopSSE = () => { state.sse = null; };
+nodes["#drawer"] = {};
+nodes["#drawer-backdrop"] = {classList: {add() {}, remove() {}}};
+const openOverlay = () => {}, closeOverlay = () => {};
 const renderDrawerActions = () => {};
 const connections = [];
-class EventSource { constructor(url) { connections.push(url); } }
+class EventSource {
+  constructor(url) { connections.push(url); }
+  close() { this.closed = true; }
+}
 const pending = [];
 const api = () => new Promise(resolve => pending.push(resolve));
-eval(source.slice(source.indexOf("function drawerTaskSignature"), source.indexOf("function renderDrawerActions")));
+eval(source.slice(source.indexOf("function stopSSE"), source.indexOf("async function loadAuthAndChrome")));
+eval(source.slice(source.indexOf("async function openTaskDrawer"), source.indexOf("function renderDrawerActions")));
 eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
 (async () => {
-  const first = refreshDrawer();
+  const first = openTaskDrawer("B", "logs", {syncHash: false});
   const poll = refreshDrawer({silent: true});
   const detail = {id: "B", status: "RUNNING", log_files: ["run.log"]};
   pending[1](detail);
@@ -309,7 +315,22 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
   assert.equal(typeof $("#log-file-sel").onchange, "function");
   pending[0](detail);
   await first;
-  assert.deepEqual(connections, ["/api/tasks/B/logs/stream?"]);
+  const stream = "/api/tasks/B/logs/stream?";
+  assert.deepEqual(connections, [stream]);
+  const original = state.sse;
+  closeDrawer({syncUrl: false});
+  assert.ok(original.closed);
+  assert.ok($("#log-terminal"));
+
+  const reopened = openTaskDrawer("B", "logs", {syncHash: false});
+  const refresh = refreshDrawer({silent: true});
+  pending[3](detail);
+  await refresh;
+  assert.deepEqual(connections, [stream, stream]);
+  pending[2](detail);
+  await reopened;
+  assert.deepEqual(connections, [stream, stream]);
+  assert.ok(!state.sse.closed);
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
