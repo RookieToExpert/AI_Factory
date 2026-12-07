@@ -144,13 +144,17 @@ const esc = (v) => String(v ?? "");
 const fmtTime = () => "now";
 const statusBadge = () => "";
 const openTaskDrawer = async () => {};
-const render = () => {};
+const TAB_TITLES = {};
+const scheduleBoardPoll = () => {};
+eval(source.slice(source.indexOf("let renderLoadingTimer"), source.indexOf("function stopBoardPoll")));
 const $$ = () => [];
 eval(source.slice(source.indexOf("function buildTaskListUrl"), source.indexOf("\nconst initialHash")));
 const document = {activeElement: null};
 const elements = new Map();
 const window = {location: {search: ""}};
 function $(selector) {
+  if (selector === "#content") return current;
+  if (selector === "#page-title") return {};
   const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
   if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
   if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", classList:{toggle(){}}});
@@ -159,17 +163,26 @@ function $(selector) {
 async function api(url) {
   if (url.startsWith("/api/board?")) return {projects: []};
   if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
+  if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
   calls++;
   return responses.shift();
 }
 eval(source.slice(start, end));
-const current = {innerHTML: ""};
+const current = {innerHTML: "", get firstChild() { return this.innerHTML || null; }};
 (async () => {
   responses = [{total: 0, items: []},];
-  await renderTasks(current);
-  if (!$("#tasks-body").innerHTML.includes("task-search") || !$("#tasks-body").innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
+  await render();
+  if (!current.innerHTML.includes("task-search") || !$("#tasks-body").innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
   responses = [{total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
-  state.listPage = 1; await renderTasks(current);
+  const search = $("#task-search");
+  search.value = "unfinished";
+  document.activeElement = search;
+  const shell = current.innerHTML;
+  state.listPage = 1;
+  await applyBoardSnapshot({projects: []});
+  if (current.innerHTML !== shell || $("#tasks-body").innerHTML.includes("task-search") ||
+      $("#task-search") !== search || search.value !== "unfinished" || document.activeElement !== search)
+    throw new Error("poll replaced search field");
   if (!$("#tasks-body").innerHTML.includes("T1") || !$("#tasks-body").innerHTML.includes("page-next")) throw new Error("non-empty list path");
   responses = [{total: 5, items: []}, {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
   state.listPage = 4; await renderTasks(current);
@@ -215,3 +228,51 @@ if (markdown.includes("<script>") || markdown.includes("<strong>literal</strong>
         subprocess.run(["node", "-e", script, str(js_path)], check=True, capture_output=True, text=True)
     except FileNotFoundError:
         pass
+
+
+def test_drawer_refresh_ignores_late_task_and_restores_own_draft():
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+const state = {drawerRequest: 0, drawerDrafts: new Map(), drawerSub: "plan"};
+const nodes = new Map();
+function $(id) {
+  if (!nodes.has(id)) nodes.set(id, {dataset: {}, value: ""});
+  return nodes.get(id);
+}
+const $$ = () => [];
+const esc = String, statusBadge = String, fmtTime = String;
+const stopSSE = () => {}, renderDrawerBody = async () => {};
+const withBusy = (_, action) => action();
+const sent = [];
+const sendTaskAction = (...args) => sent.push(args);
+let respond;
+const api = () => new Promise(resolve => { respond = resolve; });
+eval(source.slice(source.indexOf("function drawerTaskSignature"), source.indexOf("async function sendTaskAction")));
+async function show(id) {
+  state.drawerTaskId = id;
+  const refresh = refreshDrawer();
+  respond({id, status: "NEEDS_USER"});
+  await refresh;
+}
+(async () => {
+  await show("A");
+  $("#act-text").value = "draft A";
+  $("#act-text").oninput();
+  const late = refreshDrawer({silent: true});
+  const resolveA = respond;
+  await show("B");
+  resolveA({id: "A", status: "NEEDS_USER", updated_at: "later"});
+  await late;
+  assert.match($("#drawer-title").innerHTML, /^B /);
+  assert.equal($("#act-text").value, "");
+  $("#act-retry").onclick();
+  $("#act-text").value = "reply B";
+  $("#act-text").oninput();
+  $("#act-reply").onclick();
+  assert.deepEqual(sent, [["B", "retry", "retry"], ["B", "reply", "reply B"]]);
+  await show("A");
+  assert.equal($("#act-text").value, "draft A");
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)

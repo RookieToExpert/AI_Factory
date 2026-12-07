@@ -284,6 +284,9 @@ def test_task_query_and_api_pagination_contract(tmp_path: Path):
         assert code == 200 and payload["total"] == 1 and payload["items"][0]["id"] == done.id and headers["X-Total-Count"] == "1"
         code, payload, _ = _http_json(f"{handle.url}/api/tasks?status=DONE&q=%25&limit=10")
         assert code == 200 and payload == []
+        code, payload, _ = _http_json(f"{handle.url}/api/tasks?paged=1&q=RAYCTL")
+        assert code == 200 and payload["total"] == 2
+        assert {item["id"] for item in payload["items"]} == {active.id, done.id}
         for query in ("limit=0", "limit=201", "offset=-1", "scope=bad"):
             code, _, _ = _http_json(f"{handle.url}/api/tasks?{query}")
             assert code == 400
