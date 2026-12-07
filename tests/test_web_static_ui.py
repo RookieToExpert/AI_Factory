@@ -79,6 +79,11 @@ def test_static_ui_contract_and_contrast():
         assert hook in js
     assert '刷新 同步镜像' not in js
     assert '运行 立即运行' not in js
+    for hook in ("/api/board", "mountTasksShell", "applyBoardSnapshot", "visibilitychange", "refreshDrawer({ silent: true })", "boardInFlight"):
+        assert hook in js
+    poll_start = js.index("async function refreshTasksBoard")
+    poll_end = js.index("async function renderBots", poll_start)
+    assert "await render()" not in js[poll_start:poll_end]
     try:
         subprocess.run(["node", "--check", str(STATIC / "app.js")], check=True, capture_output=True, text=True)
     except FileNotFoundError:
@@ -95,6 +100,8 @@ const start = source.indexOf("function buildTaskListUrl");
 const end = source.indexOf("\nconst initialHash", start);
 eval(source.slice(start, end));
 const cases = [
+  buildTaskListUrl({scope: "active", limit: 200, offset: 200}),
+  buildTaskListUrl({scope: "terminal", limit: 5}),
   buildTaskListUrl({limit: 20, offset: 0}),
   buildTaskListUrl({limit: 20, offset: 20, scope: "terminal", projectId: "demo", q: "fix bug"}),
   buildTaskListUrl({limit: 20, offset: 0, status: "FAILED,CANCELLED", paged: 1})
@@ -130,7 +137,7 @@ const fs = require("fs");
 const source = fs.readFileSync(process.argv[1], "utf8");
 const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
-const state = {viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
+const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
 const localStorage = {setItem(){}};
 const esc = (v) => String(v ?? "");
@@ -139,30 +146,39 @@ const statusBadge = () => "";
 const openTaskDrawer = async () => {};
 const render = () => {};
 const $$ = () => [];
-const buildTaskListUrl = () => "/api/tasks?limit=2&offset=0&paged=1";
+eval(source.slice(source.indexOf("function buildTaskListUrl"), source.indexOf("\nconst initialHash")));
+const document = {activeElement: null};
+const elements = new Map();
 const window = {location: {search: ""}};
 function $(selector) {
-  if (selector.startsWith("#") && !current.innerHTML.includes(`id="${selector.slice(1)}"`)) return null;
-  return {onclick:null, onchange:null, onkeydown:null};
+  const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
+  if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
+  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", classList:{toggle(){}}});
+  return elements.get(selector);
 }
-async function api() { calls += 1; return responses.shift() || {}; }
+async function api(url) {
+  if (url.startsWith("/api/board?")) return {projects: []};
+  if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
+  calls++;
+  return responses.shift();
+}
 eval(source.slice(start, end));
 const current = {innerHTML: ""};
 (async () => {
-  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 0, items: []},];
+  responses = [{total: 0, items: []},];
   await renderTasks(current);
-  if (!current.innerHTML.includes("task-search") || !current.innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
-  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  if (!$("#tasks-body").innerHTML.includes("task-search") || !$("#tasks-body").innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
+  responses = [{total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
   state.listPage = 1; await renderTasks(current);
-  if (!current.innerHTML.includes("T1") || !current.innerHTML.includes("page-next")) throw new Error("non-empty list path");
-  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 5, items: []}, {active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  if (!$("#tasks-body").innerHTML.includes("T1") || !$("#tasks-body").innerHTML.includes("page-next")) throw new Error("non-empty list path");
+  responses = [{total: 5, items: []}, {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
   state.listPage = 4; await renderTasks(current);
-  if (state.listPage !== 3) throw new Error("page clamp path");
+  if (state.listPage !== 3 || !$("#tasks-body").innerHTML.includes("T2")) throw new Error("page clamp path");
   state.viewMode = "kanban"; state.listPage = 1;
-  responses = [{active_tasks:0, counts:{}, project_count:0, schedule_count:0}, [], {total: 0, items: []}, {total: 0, items: []}];
+  responses = [{total: 0, items: []}, {total: 0, items: []}];
   await renderTasks(current);
-  if (!current.innerHTML.includes("kanban")) throw new Error("kanban path");
-  process.stdout.write(String(calls));
+  if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
+  if (calls !== 6) throw new Error("unexpected request count " + calls);
 })();
 '''
     try:

@@ -1,6 +1,6 @@
 const state = {
   tab: localStorage.getItem("devflow-tab") || "tasks",
-  viewMode: ["kanban", "list"].includes(localStorage.getItem("devflow-view")) ? localStorage.getItem("devflow-view") : "kanban",
+  viewMode: localStorage.getItem("devflow-view") === "list" ? "list" : "kanban",
   theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
   statusFilter: "all",
@@ -9,6 +9,7 @@ const state = {
   listPageSize: 20,
   kanbanTerminalLimit: 5,
   kanbanTerminalCollapsed: localStorage.getItem("devflow-kanban-terminal-collapsed") === "1",
+  taskRequest: 0,
   memSub: "global",
   memKey: "",
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
@@ -22,6 +23,15 @@ const state = {
   autoScroll: true,
   selectedLogFile: "",
   agentsMdRaw: false,
+  boardVersion: "",
+  boardTimer: null,
+  boardInFlight: false,
+  boardSeq: 0,
+  boardScopeKey: "",
+  activeTaskCount: 0,
+  drawerSignature: "",
+  drawerEventId: 0,
+  lastBoard: null,
 };
 
 const ICONS = {
@@ -241,6 +251,8 @@ async function api(path, opts = {}) {
     ...opts,
   });
   if (res.status === 401) {
+    state.auth.authenticated = false;
+    stopBoardPoll();
     showLogin();
     throw new Error("需要输入局域网访问令牌登录");
   }
@@ -407,8 +419,56 @@ async function render() {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
   } finally {
     clearTimeout(renderLoadingTimer);
+    if (state.tab === "tasks") scheduleBoardPoll(); else stopBoardPoll();
   }
 }
+
+function stopBoardPoll() {
+  if (state.boardTimer) { clearTimeout(state.boardTimer); state.boardTimer = null; }
+}
+
+function scheduleBoardPoll() {
+  stopBoardPoll();
+  if (state.tab !== "tasks" || document.visibilityState !== "visible" || !state.auth.authenticated) return;
+  const drawerTask = (state.lastBoard?.tasks || []).find((task) => task.id === state.drawerTaskId);
+  const drawerOpen = state.drawerTaskId && !document.querySelector('#drawer.hidden') && (!drawerTask || !["DONE", "FAILED", "CANCELLED"].includes(drawerTask.status));
+  const active = state.activeTaskCount > 0 || drawerOpen;
+  state.boardTimer = setTimeout(() => refreshTasksBoard(true), active ? 2000 : 5000);
+}
+
+async function refreshTasksBoard(silent = false) {
+  if (state.boardInFlight || state.tab !== "tasks" || document.visibilityState !== "visible") return;
+  state.boardInFlight = true;
+  const seq = ++state.boardSeq;
+  try {
+    const scopeKey = state.projectFilter || "*";
+    if (state.boardScopeKey !== scopeKey) { state.boardScopeKey = scopeKey; state.boardVersion = ""; }
+    const scope = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
+    const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
+    if (seq !== state.boardSeq) return;
+    if (!data.unchanged) {
+      await applyBoardSnapshot(data);
+      if (state.drawerTaskId) await refreshDrawer({ silent: true });
+    }
+    const badge = $("#health-badge");
+    if (badge && state.auth.authenticated) { badge.textContent = "服务在线"; badge.className = "badge badge-ok"; }
+  } catch (_err) {
+    const badge = $("#health-badge");
+    if (badge) { badge.textContent = "连接异常"; badge.className = "badge badge-danger"; }
+  } finally {
+    state.boardInFlight = false;
+    scheduleBoardPoll();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshTasksBoard(true); else stopBoardPoll();
+});
+let focusRefreshTimer = null;
+window.addEventListener("focus", () => {
+  clearTimeout(focusRefreshTimer);
+  focusRefreshTimer = setTimeout(() => refreshTasksBoard(true), 100);
+});
 
 async function renderBots(container) {
   const bots = await api("/api/bots");
@@ -466,64 +526,35 @@ function openWorkflowModal() {
 
 /* ==================== TAB 1: TASKS ==================== */
 async function renderTasks(container) {
-  const listUrl = buildTaskListUrl({
-    scope: state.statusFilter === "active" || state.statusFilter === "terminal" ? state.statusFilter : undefined,
-    status: state.statusFilter === "done" ? "DONE" : state.statusFilter === "failed" ? "FAILED,CANCELLED" : undefined,
-    projectId: state.projectFilter,
-    q: state.taskSearch,
-    offset: (state.listPage - 1) * state.listPageSize,
-  });
-  const queryProject = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
-  const requests = state.viewMode === "kanban"
-    ? [api("/api/overview"), api("/api/projects"), api(`/api/tasks?scope=active&paged=1&limit=200${queryProject}`), api(`/api/tasks?scope=terminal&paged=1&limit=${state.kanbanTerminalLimit}${queryProject}`)]
-    : [api("/api/overview"), api("/api/projects"), api(listUrl)];
-  const [overview, projects, taskPayload, terminalPayload] = await Promise.all(requests);
-  if (state.viewMode === "list" && taskPayload.total > 0 && !taskPayload.items.length && state.listPage > 1) {
-    state.listPage = Math.max(1, Math.ceil(taskPayload.total / state.listPageSize));
-    return renderTasks(container);
+  const scopeKey = state.projectFilter || "*";
+  const board = await api(`/api/board?limit=120${state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : ""}`);
+  state.boardScopeKey = scopeKey;
+  state.projects = board.projects || [];
+  mountTasksShell(container);
+  await applyBoardSnapshot(board);
+  if (state.drawerTaskId && !$("#drawer").classList.contains("hidden")) await refreshDrawer({ silent: true });
+
+  const params = new URLSearchParams(window.location.search);
+  const deepTask = params.get("task");
+  if (deepTask && !state.drawerTaskId) {
+    const allowed = ["plan", "logs", "diff", "events"];
+    await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
   }
-  if (state.viewMode === "kanban" && taskPayload && taskPayload.total > (taskPayload.items || []).length) {
-    const pageSize = 200;
-    const pages = [];
-    for (let offset = pageSize; offset < taskPayload.total; offset += pageSize) {
-      pages.push(api(`/api/tasks?scope=active&paged=1&limit=${pageSize}&offset=${offset}${queryProject}`));
-    }
-    const extra = await Promise.all(pages);
-    taskPayload.items = (taskPayload.items || []).concat(...extra.map((page) => page.items || []));
-  }
-  const tasks = state.viewMode === "kanban" ? (taskPayload.items || []) : (taskPayload.items || []);
-  const total = state.viewMode === "kanban" ? (terminalPayload ? terminalPayload.total : tasks.length) : (taskPayload.total || 0);
-  const terminalTasks = state.viewMode === "kanban" ? (terminalPayload.items || []) : [];
-  state.projects = projects;
+}
 
-  const projectOpts = [
-    `<option value="">全部项目</option>`,
-    ...projects.map((p) => `<option value="${esc(p.id)}" ${state.projectFilter === p.id ? "selected" : ""}>${esc(p.label)} (${esc(p.id)})</option>`),
-  ].join("");
+function boardStatsHtml(data) {
+  const counts = data.counts || {};
+  return `<div class="stats-row">
+    <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${data.active_tasks || 0}</div></div>
+    <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(counts.AWAITING_GO || 0) + (counts.NEEDS_USER || 0)}</div></div>
+    <button class="stat-card stat-card-action" id="stat-done"><div class="stat-label">已完成</div><div class="stat-value">${counts.DONE || 0}</div></button>
+    <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${data.project_count || 0}</div></div>
+    <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${data.schedule_count || 0}</div></div>
+  </div>`;
+}
 
-  const statsHtml = `
-    <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${overview.active_tasks || 0}</div></div>
-      <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(overview.counts.AWAITING_GO || 0) + (overview.counts.NEEDS_USER || 0)}</div></div>
-      <button class="stat-card stat-card-action" id="stat-done"><div class="stat-label">已完成</div><div class="stat-value">${overview.counts.DONE || 0}</div></button>
-      <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${overview.project_count || 0}</div></div>
-      <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${overview.schedule_count || 0}</div></div>
-    </div>
-  `;
-
-  const toolbarHtml = `
-    <div class="toolbar">
-      <div class="toolbar-group">
-        <button id="btn-new-task" class="btn btn-primary">+ 新建任务</button>
-        <select id="filter-project" style="width:auto">${projectOpts}</select>
-      </div>
-      <div class="toolbar-group">
-        <button id="view-kanban" class="btn btn-sm ${state.viewMode === "kanban" ? "btn-primary" : ""}">看板</button>
-        <button id="view-list" class="btn btn-sm ${state.viewMode === "list" ? "btn-primary" : ""}">列表</button>
-      </div>
-    </div>
-  `;
-
+function boardTasksHtml(tasks, total, terminalPayload) {
+  const terminalTasks = terminalPayload.items;
   let bodyHtml = "";
   if (state.viewMode === "kanban") {
     const columns = [
@@ -567,24 +598,83 @@ async function renderTasks(container) {
     `;
   }
 
-  container.innerHTML = statsHtml + toolbarHtml + bodyHtml;
+  return bodyHtml;
+}
 
-  $("#filter-project").onchange = (e) => {
-    state.projectFilter = e.target.value;
-    state.listPage = 1;
-    render();
-  };
+function bindTaskCards() {
+  $$(`[data-task-id]`).forEach((el) => {
+    el.onclick = () => openTaskDrawer(el.dataset.taskId);
+    el.onkeydown = (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      openTaskDrawer(el.dataset.taskId, state.drawerSub);
+    };
+  });
+}
+
+function updateBoardProjectOptions(projects) {
+  const select = $("#filter-project");
+  if (!select || document.activeElement === select) return;
+  const signature = projects.map((p) => `${p.id}:${p.label}`).join("|");
+  if (select.dataset.signature === signature) return;
+  select.dataset.signature = signature;
+  select.innerHTML = [`<option value="">全部项目</option>`, ...projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`)].join("");
+  select.value = state.projectFilter;
+}
+
+function mountTasksShell(container) {
+  if ($("#tasks-body") && $("#tasks-toolbar")) return;
+  container.innerHTML = `<div id="tasks-stats"></div><div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto"></select></div><div class="toolbar-group"><button id="view-kanban" class="btn btn-sm">看板</button><button id="view-list" class="btn btn-sm">列表</button></div></div><div id="tasks-body"></div>`;
+  $("#filter-project").onchange = (e) => { state.listPage = 1; state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
+  $("#filter-project").onblur = () => updateBoardProjectOptions(state.projects || []);
+  $("#view-kanban").onclick = () => { state.viewMode = "kanban"; localStorage.setItem("devflow-view", "kanban"); render(); };
+  $("#view-list").onclick = () => { state.viewMode = "list"; localStorage.setItem("devflow-view", "list"); render(); };
+  $("#btn-new-task").onclick = () => openNewTaskModal();
+}
+
+async function applyBoardSnapshot(data) {
+  if (!data || data.unchanged) return;
+  const request = ++state.taskRequest;
+  const projectId = state.projectFilter;
+  const fetchPage = (options) => api(buildTaskListUrl({projectId, ...options}));
+  let page, terminal = {items: [], total: 0};
+  if (state.viewMode === "list") {
+    const filters = {
+      limit: state.listPageSize, scope: ["active", "terminal"].includes(state.statusFilter) ? state.statusFilter : undefined,
+      status: {done: "DONE", failed: "FAILED,CANCELLED"}[state.statusFilter], q: state.taskSearch,
+    };
+    page = await fetchPage({...filters, offset: (state.listPage - 1) * state.listPageSize});
+    if (request !== state.taskRequest) return;
+    const lastPage = Math.max(1, Math.ceil(page.total / state.listPageSize));
+    if (page.total && !page.items.length && state.listPage > lastPage) {
+      state.listPage = lastPage;
+      page = await fetchPage({...filters, offset: (lastPage - 1) * state.listPageSize});
+    }
+  } else {
+    [page, terminal] = await Promise.all([
+      fetchPage({scope: "active", limit: 200}),
+      fetchPage({scope: "terminal", limit: state.kanbanTerminalLimit}),
+    ]);
+    for (let offset = 200; offset < page.total; offset += 200) {
+      const extra = await fetchPage({scope: "active", limit: 200, offset});
+      page.items.push(...extra.items);
+    }
+  }
+  if (request !== state.taskRequest || state.tab !== "tasks") return;
+  state.lastBoard = data;
+  state.activeTaskCount = data.active_tasks || 0;
+  state.boardVersion = data.version || state.boardVersion;
+  state.projects = data.projects || state.projects;
+  const stats = $("#tasks-stats");
+  const body = $("#tasks-body");
+  if (!stats || !body) return;
+  const focusedTaskId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.taskId : "";
+  const kanban = $(".kanban");
+  const columnScroll = $$(".column").map((el) => el.scrollTop);
+  const mainScroll = $("#content").scrollTop;
+  stats.innerHTML = boardStatsHtml(data);
+  body.innerHTML = boardTasksHtml(page.items, page.total, terminal);
   $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
-  $("#view-kanban").onclick = () => {
-    state.viewMode = "kanban";
-    localStorage.setItem("devflow-view", "kanban");
-    render();
-  };
-  $("#view-list").onclick = () => {
-    state.viewMode = "list";
-    localStorage.setItem("devflow-view", "list");
-    render();
-  };
   if (state.viewMode === "kanban") {
     const toggle = $("#toggle-terminal");
     if (toggle) toggle.onclick = () => { state.kanbanTerminalCollapsed = !state.kanbanTerminalCollapsed; localStorage.setItem("devflow-kanban-terminal-collapsed", state.kanbanTerminalCollapsed ? "1" : "0"); render(); };
@@ -601,24 +691,18 @@ async function renderTasks(container) {
     const prev = $("#page-prev");
     if (prev) prev.onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
     const next = $("#page-next");
-    if (next) next.onclick = () => { if (state.listPage < Math.ceil(total / state.listPageSize)) { state.listPage += 1; render(); } };
+    if (next) next.onclick = () => { if (state.listPage < Math.ceil(page.total / state.listPageSize)) { state.listPage += 1; render(); } };
   }
-  $("#btn-new-task").onclick = () => openNewTaskModal();
-  $$(`[data-task-id]`).forEach((el) => {
-    el.onclick = () => openTaskDrawer(el.dataset.taskId);
-    el.onkeydown = (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openTaskDrawer(el.dataset.taskId, state.drawerSub);
-      }
-    };
-  });
-  const params = new URLSearchParams(window.location.search);
-  const deepTask = params.get("task");
-  if (deepTask && !state.drawerTaskId) {
-    const allowed = ["plan", "logs", "diff", "events"];
-    await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
-  }
+
+  updateBoardProjectOptions(data.projects || []);
+  $("#view-kanban").classList.toggle("btn-primary", state.viewMode === "kanban");
+  $("#view-list").classList.toggle("btn-primary", state.viewMode === "list");
+  bindTaskCards();
+  const nextKanban = $(".kanban");
+  if (kanban && nextKanban) nextKanban.scrollLeft = kanban.scrollLeft;
+  $$(".column").forEach((el, index) => { el.scrollTop = columnScroll[index] || 0; });
+  $("#content").scrollTop = mainScroll;
+  if (focusedTaskId) { const next = $$(`[data-task-id]`).find((el) => el.dataset.taskId === focusedTaskId); if (next) next.focus(); }
 }
 
 function openNewTaskModal() {
@@ -656,7 +740,7 @@ function openNewTaskModal() {
           });
           closeModal();
           toast("已提交任务，Supervisor 正在生成方案…");
-          setTimeout(render, 600);
+          setTimeout(() => state.tab === "tasks" ? refreshTasksBoard(true) : render(), 600);
         } catch (err) {
           toast("提交失败：" + err.message, "error");
         }
@@ -694,14 +778,39 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   }
 }
 
-async function refreshDrawer() {
+function drawerTaskSignature(task) {
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id].map((v) => String(v ?? "")).join("|");
+}
+
+function syncLogFileOptions(task) {
+  const select = $("#log-file-sel");
+  if (!select) return;
+  const selected = state.selectedLogFile;
+  const files = (task.log_files || []).slice().reverse();
+  select.innerHTML = [`<option value="">自动追踪最新日志</option>`, ...files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`)].join("");
+  select.value = files.includes(selected) ? selected : "";
+}
+
+async function refreshDrawer({ silent = false } = {}) {
   if (!state.drawerTaskId) return;
-  stopSSE();
+  if (!silent) stopSSE();
   const task = await api(`/api/tasks/${encodeURIComponent(state.drawerTaskId)}`);
+  const signature = drawerTaskSignature(task);
+  const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
+  const changed = signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
+  if (silent && !changed) return;
+  state.drawerSignature = signature;
+  state.drawerEventId = latestEventId;
   $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
-  renderDrawerActions(task);
+  const actionSignature = `${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
+  if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
+    const draft = $("#act-text")?.value || "";
+    renderDrawerActions(task);
+    $("#drawer-actions").dataset.signature = actionSignature;
+    if (draft && $("#act-text")) $("#act-text").value = draft;
+  }
   $$("#drawer-tabs button").forEach((b) => {
     const selected = b.dataset.sub === state.drawerSub;
     b.classList.toggle("active", selected);
@@ -722,7 +831,15 @@ async function refreshDrawer() {
       next.click();
     };
   });
-  await renderDrawerBody(task);
+  if (silent && state.drawerSub === "logs") {
+    syncLogFileOptions(task);
+    if (!state.sse && task.log_files?.length) connectLogSSE(task.id);
+  } else if (!silent || changed) {
+    const body = $("#drawer-body");
+    const scrollTop = body?.scrollTop || 0;
+    await renderDrawerBody(task);
+    if (body) body.scrollTop = scrollTop;
+  }
 }
 
 function renderDrawerActions(task) {
@@ -783,8 +900,8 @@ async function sendTaskAction(taskId, action, text) {
     });
     toast(`已发送操作：${action}`);
     setTimeout(() => {
-      refreshDrawer();
-      render();
+      refreshDrawer({ silent: true });
+      if (state.tab === "tasks") refreshTasksBoard(true); else render();
     }, 600);
   } catch (err) {
     toast("操作失败：" + err.message);
@@ -1449,6 +1566,7 @@ async function renderModels(container) {
 function bindGlobalEvents() {
   $$("#nav button").forEach((btn) => {
     btn.onclick = () => {
+      if (state.tab !== btn.dataset.tab) stopBoardPoll();
       state.tab = btn.dataset.tab;
       localStorage.setItem("devflow-tab", state.tab);
       setHash(state.tab);
@@ -1464,6 +1582,8 @@ function bindGlobalEvents() {
   $("#btn-logout").onclick = () => withBusy($("#btn-logout"), async () => {
     try {
       await api("/api/auth/logout", { method: "POST" });
+      state.auth.authenticated = false;
+      stopBoardPoll();
       showLogin();
     } catch (err) {
       toast("退出失败：" + err.message, "error");

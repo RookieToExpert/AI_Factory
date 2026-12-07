@@ -284,12 +284,29 @@ Blocking Issues：
 {last_test_output[-4000:]}
 ```
 """
-    conflict_block = ""
     if merge_conflict_note:
-        conflict_block = f"""
+        return f"""你是开发工程师（{bot_name or 'dev'}），正在 `{project.id}` ({project.stack}) 的既有任务分支 Worktree 中**专门解决合并冲突**。
+{custom_system_prompt}
 
-## 合并队列冲突自动修复任务（第 {attempt} 轮，必须先合入最新主干并保留双方功能）
+## 本轮唯一目标：解决与最新 `{project.default_branch}` 的合并冲突
+当前分支原有功能已经开发完毕，**切勿推倒重写原功能，也不要做与冲突无关的重构**。
+
+### 冲突详情与操作要求
 {merge_conflict_note[-4000:]}
+
+## 原任务架构方案（仅作保留本任务意图的参考）
+```json
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+```
+{notes_block}{rework_block}{test_feedback}{memory_block}
+
+## 冲突解决与验证要求
+1. 先运行 `git status` 检查当前工作区，再合入最新 `origin/{project.default_branch}` 并逐一解决所有冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`），**完整保留主干最新改动与本分支功能**。
+2. 解决冲突并完成本地提交后，在当前目录运行全量项目测试命令验证：
+   {json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)}
+3. **禁止越权外部动作**：**不要**执行 `git push`、`gh pr create/merge` 或远端部署。你只需把解完冲突并测通的代码留在当前工作区即可。
+4. 如果存在无法自动取舍的业务语义冲突，返回 `status: "needs_user"` 并在 `question` 中给出明确选项让用户定夺。
+5. 完成后返回严格 JSON，`summary` 用中文简述解决了哪些文件的冲突、如何保留双方改动。`question` 在 `status == "ok"` 时填 `""`。
 """
     return f"""你是开发工程师（{bot_name or 'dev'}），正在独立的 Git Worktree 中完成 `{project.id}` ({project.stack}) 的开发任务。
 {custom_system_prompt}
@@ -298,7 +315,7 @@ Blocking Issues：
 ```json
 {json.dumps(plan, ensure_ascii=False, indent=2)}
 ```
-{notes_block}{attach_block}{conflict_block}{rework_block}{test_feedback}{memory_block}
+{notes_block}{attach_block}{rework_block}{test_feedback}{memory_block}
 
 ## 开发与验证要求
 1. 严格按照 Plan 在当前工作目录修改代码并补充必要单测；不要做 Plan 之外的无关重构。**先运行 `git status` / `git diff`**：如果工作区已有上一轮因上游满载中断留下的部分改动，请核对后直接在其基础上继续补全和跑测试，不要推倒重写。
