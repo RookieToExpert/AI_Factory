@@ -817,6 +817,8 @@ async function refreshDrawer({ silent = false } = {}) {
   if (!silent) {
     state.drawerRenderRequest = request;
     state.drawerPendingPolls = new Set();
+    // The first successful response must render the selected tab for this opening.
+    state.drawerSignature = null;
   }
   const polls = state.drawerPendingPolls;
   const current = () => request >= state.drawerRenderRequest && taskId === state.drawerTaskId;
