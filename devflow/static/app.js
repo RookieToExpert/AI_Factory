@@ -30,6 +30,7 @@ const state = {
   boardScopeKey: "",
   activeTaskCount: 0,
   drawerRequest: 0,
+  drawerRenderRequest: 0,
   drawerBodyRequest: 0,
   drawerDrafts: new Map(),
   drawerSignature: "",
@@ -810,7 +811,10 @@ async function refreshDrawer({ silent = false } = {}) {
   if (!silent) stopSSE();
   const taskId = state.drawerTaskId;
   const request = ++state.drawerRequest;
-  const current = () => request === state.drawerRequest && taskId === state.drawerTaskId;
+  // Opening a drawer invalidates older requests immediately. A poll only
+  // supersedes an in-flight load once it has detail available to render.
+  if (!silent) state.drawerRenderRequest = request;
+  const current = () => request >= state.drawerRenderRequest && taskId === state.drawerTaskId;
   let task;
   try {
     task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
@@ -819,6 +823,7 @@ async function refreshDrawer({ silent = false } = {}) {
     return;
   }
   if (!current()) return;
+  state.drawerRenderRequest = request;
   const signature = drawerTaskSignature(task);
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
   const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;

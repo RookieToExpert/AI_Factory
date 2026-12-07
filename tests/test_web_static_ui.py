@@ -301,7 +301,7 @@ class EventSource {
   close() { this.closed = true; }
 }
 const pending = [];
-const api = () => new Promise(resolve => pending.push(resolve));
+const api = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
 eval(source.slice(source.indexOf("function stopSSE"), source.indexOf("async function loadAuthAndChrome")));
 eval(source.slice(source.indexOf("async function openTaskDrawer"), source.indexOf("function renderDrawerActions")));
 eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
@@ -309,11 +309,11 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
   const first = openTaskDrawer("B", "logs", {syncHash: false});
   const poll = refreshDrawer({silent: true});
   const detail = {id: "B", status: "RUNNING", log_files: ["run.log"]};
-  pending[1](detail);
+  pending[1].resolve(detail);
   await poll;
   assert.ok($("#log-terminal"));
   assert.equal(typeof $("#log-file-sel").onchange, "function");
-  pending[0](detail);
+  pending[0].resolve(detail);
   await first;
   const stream = "/api/tasks/B/logs/stream?";
   assert.deepEqual(connections, [stream]);
@@ -324,12 +324,22 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
 
   const reopened = openTaskDrawer("B", "logs", {syncHash: false});
   const refresh = refreshDrawer({silent: true});
-  pending[3](detail);
+  pending[3].resolve(detail);
   await refresh;
   assert.deepEqual(connections, [stream, stream]);
-  pending[2](detail);
+  pending[2].resolve(detail);
   await reopened;
   assert.deepEqual(connections, [stream, stream]);
+  assert.ok(!state.sse.closed);
+
+  closeDrawer({syncUrl: false});
+  const opening = openTaskDrawer("B", "logs", {syncHash: false});
+  const failedPoll = refreshDrawer({silent: true});
+  pending[5].reject(new Error("network interrupted"));
+  await assert.rejects(failedPoll, /network interrupted/);
+  pending[4].resolve(detail);
+  await opening;
+  assert.deepEqual(connections, [stream, stream, stream]);
   assert.ok(!state.sse.closed);
 })();
 '''
