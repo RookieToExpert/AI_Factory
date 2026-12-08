@@ -991,13 +991,11 @@ class CLIRunner:
         sandbox_mode = "read-only" if read_only else "danger-full-access"
         config_args = ["-c", f'service_tier="{role_cfg.service_tier}"'] if role_cfg.service_tier else []
         if artifact_dir is not None:
-            sandbox_mode = "workspace-write"
+            # Keep danger-full-access so live release acceptance can bind 127.0.0.1 and launch
+            # headless Chrome on macOS while isolating temporary files into artifact_dir.
             config_args.extend([
                 "-c", 'approval_policy="never"',
                 "-c", f"shell_environment_policy.set.TMPDIR={json.dumps(str(artifact_dir))}",
-                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(artifact_dir)])}",
             ])
         if resume_session_id:
             argv = [

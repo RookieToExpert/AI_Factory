@@ -562,13 +562,6 @@ class CodexAppServerBackend:
             {"type": "readOnly"} if read_only else {"type": "dangerFullAccess"}
         )
 
-        if artifact_dir is not None:
-            sandbox_mode = "workspace-write"
-            sandbox_policy = {
-                "type": "workspaceWrite", "writableRoots": [str(cwd), str(artifact_dir)],
-                "excludeSlashTmp": True, "excludeTmpdirEnvVar": True, "networkAccess": False,
-            }
-
         # 1. Start or resume thread (per-thread model & cwd isolation!)
         thread_params: dict[str, Any] = {
             "model": role_cfg.model,
@@ -577,10 +570,10 @@ class CodexAppServerBackend:
             "sandbox": sandbox_mode,
         }
         if artifact_dir is not None:
+            # Release live acceptance needs local loopback bind + headless Chrome (blocked by
+            # macOS Seatbelt workspace-write), while source integrity is enforced deterministically
+            # by verify_release_checkout / verify_and_clean_worktree.
             thread_params["config"] = {
-                "sandbox_workspace_write.writable_roots": [str(artifact_dir)],
-                "sandbox_workspace_write.exclude_slash_tmp": True,
-                "sandbox_workspace_write.exclude_tmpdir_env_var": True,
                 "shell_environment_policy.set.TMPDIR": str(artifact_dir),
             }
         if role_cfg.service_tier:

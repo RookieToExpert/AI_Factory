@@ -374,13 +374,11 @@ def test_app_server_auto_restarts_after_crash_and_cli_runner_routes_by_config(tm
 
         def exec_release(**kwargs):
             argv = kwargs["argv"]
-            assert argv[argv.index("-s") + 1] == "workspace-write"
+            assert argv[argv.index("-s") + 1] == "danger-full-access"
             assert argv[argv.index("-C") + 1] == str(tmp_path)
-            assert "sandbox_workspace_write.exclude_slash_tmp=true" in argv
-            assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in argv
-            roots = next(arg.split("=", 1)[1] for arg in argv
-                         if arg.startswith("sandbox_workspace_write.writable_roots="))
-            artifact, = json.loads(roots)
+            tmpdir_arg = next(arg.split("=", 1)[1] for arg in argv
+                              if arg.startswith("shell_environment_policy.set.TMPDIR="))
+            artifact = json.loads(tmpdir_arg)
             assert Path(artifact).is_dir() and artifact in argv[-1]
             return 0, '{"status":"ok"}', ""
 
@@ -391,10 +389,7 @@ def test_app_server_auto_restarts_after_crash_and_cli_runner_routes_by_config(tm
         monkeypatch.setenv("DEVFLOW_CODEX_BACKEND", "app_server")
         assert runner._resolve_codex_backend() == "app_server"
         policy = runner.run_structured(**release).data["policy"]
-        workspace, artifacts = policy["writableRoots"]
-        assert workspace == str(tmp_path) and Path(artifacts).name == "artifacts"
-        assert policy["type"] == "workspaceWrite"
-        assert policy["excludeSlashTmp"] and policy["excludeTmpdirEnvVar"]
+        assert policy["type"] == "dangerFullAccess"
         res = runner.run_structured(
             task_id="T-ROUTE",
             stage="dev-r1",
