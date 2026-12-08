@@ -70,6 +70,14 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-body{flex:1;min-width:0;overflow-wrap:anywhere}" in css
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
+    collapsed = ".kanban.is-terminal-collapsed"
+    terminal = collapsed + " .terminal-column"
+    assert 'class="column-title"' in js
+    assert terminal + " .column-title{writing-mode:vertical-rl" in css
+    headers = re.findall(re.escape(terminal + " .column-header") + r"\{([^}]*)}", css)
+    assert headers and all("writing-mode:vertical-rl" not in header for header in headers)
+    for minimum in (190, 240):
+        assert collapsed + f"{{grid-template-columns:repeat(4,minmax({minimum}px,1fr)) 48px}}" in css
     for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
         assert token in css + js
     for hook in (
@@ -194,7 +202,14 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   responses = [{total: 0, items: []}, {total: 0, items: []}];
   await renderTasks(current);
   if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
-  if (calls !== 6) throw new Error("unexpected request count " + calls);
+  if (!$("#tasks-body").innerHTML.includes('aria-expanded="true">折叠</button>')) throw new Error("expanded toggle");
+  state.kanbanTerminalCollapsed = true;
+  responses = [{total: 0, items: []}, {total: 0, items: []}];
+  await renderTasks(current);
+  for (const token of ['is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
+    if (!$("#tasks-body").innerHTML.includes(token)) throw new Error("missing " + token);
+  }
+  if (calls !== 8) throw new Error("unexpected request count " + calls);
 })();
 '''
     try:
