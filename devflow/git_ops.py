@@ -451,18 +451,33 @@ def snapshot_worktree_head(cfg: AppConfig, wt_path: Path) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def verify_and_clean_worktree(cfg: AppConfig, wt_path: Path, expected_head_sha: str | None) -> str:
-    """Ensure read-only acceptance left HEAD untouched and clean any stray workspace artifacts."""
-    if not expected_head_sha or not wt_path.exists() or not (wt_path / ".git").exists():
-        return ""
+def verify_and_clean_worktree(
+    cfg: AppConfig, wt_path: Path, expected_head_sha: str | None,
+    task_id: str | None = None, project_id: str | None = None,
+) -> str:
+    """Validate the locked checkout before removing untracked acceptance artifacts."""
+    verify_release_checkout(cfg, wt_path, expected_head_sha, task_id, project_id)
     env = build_subprocess_env(cfg)
-    head_now = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
-    if head_now != expected_head_sha:
-        raise RuntimeError(
-            f"发布验收阶段意外改动了分支提交（预期 `{expected_head_sha[:8]}`，实际 `{head_now[:8]}`），已阻止合并。"
-        )
-    status_out = _run(["git", "status", "--porcelain"], cwd=wt_path, env=env, timeout=30).stdout.strip()
-    if status_out:
-        _run(["git", "checkout", "--", "."], cwd=wt_path, env=env, timeout=30, check=False)
-        _run(["git", "clean", "-fd"], cwd=wt_path, env=env, timeout=30, check=False)
-    return status_out
+    status = _run(["git", "status", "--porcelain"], cwd=wt_path, env=env, timeout=30).stdout
+    if status:
+        _run(["git", "clean", "-fd"], cwd=wt_path, env=env, timeout=30)
+    return status
+
+
+def verify_release_checkout(
+    cfg: AppConfig, wt_path: Path, expected_head_sha: str | None,
+    task_id: str | None = None, project_id: str | None = None,
+) -> None:
+    if task_id is not None:
+        expected_path = cfg.worktrees_dir.resolve() / f"{task_id}-{project_id}"
+        if wt_path is None or wt_path.resolve() != expected_path:
+            raise RuntimeError("验收目录与当前任务的隔离 worktree 不一致")
+    actual = snapshot_worktree_head(cfg, wt_path)
+    if not actual or actual != expected_head_sha:
+        raise RuntimeError(f"验收 checkout HEAD {actual} 与待合并 SHA {expected_head_sha} 不一致")
+    tracked = _run(
+        ["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"],
+        cwd=wt_path, env=build_subprocess_env(cfg), timeout=30,
+    ).stdout
+    if tracked:
+        raise RuntimeError(f"发布验收发现已跟踪文件变更，已阻止合并：{tracked[:400]}")

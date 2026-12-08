@@ -40,6 +40,8 @@ def test_done_task_reopens_in_same_thread_and_ignores_trivial_acks(tmp_path: Pat
         patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(11, "https://github.com/x/y/pull/11")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged1"),
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
         patch("devflow.pipeline.remove_worktree"),

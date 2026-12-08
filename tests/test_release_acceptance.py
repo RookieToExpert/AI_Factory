@@ -119,6 +119,8 @@ def test_release_acceptance_runs_in_worktree_and_bounces_changes_requested_back_
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(21, "https://github.com/x/y/pull/21")),
         patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head1", "base1")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged2") as mock_merge,
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
         patch("devflow.pipeline.remove_worktree"),
@@ -151,18 +153,25 @@ def test_release_acceptance_runs_in_worktree_and_bounces_changes_requested_back_
     assert any("实测验收：构建到 /tmp 并执行 `rayctl status` 退出码 0" in p["text"] for p in notifier.posts)
 
 
-def test_release_acceptance_blocks_empty_evidence_and_respects_max_rework(tmp_path: Path):
+@pytest.mark.parametrize("failure", ["empty_evidence", "wrong_head", "modified_source"])
+def test_release_blocks_unverified_acceptance(tmp_path: Path, failure):
     cfg = _make_cfg(tmp_path)
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
-    runner = ScriptedRunner([
+    class AcceptanceRunner(ScriptedRunner):
+        def run_structured(self, **kwargs):
+            if kwargs["stage"] == "release" and failure == "modified_source":
+                (kwargs["cwd"] / "app.txt").write_text("edited during acceptance")
+            return super().run_structured(**kwargs)
+
+    runner = AcceptanceRunner([
         _ok_plan(),
         {"status": "ok", "summary": "r1", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
         {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
         {
             "status": "ok",
             "project_kind": "web_app",
-            "acceptance_checks": [],
+            "acceptance_checks": [] if failure == "empty_evidence" else ["completed"],
             "blocking_issues": [],
             "release_note": "看起来没问题",
             "risk_check": "ok",
@@ -170,26 +179,37 @@ def test_release_acceptance_blocks_empty_evidence_and_respects_max_rework(tmp_pa
         },
     ])
     orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
-    wt = tmp_path / "wt-empty-ev"
-    wt.mkdir()
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("ev1", "rayctl ui fix"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="ev1", parent_id=None)
+    wt = cfg.worktrees_dir / f"{task.id}-{task.project_id}"
+    wt.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
+    (wt / "app.txt").write_text("original")
+    subprocess.run(["git", "add", "."], cwd=wt, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "-qm", "initial"], cwd=wt, check=True)
+    locked_sha = "0" * 40 if failure == "wrong_head" else snapshot_worktree_head(cfg, wt)
 
     with (
         patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
         patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/t-ev", "base1")),
-        patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=(locked_sha, "diff1", "hash1")),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(22, "https://github.com/x/y/pull/22")),
         patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head1", "base1")),
         patch("devflow.pipeline.merge_pr_locked") as mock_merge,
     ):
-        orch.handle_incoming(_msg("ev1", "rayctl ui fix"))
         orch.handle_incoming(_msg("ev2", "go", root_id="ev1"))
 
     task = store.find_by_thread_or_root(thread_id=None, root_id="ev1", parent_id=None)
     assert task is not None
     assert task.status == "NEEDS_USER"
     assert task.paused_stage == "RELEASING"
-    assert "acceptance_checks" in (task.last_question or "")
+    reason = {"empty_evidence": "acceptance_checks", "wrong_head": "待合并 SHA",
+              "modified_source": "已跟踪文件变更"}[failure]
+    assert reason in (task.last_question or "")
+    assert any(call["stage"] == "release" for call in runner.calls) == (failure != "wrong_head")
     mock_merge.assert_not_called()
 
 
@@ -223,6 +243,8 @@ def test_release_acceptance_rejection_pauses_at_max_rework(tmp_path: Path):
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(23, "https://github.com/x/y/pull/23")),
         patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head1", "base1")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked") as mock_merge,
     ):
         orch.handle_incoming(_msg("mrw1", "rayctl fix drawer"))
@@ -257,8 +279,14 @@ def test_verify_and_clean_worktree_cleans_stray_files_and_blocks_head_mutation(t
     # Simulate accidental dirty edits / stray artifacts during acceptance -> auto-cleaned
     (repo / "app.txt").write_text("dirty\n", encoding="utf-8")
     (repo / "stray.tmp").write_text("junk\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="已跟踪文件变更"):
+        verify_and_clean_worktree(cfg, repo, head_before)
+    subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True)
+    with pytest.raises(RuntimeError, match="已跟踪文件变更"):
+        verify_and_clean_worktree(cfg, repo, head_before)
+    subprocess.run(["git", "restore", "--staged", "--worktree", "app.txt"], cwd=repo, check=True)
     dirty = verify_and_clean_worktree(cfg, repo, head_before)
-    assert "app.txt" in dirty and "stray.tmp" in dirty
+    assert "stray.tmp" in dirty
     assert (repo / "app.txt").read_text(encoding="utf-8") == "v1\n"
     assert not (repo / "stray.tmp").exists()
 
@@ -266,5 +294,5 @@ def test_verify_and_clean_worktree_cleans_stray_files_and_blocks_head_mutation(t
     (repo / "app.txt").write_text("v2\n", encoding="utf-8")
     subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "unauthorized"], cwd=repo, check=True, capture_output=True)
-    with pytest.raises(RuntimeError, match="意外改动了分支提交"):
+    with pytest.raises(RuntimeError, match="待合并 SHA"):
         verify_and_clean_worktree(cfg, repo, head_before)

@@ -1,8 +1,15 @@
 const state = {
   tab: localStorage.getItem("devflow-tab") || "tasks",
-  viewMode: localStorage.getItem("devflow-view") || "kanban",
+  viewMode: localStorage.getItem("devflow-view") === "list" ? "list" : "kanban",
   theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
+  statusFilter: "all",
+  taskSearch: "",
+  listPage: 1,
+  listPageSize: 20,
+  kanbanTerminalLimit: 5,
+  kanbanTerminalCollapsed: localStorage.getItem("devflow-kanban-terminal-collapsed") === "1",
+  taskRequest: 0,
   memSub: "global",
   memKey: "",
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
@@ -22,6 +29,11 @@ const state = {
   boardSeq: 0,
   boardScopeKey: "",
   activeTaskCount: 0,
+  drawerRequest: 0,
+  drawerRenderRequest: 0,
+  drawerPendingPolls: new Set(),
+  drawerBodyRequest: 0,
+  drawerDrafts: new Map(),
   drawerSignature: "",
   drawerEventId: 0,
   lastBoard: null,
@@ -54,9 +66,24 @@ function parseHash(value = window.location.hash) {
   return { tab: parts[0] || "tasks" };
 }
 function setHash(route) { window.location.hash = `/${String(route).replace(/^\//, "")}`; }
+function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset), paged: String(paged) });
+  if (scope) params.set("scope", scope);
+  if (status || statuses) params.set("status", status || statuses);
+  if (projectId) params.set("project_id", projectId);
+  if (q || query) params.set("q", q || query);
+  return `/api/tasks?${params}`;
+}
 const initialHash = parseHash();
 if (initialHash.tab) state.tab = initialHash.tab;
 if (initialHash.taskId && /^[A-Za-z0-9_.-]+$/.test(initialHash.taskId)) { state.drawerTaskId = initialHash.taskId; state.drawerSub = initialHash.sub; }
+const initialQuery = new URLSearchParams(window.location.search);
+const queryTaskId = initialQuery.get("task");
+if (!state.drawerTaskId && queryTaskId && /^[A-Za-z0-9_.-]+$/.test(queryTaskId)) {
+  state.drawerTaskId = queryTaskId;
+  state.drawerSub = initialQuery.get("sub") || "plan";
+  state.tab = "tasks";
+}
 
 const TAB_TITLES = {
   tasks: "任务看板",
@@ -242,7 +269,9 @@ async function api(path, opts = {}) {
     data = { error: text };
   }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -382,7 +411,7 @@ async function render() {
   const content = $("#content");
   clearTimeout(renderLoadingTimer);
   content.innerHTML = "";
-  renderLoadingTimer = setTimeout(() => { content.innerHTML = '<div class="card skeleton" aria-label="加载中"></div>'; }, 200);
+  renderLoadingTimer = setTimeout(() => { if (!content.firstChild) content.innerHTML = '<div class="card skeleton" aria-label="加载中"></div>'; }, 200);
   try {
     if (state.tab === "tasks") await renderTasks(content);
     else if (state.tab === "projects") await renderProjects(content);
@@ -420,10 +449,12 @@ async function refreshTasksBoard(silent = false) {
     const scopeKey = state.projectFilter || "*";
     if (state.boardScopeKey !== scopeKey) { state.boardScopeKey = scopeKey; state.boardVersion = ""; }
     const scope = state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : "";
+    if (!$("#tasks-body")) state.boardVersion = "";
     const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
-    if (seq !== state.boardSeq) return;
+    if (seq !== state.boardSeq || state.tab !== "tasks" || scopeKey !== (state.projectFilter || "*")) return;
     if (!data.unchanged) {
-      applyBoardSnapshot(data);
+      mountTasksShell($("#content"));
+      await applyBoardSnapshot(data);
       if (state.drawerTaskId) await refreshDrawer({ silent: true });
     }
     const badge = $("#health-badge");
@@ -507,8 +538,9 @@ async function renderTasks(container) {
   state.boardScopeKey = scopeKey;
   state.projects = board.projects || [];
   mountTasksShell(container);
-  applyBoardSnapshot(board);
+  await applyBoardSnapshot(board);
   if (state.drawerTaskId && !$("#drawer").classList.contains("hidden")) await refreshDrawer({ silent: true });
+
   const params = new URLSearchParams(window.location.search);
   const deepTask = params.get("task");
   if (deepTask && !state.drawerTaskId) {
@@ -522,39 +554,58 @@ function boardStatsHtml(data) {
   return `<div class="stats-row">
     <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${data.active_tasks || 0}</div></div>
     <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(counts.AWAITING_GO || 0) + (counts.NEEDS_USER || 0)}</div></div>
-    <div class="stat-card"><div class="stat-label">已完成</div><div class="stat-value">${counts.DONE || 0}</div></div>
+    <button class="stat-card stat-card-action" id="stat-done"><div class="stat-label">已完成</div><div class="stat-value">${counts.DONE || 0}</div></button>
     <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${data.project_count || 0}</div></div>
     <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${data.schedule_count || 0}</div></div>
   </div>`;
 }
 
-// Pagination compatibility: data-status-filter, page-next, kanbanTerminalLimit, kanbanTerminalCollapsed
-function boardTasksHtml(tasks) {
-  if (state.viewMode === "list") {
-    const rows = tasks.map((t) => `<tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-      <td><strong>${esc(t.id)}</strong></td><td>${statusBadge(t.status)}</td><td>${esc(t.project_id || "-")}</td>
-      <td>${esc(String(t.request_text || "").slice(0, 80))}</td>
-      <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
-      <td class="muted small">${esc(fmtTime(t.updated_at))}</td></tr>`).join("");
-    return `<table><thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead><tbody>${rows}</tbody></table>`;
+function boardTasksHtml(tasks, total, terminalPayload) {
+  const terminalTasks = terminalPayload.items;
+  let bodyHtml = "";
+  if (state.viewMode === "kanban") {
+    const columns = [
+      { title: "规划中", statuses: ["PLANNING"] },
+      { title: "待确认 Plan", statuses: ["AWAITING_GO"] },
+      { title: "执行中", statuses: ["DEVELOPING", "AUDITING", "RELEASING"] },
+      { title: "待人工介入", statuses: ["NEEDS_USER"] },
+      { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
+    ];
+    bodyHtml = `<div class="kanban${state.kanbanTerminalCollapsed ? " is-terminal-collapsed" : ""}">${columns.map((col, index) => {
+      const isTerminal = index === columns.length - 1;
+      const items = isTerminal ? terminalTasks : tasks.filter((t) => col.statuses.includes(t.status));
+      const count = isTerminal
+        ? (terminalPayload.total || 0)
+        : items.length;
+      return `<div class="column${isTerminal ? " terminal-column" : ""}">
+        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span>${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-expanded="${!state.kanbanTerminalCollapsed}">${state.kanbanTerminalCollapsed ? "展开" : "折叠"}</button>` : ""}</span></div>
+        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
+        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div>` : ""}
+      </div>`;
+    }).join("")}</div>`;
+  } else {
+    bodyHtml = `
+
+      ${tasks.length ? `<table>
+        <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead>
+        <tbody>
+          ${tasks.map((t) => `
+            <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
+              <td><strong>${esc(t.id)}</strong></td>
+              <td>${statusBadge(t.status)}</td>
+              <td>${esc(t.project_id || "-")}</td>
+              <td>${esc(t.request_text.slice(0, 80))}</td>
+              <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
+              <td class="muted small">${esc(fmtTime(t.updated_at))}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+      <div class="pagination"><button class="btn btn-sm" id="page-prev" ${state.listPage <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.listPage} 页，共 ${Math.max(1, Math.ceil(total / state.listPageSize))} 页 · ${total} 条</span><button class="btn btn-sm" id="page-next" ${state.listPage >= Math.max(1, Math.ceil(total / state.listPageSize)) ? "disabled" : ""}>下一页</button></div>` : `<div class="card empty-state">暂无匹配任务</div>`}
+    `;
   }
-  const columns = [
-    { title: "规划中", statuses: ["PLANNING"] },
-    { title: "待确认 Plan", statuses: ["AWAITING_GO"] },
-    { title: "执行中", statuses: ["DEVELOPING", "AUDITING", "RELEASING"] },
-    { title: "待人工介入", statuses: ["NEEDS_USER"] },
-    { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
-  ];
-  const columnHtml = columns.map((col) => {
-    const items = tasks.filter((t) => col.statuses.includes(t.status));
-    const cards = items.length ? items.map((t) => `<article class="task-card" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-      <div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div>
-      <div class="task-text">${esc(t.request_text)}</div>
-      <div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div>
-    </article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`;
-    return `<div class="column"><div class="column-header"><span>${esc(col.title)}</span><span class="badge">${items.length}</span></div>${cards}</div>`;
-  }).join("");
-  return `<div class="kanban">${columnHtml}</div>`;
+
+  return bodyHtml;
 }
 
 function bindTaskCards() {
@@ -580,29 +631,76 @@ function updateBoardProjectOptions(projects) {
 
 function mountTasksShell(container) {
   if ($("#tasks-body") && $("#tasks-toolbar")) return;
-  container.innerHTML = `<div id="tasks-stats"></div><div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto"></select></div><div class="toolbar-group"><button id="view-kanban" class="btn btn-sm">看板</button><button id="view-list" class="btn btn-sm">列表</button></div></div><div id="tasks-body"></div>`;
-  $("#filter-project").onchange = (e) => { state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
+  container.innerHTML = `<div id="tasks-stats"></div><div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto"></select></div><div class="toolbar-group"><button id="view-kanban" class="btn btn-sm">看板</button><button id="view-list" class="btn btn-sm">列表</button></div></div>${state.viewMode === "list" ? `<div class="list-toolbar"><div class="status-filters">${[["all","全部"],["active","进行中"],["terminal","已结束"],["done","已完成"],["failed","失败·取消"]].map(([value,label]) => `<button class="btn btn-sm ${state.statusFilter === value ? "btn-primary" : ""}" data-status-filter="${value}">${label}</button>`).join("")}</div><div class="search-group"><input id="task-search" value="${esc(state.taskSearch)}" placeholder="搜索任务 ID、需求或 PR 号"><button class="btn btn-sm" id="clear-task-search">清除</button></div></div>` : ""}<div id="tasks-body"></div>`;
+  $("#filter-project").onchange = (e) => { state.listPage = 1; state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
   $("#filter-project").onblur = () => updateBoardProjectOptions(state.projects || []);
-  $("#view-kanban").onclick = () => { state.viewMode = "kanban"; localStorage.setItem("devflow-view", "kanban"); applyBoardSnapshot(state.lastBoard || {}); };
-  $("#view-list").onclick = () => { state.viewMode = "list"; localStorage.setItem("devflow-view", "list"); applyBoardSnapshot(state.lastBoard || {}); };
+  $("#view-kanban").onclick = () => { state.viewMode = "kanban"; localStorage.setItem("devflow-view", "kanban"); render(); };
+  $("#view-list").onclick = () => { state.viewMode = "list"; localStorage.setItem("devflow-view", "list"); render(); };
   $("#btn-new-task").onclick = () => openNewTaskModal();
 }
 
-function applyBoardSnapshot(data) {
+async function applyBoardSnapshot(data) {
   if (!data || data.unchanged) return;
+  const request = ++state.taskRequest;
+  const projectId = state.projectFilter;
+  const fetchPage = (options) => api(buildTaskListUrl({projectId, ...options}));
+  let page, terminal = {items: [], total: 0};
+  if (state.viewMode === "list") {
+    const filters = {
+      limit: state.listPageSize, scope: ["active", "terminal"].includes(state.statusFilter) ? state.statusFilter : undefined,
+      status: {done: "DONE", failed: "FAILED,CANCELLED"}[state.statusFilter], q: state.taskSearch,
+    };
+    page = await fetchPage({...filters, offset: (state.listPage - 1) * state.listPageSize});
+    if (request !== state.taskRequest) return;
+    const lastPage = Math.max(1, Math.ceil(page.total / state.listPageSize));
+    if (page.total && !page.items.length && state.listPage > lastPage) {
+      state.listPage = lastPage;
+      page = await fetchPage({...filters, offset: (lastPage - 1) * state.listPageSize});
+    }
+  } else {
+    [page, terminal] = await Promise.all([
+      fetchPage({scope: "active", limit: 200}),
+      fetchPage({scope: "terminal", limit: state.kanbanTerminalLimit}),
+    ]);
+    for (let offset = 200; offset < page.total; offset += 200) {
+      const extra = await fetchPage({scope: "active", limit: 200, offset});
+      page.items.push(...extra.items);
+    }
+  }
+  if (request !== state.taskRequest || state.tab !== "tasks") return;
+  const stats = $("#tasks-stats");
+  const body = $("#tasks-body");
+  if (!stats || !body) return;
   state.lastBoard = data;
   state.activeTaskCount = data.active_tasks || 0;
   state.boardVersion = data.version || state.boardVersion;
   state.projects = data.projects || state.projects;
-  const stats = $("#tasks-stats");
-  const body = $("#tasks-body");
-  if (!stats || !body) return;
   const focusedTaskId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.taskId : "";
   const kanban = $(".kanban");
   const columnScroll = $$(".column").map((el) => el.scrollTop);
   const mainScroll = $("#content").scrollTop;
   stats.innerHTML = boardStatsHtml(data);
-  body.innerHTML = boardTasksHtml(data.tasks || []);
+  body.innerHTML = boardTasksHtml(page.items, page.total, terminal);
+  $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
+  if (state.viewMode === "kanban") {
+    const toggle = $("#toggle-terminal");
+    if (toggle) toggle.onclick = () => { state.kanbanTerminalCollapsed = !state.kanbanTerminalCollapsed; localStorage.setItem("devflow-kanban-terminal-collapsed", state.kanbanTerminalCollapsed ? "1" : "0"); render(); };
+    const more = $("#load-terminal");
+    if (more) more.onclick = () => { state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10); render(); };
+    const all = $("#all-terminal");
+    if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
+  } else {
+    $$('[data-status-filter]').forEach((el) => { el.onclick = () => { state.statusFilter = el.dataset.statusFilter; state.listPage = 1; render(); }; });
+    const search = $("#task-search");
+    if (search) search.onkeydown = (event) => { if (event.key === "Enter") { state.taskSearch = event.target.value.trim(); state.listPage = 1; render(); } };
+    const clearSearch = $("#clear-task-search");
+    if (clearSearch) clearSearch.onclick = () => { state.taskSearch = ""; state.listPage = 1; render(); };
+    const prev = $("#page-prev");
+    if (prev) prev.onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
+    const next = $("#page-next");
+    if (next) next.onclick = () => { if (state.listPage < Math.ceil(page.total / state.listPageSize)) { state.listPage += 1; render(); } };
+  }
+
   updateBoardProjectOptions(data.projects || []);
   $("#view-kanban").classList.toggle("btn-primary", state.viewMode === "kanban");
   $("#view-list").classList.toggle("btn-primary", state.viewMode === "list");
@@ -666,6 +764,15 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
     && !$("#drawer").classList.contains("hidden");
   if (alreadyOpen) return;
   stopSSE();
+  if ($("#drawer-actions").dataset.taskId !== taskId) {
+    delete $("#drawer-actions").dataset.taskId;
+    delete $("#drawer-actions").dataset.signature;
+    $("#drawer-actions").innerHTML = "";
+    $("#drawer-title").textContent = taskId;
+    $("#drawer-meta").textContent = "";
+    $("#drawer-body").textContent = "";
+    $$("#drawer-tabs button").forEach(button => { button.onclick = null; });
+  }
   state.drawerTaskId = taskId;
   state.drawerSub = nextSub;
   state.selectedLogFile = "";
@@ -675,7 +782,16 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
     const targetHash = "#/" + "tasks/" + encodeURIComponent(taskId) + "/" + state.drawerSub;
     if (window.location.hash !== targetHash) setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
   }
-  await refreshDrawer();
+  try {
+    await refreshDrawer();
+  } catch (err) {
+    closeDrawer({ syncUrl: true });
+    if (err.status === 404) {
+      toast("任务不存在或已被清理", "error");
+      return;
+    }
+    throw err;
+  }
 }
 
 function drawerTaskSignature(task) {
@@ -694,22 +810,64 @@ function syncLogFileOptions(task) {
 async function refreshDrawer({ silent = false } = {}) {
   if (!state.drawerTaskId) return;
   if (!silent) stopSSE();
-  const task = await api(`/api/tasks/${encodeURIComponent(state.drawerTaskId)}`);
+  const taskId = state.drawerTaskId;
+  const request = ++state.drawerRequest;
+  // Opening a drawer invalidates older requests immediately. A poll only
+  // supersedes an in-flight load once it has detail available to render.
+  if (!silent) {
+    state.drawerRenderRequest = request;
+    state.drawerPendingPolls = new Set();
+    // The first successful response must render the selected tab for this opening.
+    state.drawerSignature = null;
+  }
+  const polls = state.drawerPendingPolls;
+  const current = () => request >= state.drawerRenderRequest && taskId === state.drawerTaskId;
+  const detail = api(`/api/tasks/${encodeURIComponent(taskId)}`);
+  if (silent) polls.add(detail);
+  let task;
+  try {
+    task = await detail;
+  } catch (err) {
+    // A concurrent poll for this opening can still initialize the drawer.
+    while (!silent && current() && polls.size) {
+      try {
+        await Promise.any(polls);
+      } catch {
+        // Check for additional polls started while these requests settled.
+      }
+    }
+    if (current()) throw err;
+    return;
+  } finally {
+    if (silent) polls.delete(detail);
+  }
+  if (!current()) return;
+  state.drawerRenderRequest = request;
   const signature = drawerTaskSignature(task);
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
-  const changed = signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
+  const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
+  // A poll can supersede the initial detail request before the log terminal or its stream is ready.
+  if (state.drawerSub === "logs" && (!$("#log-terminal") || !state.sse)) silent = false;
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
   $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
-  const actionSignature = `${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
+  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
-    const draft = $("#act-text")?.value || "";
+    const actions = $("#drawer-actions");
+    actions.dataset.taskId = taskId;
     renderDrawerActions(task);
     $("#drawer-actions").dataset.signature = actionSignature;
-    if (draft && $("#act-text")) $("#act-text").value = draft;
+    const input = $("#act-text");
+    if (input) {
+      input.value = state.drawerDrafts.get(taskId) || "";
+      input.oninput = () => {
+        if (input.value) state.drawerDrafts.set(taskId, input.value);
+        else state.drawerDrafts.delete(taskId);
+      };
+    }
   }
   $$("#drawer-tabs button").forEach((b) => {
     const selected = b.dataset.sub === state.drawerSub;
@@ -733,12 +891,11 @@ async function refreshDrawer({ silent = false } = {}) {
   });
   if (silent && state.drawerSub === "logs") {
     syncLogFileOptions(task);
-    if (!state.sse && task.log_files?.length) connectLogSSE(task.id);
   } else if (!silent || changed) {
     const body = $("#drawer-body");
     const scrollTop = body?.scrollTop || 0;
     await renderDrawerBody(task);
-    if (body) body.scrollTop = scrollTop;
+    if (current() && body) body.scrollTop = scrollTop;
   }
 }
 
@@ -809,6 +966,7 @@ async function sendTaskAction(taskId, action, text) {
 }
 
 async function renderDrawerBody(task) {
+  const request = ++state.drawerBodyRequest;
   stopSSE();
   const body = $("#drawer-body");
   if (state.drawerSub === "plan") {
@@ -852,6 +1010,7 @@ async function renderDrawerBody(task) {
     body.innerHTML = `<div class="muted">读取 Worktree Diff 中…</div>`;
     try {
       const d = await api(`/api/tasks/${encodeURIComponent(task.id)}/diff`);
+      if (request !== state.drawerBodyRequest || task.id !== state.drawerTaskId) return;
       const formatted = (d.diff || "无变更").split("\n").map((line) => {
         if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
         if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
@@ -860,6 +1019,7 @@ async function renderDrawerBody(task) {
       }).join("\n");
       body.innerHTML = `<div class="diff-box">${formatted}</div>`;
     } catch (err) {
+      if (request !== state.drawerBodyRequest || task.id !== state.drawerTaskId) return;
       body.innerHTML = `<div class="muted">暂无可用 Worktree Diff（${esc(err.message)}）</div>`;
     }
   } else {

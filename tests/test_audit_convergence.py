@@ -107,6 +107,8 @@ def test_two_round_pipeline_carries_review_memory_and_incremental_diff(tmp_path)
         patch("devflow.pipeline.get_diff_between", return_value="diff --git a/x.go b/x.go\n+incremental"),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(1, "https://example.invalid/pr/1")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged"),
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
         patch("devflow.pipeline.remove_worktree"),

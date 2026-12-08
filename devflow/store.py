@@ -251,7 +251,7 @@ class TaskStore:
         if exclude_statuses:
             clauses += ["status NOT IN (" + ",".join("?" for _ in exclude_statuses) + ")"]; params += list(exclude_statuses)
         if q:
-            clauses += ["(instr(lower(id), ?) > 0 OR instr(lower(request_text), ?) > 0 OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"]; params += [q.lower()] * 3
+            clauses += ["(instr(lower(id), ?) > 0 OR instr(lower(request_text), ?) > 0 OR instr(lower(project_id), ?) > 0 OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"]; params += [q.lower()] * 4
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._lock, self._connect() as conn:
             total = int(conn.execute("SELECT COUNT(*) FROM tasks" + where, params).fetchone()[0])

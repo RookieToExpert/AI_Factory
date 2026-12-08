@@ -549,6 +549,7 @@ class CodexAppServerBackend:
         on_session_id: Callable[[str], None] | None = None,
         on_heartbeat: Callable[[int, str], None] | None = None,
         images: list[Path] | None = None,
+        artifact_dir: Path | None = None,
     ) -> tuple[str, dict[str, Any], str | None]:
         """Execute one structured turn on a fresh or resumed thread via JSON-RPC."""
         if self.registry.is_cancelled(task_id):
@@ -561,6 +562,13 @@ class CodexAppServerBackend:
             {"type": "readOnly"} if read_only else {"type": "dangerFullAccess"}
         )
 
+        if artifact_dir is not None:
+            sandbox_mode = "workspace-write"
+            sandbox_policy = {
+                "type": "workspaceWrite", "writableRoots": [str(cwd), str(artifact_dir)],
+                "excludeSlashTmp": True, "excludeTmpdirEnvVar": True, "networkAccess": False,
+            }
+
         # 1. Start or resume thread (per-thread model & cwd isolation!)
         thread_params: dict[str, Any] = {
             "model": role_cfg.model,
@@ -568,6 +576,13 @@ class CodexAppServerBackend:
             "approvalPolicy": "never",
             "sandbox": sandbox_mode,
         }
+        if artifact_dir is not None:
+            thread_params["config"] = {
+                "sandbox_workspace_write.writable_roots": [str(artifact_dir)],
+                "sandbox_workspace_write.exclude_slash_tmp": True,
+                "sandbox_workspace_write.exclude_tmpdir_env_var": True,
+                "shell_environment_policy.set.TMPDIR": str(artifact_dir),
+            }
         if role_cfg.service_tier:
             thread_params["serviceTier"] = role_cfg.service_tier
 

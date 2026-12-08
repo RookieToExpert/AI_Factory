@@ -232,6 +232,8 @@ def test_happy_path_plan_go_dev_audit_release(tmp_path: Path):
         patch("devflow.pipeline.commit_worktree_changes", return_value=("head222", "diff --git a b", "hash1")),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "✅ go test", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(42, "https://github.com/x/y/pull/42")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged333") as mock_merge,
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed ok"),
         patch("devflow.pipeline.remove_worktree"),
@@ -372,6 +374,8 @@ def test_failed_tests_block_audit_approval(tmp_path: Path):
         patch("devflow.pipeline.commit_worktree_changes", side_effect=[("h1", "d1", "hash1"), ("h2", "d2", "hash2")]),
         patch("devflow.pipeline.run_project_tests", side_effect=[TestReport(False, "FAIL", "fail log"), TestReport(True, "PASS", "ok")]),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(9, "https://github.com/x/y/pull/9")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="m999"),
         patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
         patch("devflow.pipeline.remove_worktree"),
@@ -656,6 +660,8 @@ def _delivery_patches(tmp_path: Path, *, commits: list[tuple[str, str, str]]):
     stack.enter_context(patch("devflow.pipeline.commit_worktree_changes", side_effect=commits))
     stack.enter_context(patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "PASS", "ok")))
     stack.enter_context(patch("devflow.pipeline.push_and_upsert_pr", return_value=(7, "https://github.com/x/y/pull/7")))
+    stack.enter_context(patch("devflow.pipeline.verify_release_checkout"))
+    stack.enter_context(patch("devflow.pipeline.verify_and_clean_worktree", return_value=""))
     stack.enter_context(patch("devflow.pipeline.merge_pr_locked", return_value="merge999"))
     stack.enter_context(patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"))
     stack.enter_context(patch("devflow.pipeline.remove_worktree"))
@@ -935,3 +941,41 @@ def test_rate_limit_in_developing_preserves_round_and_session(tmp_path: Path):
     assert task.dev_round == 0
     assert task.dev_session_id is None
     assert "429" in (task.last_question or "")
+
+
+@pytest.mark.parametrize("backend", ["exec", "app_server"])
+@pytest.mark.parametrize("fallback_cli", ["codex", "claude"])
+def test_release_isolation_survives_capacity_retries(tmp_path, monkeypatch, backend, fallback_cli):
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    role = RoleConfig(
+        "release", "codex", "primary", "high", 60, 30, 30,
+        fallback=(RoleConfig("release", fallback_cli, "backup", "high", 60, 30, 30),),
+    )
+    attempts = []
+
+    def run_attempt(*, artifact_dir, live_log, **kwargs):
+        assert artifact_dir.is_dir()
+        assert str(artifact_dir) in kwargs["prompt"]
+        attempts.append(live_log.name.split("-", 1)[1])
+        if len(attempts) < 5:
+            raise ModelCapacityError("at capacity", session_id="sid", had_progress=False)
+        return "{}", {}, "sid"
+
+    monkeypatch.setattr(runner, "_resolve_codex_backend", lambda: backend)
+    if backend == "exec":
+        monkeypatch.setattr(runner, "_run_codex", run_attempt)
+    else:
+        from types import SimpleNamespace
+        server = SimpleNamespace(run_turn=run_attempt)
+        monkeypatch.setattr(runner, "_get_codex_app_server", lambda: server)
+    monkeypatch.setattr("devflow.runners.time.sleep", lambda _: None)
+    monkeypatch.setattr(runner, "_run_claude", lambda **kw: pytest.fail("unisolated fallback"))
+    args = dict(task_id="T", stage="release", role_cfg=role, prompt="verify", schema={}, cwd=tmp_path)
+    stages = ["release", "release-r1"]
+    if fallback_cli == "codex":
+        runner.run_structured(**args)
+        stages.extend(["release-fb1", "release-fb1-r1", "release-comeback"])
+    else:
+        with pytest.raises(RuntimeError, match="发布验收需要"):
+            runner.run_structured(**args)
+    assert attempts == [f"{stage}-codex.live.log" for stage in stages]

@@ -71,6 +71,8 @@ def test_same_project_dev_runs_in_parallel_while_merge_is_serialized(tmp_path: P
         patch("devflow.pipeline.commit_worktree_changes", return_value=("head222", "diff", "hash1")),
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", side_effect=[(1, "https://example/1"), (2, "https://example/2")]),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", side_effect=fake_merge),
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
         patch("devflow.pipeline.remove_worktree"),
@@ -186,6 +188,8 @@ def test_rebased_failing_tests_block_merge(tmp_path: Path):
         patch("devflow.pipeline.run_project_tests", side_effect=[TestReport(True, "ok", "ok"), TestReport(False, "FAIL after rebase", "boom")]),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(99, "https://example/99")),
         patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(True, "head2", "base2")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked") as mock_merge,
     ):
         orch.handle_incoming(_msg("rb1", "rayctl fix rb"))
@@ -234,6 +238,8 @@ def test_rebase_conflict_automatically_bounces_back_to_dev_and_merges(tmp_path: 
         patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
         patch("devflow.pipeline.push_and_upsert_pr", return_value=(55, "https://example/55")),
         patch("devflow.pipeline.rebase_worktree_onto_default", side_effect=[RuntimeError("UU app.js 合并冲突"), (False, "head2", "base2")]),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
         patch("devflow.pipeline.merge_pr_locked", return_value="merged55") as mock_merge,
         patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
         patch("devflow.pipeline.remove_worktree"),

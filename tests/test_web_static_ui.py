@@ -31,6 +31,9 @@ def test_static_assets_and_font_cache_headers(tmp_path: Path):
     orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
     handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
     try:
+        with urlopen(handle.url + "/favicon.ico", timeout=5) as response:
+            assert response.status == 204
+            assert response.read() == b""
         for path, mime in (("/", "text/html"), ("/static/styles.css", "text/css"), ("/static/app.js", "text/javascript")):
             with urlopen(handle.url + path, timeout=5) as response:
                 assert response.status == 200
@@ -90,6 +93,117 @@ def test_static_ui_contract_and_contrast():
         pass
 
 
+def test_task_list_urls_and_http_contract(tmp_path: Path):
+    """List URLs must use a query delimiter and remain accepted by the API."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("function buildTaskListUrl");
+const end = source.indexOf("\nconst initialHash", start);
+eval(source.slice(start, end));
+const cases = [
+  buildTaskListUrl({scope: "active", limit: 200, offset: 200}),
+  buildTaskListUrl({scope: "terminal", limit: 5}),
+  buildTaskListUrl({limit: 20, offset: 0}),
+  buildTaskListUrl({limit: 20, offset: 20, scope: "terminal", projectId: "demo", q: "fix bug"}),
+  buildTaskListUrl({limit: 20, offset: 0, status: "FAILED,CANCELLED", paged: 1})
+];
+for (const url of cases) {
+  if (!url.startsWith("/api/tasks?")) throw new Error(url);
+  if (!url.includes("paged=1")) throw new Error(url);
+}
+process.stdout.write(JSON.stringify(cases));
+'''
+    try:
+        result = subprocess.run(["node", "-e", script, str(js_path)], check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        return
+    import json
+    urls = json.loads(result.stdout)
+    _, cfg = _write_temp_config(tmp_path)
+    orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        for path in urls:
+            with urlopen(handle.url + path, timeout=5) as response:
+                assert response.status == 200
+    finally:
+        handle.stop()
+
+
+def test_render_tasks_list_and_kanban_paths_in_node():
+    """Exercise renderTasks with a tiny DOM/API harness, including empty pages."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("async function renderTasks");
+const end = source.indexOf("\nasync function openTaskDrawer", start);
+const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
+let responses = [], calls = 0;
+const localStorage = {setItem(){}};
+const esc = (v) => String(v ?? "");
+const fmtTime = () => "now";
+const statusBadge = () => "";
+const openTaskDrawer = async () => {};
+const TAB_TITLES = {};
+const scheduleBoardPoll = () => {};
+eval(source.slice(source.indexOf("let renderLoadingTimer"), source.indexOf("function stopBoardPoll")));
+const $$ = () => [];
+eval(source.slice(source.indexOf("function buildTaskListUrl"), source.indexOf("\nconst initialHash")));
+const document = {activeElement: null};
+const elements = new Map();
+const window = {location: {search: ""}};
+function $(selector) {
+  if (selector === "#content") return current;
+  if (selector === "#page-title") return {};
+  const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
+  if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
+  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", classList:{toggle(){}}});
+  return elements.get(selector);
+}
+async function api(url) {
+  if (url.startsWith("/api/board?")) return {projects: []};
+  if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
+  if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
+  calls++;
+  return responses.shift();
+}
+eval(source.slice(start, end));
+const current = {innerHTML: "", get firstChild() { return this.innerHTML || null; }};
+(async () => {
+  responses = [{total: 0, items: []},];
+  await render();
+  if (!current.innerHTML.includes("task-search") || !$("#tasks-body").innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
+  responses = [{total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  const search = $("#task-search");
+  search.value = "unfinished";
+  document.activeElement = search;
+  const shell = current.innerHTML;
+  state.listPage = 1;
+  await applyBoardSnapshot({projects: []});
+  if (current.innerHTML !== shell || $("#tasks-body").innerHTML.includes("task-search") ||
+      $("#task-search") !== search || search.value !== "unfinished" || document.activeElement !== search)
+    throw new Error("poll replaced search field");
+  if (!$("#tasks-body").innerHTML.includes("T1") || !$("#tasks-body").innerHTML.includes("page-next")) throw new Error("non-empty list path");
+  responses = [{total: 5, items: []}, {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
+  state.listPage = 4; await renderTasks(current);
+  if (state.listPage !== 3 || !$("#tasks-body").innerHTML.includes("T2")) throw new Error("page clamp path");
+  state.viewMode = "kanban"; state.listPage = 1;
+  responses = [{total: 0, items: []}, {total: 0, items: []}];
+  await renderTasks(current);
+  if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
+  if (calls !== 6) throw new Error("unexpected request count " + calls);
+})();
+'''
+    try:
+        result = subprocess.run(["node", "-e", script, str(js_path)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+    except FileNotFoundError:
+        return
+
+
 def test_drawer_tabs_and_logs_layout_contract():
     css = (STATIC / "styles.css").read_text(encoding="utf-8")
     js = (STATIC / "app.js").read_text(encoding="utf-8")
@@ -134,3 +248,142 @@ if (markdown.includes("<script>") || markdown.includes("<strong>literal</strong>
         subprocess.run(["node", "-e", script, str(js_path)], check=True, capture_output=True, text=True)
     except FileNotFoundError:
         pass
+
+
+def test_drawer_refresh_ignores_late_task_and_restores_own_draft():
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+const state = {drawerRequest: 0, drawerDrafts: new Map(), drawerSub: "plan"};
+const nodes = new Map();
+function $(id) {
+  if (!nodes.has(id)) nodes.set(id, {dataset: {}, value: ""});
+  return nodes.get(id);
+}
+const $$ = () => [];
+const esc = String, statusBadge = String, fmtTime = String;
+const stopSSE = () => {}, renderDrawerBody = async () => {};
+const withBusy = (_, action) => action();
+const sent = [];
+const sendTaskAction = (...args) => sent.push(args);
+let respond;
+const api = () => new Promise(resolve => { respond = resolve; });
+eval(source.slice(source.indexOf("function drawerTaskSignature"), source.indexOf("async function sendTaskAction")));
+async function show(id) {
+  state.drawerTaskId = id;
+  const refresh = refreshDrawer();
+  respond({id, status: "NEEDS_USER"});
+  await refresh;
+}
+(async () => {
+  await show("A");
+  $("#act-text").value = "draft A";
+  $("#act-text").oninput();
+  const late = refreshDrawer({silent: true});
+  const resolveA = respond;
+  await show("B");
+  resolveA({id: "A", status: "NEEDS_USER", updated_at: "later"});
+  await late;
+  assert.match($("#drawer-title").innerHTML, /^B /);
+  assert.equal($("#act-text").value, "");
+  $("#act-retry").onclick();
+  $("#act-text").value = "reply B";
+  $("#act-text").oninput();
+  $("#act-reply").onclick();
+  assert.deepEqual(sent, [["B", "retry", "retry"], ["B", "reply", "reply B"]]);
+  await show("A");
+  assert.equal($("#act-text").value, "draft A");
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_silent_refresh_initializes_and_reconnects_logs_on_open():
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+const state = {drawerTaskId: null, drawerSub: "logs", drawerRequest: 0, drawerBodyRequest: 0};
+const body = {innerHTML: ""};
+const nodes = {"#drawer-body": body, "#drawer-actions": {dataset: {}}, "#drawer-meta": {}, "#drawer-title": {}};
+function $(id) {
+  if (body.innerHTML.includes('id="' + id.slice(1) + '"')) return nodes[id] ||= {};
+  return nodes[id] || null;
+}
+const $$ = () => [];
+const esc = String, statusBadge = String, fmtTime = String;
+nodes["#drawer"] = {};
+nodes["#drawer-backdrop"] = {classList: {add() {}, remove() {}}};
+const openOverlay = () => {}, closeOverlay = () => {};
+const renderDrawerActions = () => {};
+const connections = [];
+class EventSource {
+  constructor(url) { connections.push(url); }
+  close() { this.closed = true; }
+}
+const pending = [];
+const api = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+eval(source.slice(source.indexOf("function stopSSE"), source.indexOf("async function loadAuthAndChrome")));
+eval(source.slice(source.indexOf("async function openTaskDrawer"), source.indexOf("function renderDrawerActions")));
+eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
+(async () => {
+  const first = openTaskDrawer("B", "logs", {syncHash: false});
+  const poll = refreshDrawer({silent: true});
+  const detail = {id: "B", status: "RUNNING", log_files: ["run.log"]};
+  pending[1].resolve(detail);
+  await poll;
+  assert.ok($("#log-terminal"));
+  assert.equal(typeof $("#log-file-sel").onchange, "function");
+  pending[0].resolve(detail);
+  await first;
+  const stream = "/api/tasks/B/logs/stream?";
+  assert.deepEqual(connections, [stream]);
+  const original = state.sse;
+  closeDrawer({syncUrl: false});
+  assert.ok(original.closed);
+  assert.ok($("#log-terminal"));
+
+  const reopened = openTaskDrawer("B", "logs", {syncHash: false});
+  const refresh = refreshDrawer({silent: true});
+  pending[3].resolve(detail);
+  await refresh;
+  assert.deepEqual(connections, [stream, stream]);
+  pending[2].resolve(detail);
+  await reopened;
+  assert.deepEqual(connections, [stream, stream]);
+  assert.ok(!state.sse.closed);
+
+  closeDrawer({syncUrl: false});
+  const opening = openTaskDrawer("B", "logs", {syncHash: false});
+  const failedPoll = refreshDrawer({silent: true});
+  pending[5].reject(new Error("network interrupted"));
+  await assert.rejects(failedPoll, /network interrupted/);
+  pending[4].resolve(detail);
+  await opening;
+  assert.deepEqual(connections, [stream, stream, stream]);
+  assert.ok(!state.sse.closed);
+
+  closeDrawer({syncUrl: false});
+  const nextOpen = openTaskDrawer("B", "logs", {syncHash: false});
+  const nextPoll = refreshDrawer({silent: true});
+  pending[6].reject(new Error("network interrupted"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.drawerTaskId, "B");
+  pending[7].resolve(detail);
+  await Promise.all([nextOpen, nextPoll]);
+  assert.deepEqual(connections, [stream, stream, stream, stream]);
+  assert.ok(!state.sse.closed);
+
+  closeDrawer({syncUrl: false});
+  const eventsOpen = openTaskDrawer("B", "events", {syncHash: false});
+  const eventsPoll = refreshDrawer({silent: true});
+  pending[8].reject(new Error("network interrupted"));
+  await new Promise(resolve => setImmediate(resolve));
+  pending[9].resolve(detail);
+  await Promise.all([eventsOpen, eventsPoll]);
+  assert.equal(state.drawerTaskId, "B");
+  assert.match(body.innerHTML, /暂无事件记录/);
+  assert.doesNotMatch(body.innerHTML, /log-terminal/);
+  assert.equal(state.sse, null);
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
