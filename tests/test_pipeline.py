@@ -941,3 +941,41 @@ def test_rate_limit_in_developing_preserves_round_and_session(tmp_path: Path):
     assert task.dev_round == 0
     assert task.dev_session_id is None
     assert "429" in (task.last_question or "")
+
+
+@pytest.mark.parametrize("backend", ["exec", "app_server"])
+@pytest.mark.parametrize("fallback_cli", ["codex", "claude"])
+def test_release_isolation_survives_capacity_retries(tmp_path, monkeypatch, backend, fallback_cli):
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    role = RoleConfig(
+        "release", "codex", "primary", "high", 60, 30, 30,
+        fallback=(RoleConfig("release", fallback_cli, "backup", "high", 60, 30, 30),),
+    )
+    attempts = []
+
+    def run_attempt(*, artifact_dir, live_log, **kwargs):
+        assert artifact_dir.is_dir()
+        assert str(artifact_dir) in kwargs["prompt"]
+        attempts.append(live_log.name.split("-", 1)[1])
+        if len(attempts) < 5:
+            raise ModelCapacityError("at capacity", session_id="sid", had_progress=False)
+        return "{}", {}, "sid"
+
+    monkeypatch.setattr(runner, "_resolve_codex_backend", lambda: backend)
+    if backend == "exec":
+        monkeypatch.setattr(runner, "_run_codex", run_attempt)
+    else:
+        from types import SimpleNamespace
+        server = SimpleNamespace(run_turn=run_attempt)
+        monkeypatch.setattr(runner, "_get_codex_app_server", lambda: server)
+    monkeypatch.setattr("devflow.runners.time.sleep", lambda _: None)
+    monkeypatch.setattr(runner, "_run_claude", lambda **kw: pytest.fail("unisolated fallback"))
+    args = dict(task_id="T", stage="release", role_cfg=role, prompt="verify", schema={}, cwd=tmp_path)
+    stages = ["release", "release-r1"]
+    if fallback_cli == "codex":
+        runner.run_structured(**args)
+        stages.extend(["release-fb1", "release-fb1-r1", "release-comeback"])
+    else:
+        with pytest.raises(RuntimeError, match="发布验收需要"):
+            runner.run_structured(**args)
+    assert attempts == [f"{stage}-codex.live.log" for stage in stages]

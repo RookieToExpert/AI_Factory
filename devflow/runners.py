@@ -341,6 +341,7 @@ class CLIRunner:
                     return self._run_once(
                         task_id=task_id,
                         stage=stage_label,
+                        isolate_release=(stage == "release"),
                         role_cfg=candidate,
                         prompt=run_prompt,
                         schema=schema,
@@ -498,6 +499,7 @@ class CLIRunner:
         schema: dict[str, Any],
         cwd: Path,
         add_dirs: list[Path] | None = None,
+        isolate_release: bool = False,
         read_only: bool = False,
         resume_session_id: str | None = None,
         on_session_id: Callable[[str], None] | None = None,
@@ -527,7 +529,7 @@ class CLIRunner:
             out_file = tmp_dir / "last_message.json"
 
             artifact_dir = None
-            if stage == "release":
+            if isolate_release:
                 if role_cfg.cli != "codex":
                     raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 后端")
                 artifact_dir = tmp_dir.resolve() / "artifacts"
