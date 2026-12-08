@@ -258,6 +258,10 @@ def make_handler(orch, scheduler):
             u = urlparse(self.path); path = u.path
             if path == "/api/auth/status":
                 ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             if path == "/" or path.startswith("/static/"):
                 name = "index.html" if path == "/" else path.removeprefix("/static/")
                 return self._serve_static(name)

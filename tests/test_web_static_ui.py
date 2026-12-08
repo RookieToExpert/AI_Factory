@@ -31,6 +31,9 @@ def test_static_assets_and_font_cache_headers(tmp_path: Path):
     orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
     handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
     try:
+        with urlopen(handle.url + "/favicon.ico", timeout=5) as response:
+            assert response.status == 204
+            assert response.read() == b""
         for path, mime in (("/", "text/html"), ("/static/styles.css", "text/css"), ("/static/app.js", "text/javascript")):
             with urlopen(handle.url + path, timeout=5) as response:
                 assert response.status == 200
