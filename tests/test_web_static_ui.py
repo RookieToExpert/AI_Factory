@@ -73,11 +73,15 @@ def test_static_ui_contract_and_contrast():
     collapsed = ".kanban.is-terminal-collapsed"
     terminal = collapsed + " .terminal-column"
     assert 'class="column-title"' in js
-    assert terminal + " .column-title{writing-mode:vertical-rl" in css
-    headers = re.findall(re.escape(terminal + " .column-header") + r"\{([^}]*)}", css)
-    assert headers and all("writing-mode:vertical-rl" not in header for header in headers)
+    assert terminal + "{min-width:0;white-space:nowrap}" in css
+    rules = re.findall(re.escape(collapsed) + r"[^{}]*\{([^}]*)}", css)
+    for rule in rules:
+        assert "vertical-rl" not in rule
+        assert "flex-direction:column" not in rule
+        assert "48px" not in rule
+    assert ".column-header #toggle-terminal{min-height:22px" in css
     for minimum in (190, 240):
-        assert collapsed + f"{{grid-template-columns:repeat(4,minmax({minimum}px,1fr)) 48px}}" in css
+        assert collapsed + f"{{grid-template-columns:repeat(4,minmax({minimum}px,1fr)) max-content}}" in css
     for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
         assert token in css + js
     for hook in (
