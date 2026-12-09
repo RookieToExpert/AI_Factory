@@ -138,32 +138,44 @@ def schedule_idle_reload(
         return False
     vals = {"sha": merged_sha, "short_sha": merged_sha[:8], "branch": project.default_branch, "project_id": project.id}
     argv = [_subst(x, vals) for x in reload_cmd]
-    delay_sec = max(1, int(deploy.get("reload_delay_sec", 3)))
+    delay_sec = max(0, int(deploy.get("reload_delay_sec", 3)))
+    max_wait_sec = max(0, int(deploy.get("reload_max_wait_sec", 1800)))
     config_path = str(cfg.config_path or (cfg.data_dir / "config.yaml"))
     helper = (
         "import json, sqlite3, subprocess, sys, time\n"
         "from pathlib import Path\n"
-        "cfg_path, pid, task_id, root_mid, sha, delay_s, cmd_json = sys.argv[1:8]\n"
-        "time.sleep(int(delay_s))\n"
+        "cfg_path, pid, task_id, root_mid, sha, delay_s, max_wait_s, cmd_json = sys.argv[1:9]\n"
+        "if int(delay_s) > 0:\n"
+        "    time.sleep(int(delay_s))\n"
         "from devflow.config import load_config\n"
         "from devflow.deploy import run_post_deploy_checks\n"
         "from devflow.feishu import Notifier\n"
         "cfg = load_config(cfg_path)\n"
-        "deadline = time.monotonic() + 600\n"
-        "while time.monotonic() < deadline:\n"
+        "deadline = time.monotonic() + int(max_wait_s)\n"
+        "became_idle = False\n"
+        "while True:\n"
         "    try:\n"
         "        con = sqlite3.connect(cfg.db_path, timeout=10.0)\n"
         "        cnt = con.execute(\"SELECT COUNT(*) FROM tasks WHERE status IN ('PLANNING','DEVELOPING','AUDITING','RELEASING')\").fetchone()[0]\n"
         "        con.close()\n"
         "        if cnt == 0:\n"
+        "            became_idle = True\n"
         "            break\n"
         "    except Exception:\n"
         "        pass\n"
-        "    time.sleep(2)\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        break\n"
+        "    time.sleep(min(2, max(0.1, deadline - time.monotonic())))\n"
+        "notifier = Notifier(cfg.feishu, enabled=True)\n"
+        "if not became_idle:\n"
+        "    try:\n"
+        "        notifier.post(role='release', parent_message_id=root_mid, text=f'⏭ `{task_id}` 等待空闲超过 {max_wait_s}s 仍有活跃任务运行，已跳过自动重载以避免中断进行中的任务，请待空闲后手动重载。', dedup_key=f'reload-skip-{sha[:8]}')\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    raise SystemExit(0)\n"
         "cmd = json.loads(cmd_json)\n"
         "proc = subprocess.run(cmd, text=True, capture_output=True, timeout=60)\n"
         "time.sleep(4)\n"
-        "notifier = Notifier(cfg.feishu, enabled=True)\n"
         "proj = cfg.projects.get(pid)\n"
         "if proc.returncode != 0:\n"
         "    err = (proc.stderr or proc.stdout or '').strip()[-400:]\n"
@@ -182,7 +194,7 @@ def schedule_idle_reload(
     pkg_root = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
     subprocess.Popen(
-        [sys.executable, "-c", helper, config_path, project.id, task_id, root_message_id, merged_sha, str(delay_sec), json.dumps(argv)],
+        [sys.executable, "-c", helper, config_path, project.id, task_id, root_message_id, merged_sha, str(delay_sec), str(max_wait_sec), json.dumps(argv)],
         env=env,
         cwd=str(cfg.data_dir),
         stdin=subprocess.DEVNULL,

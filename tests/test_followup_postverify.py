@@ -118,3 +118,71 @@ def test_post_deploy_health_checks_http_and_command(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_schedule_idle_reload_never_restarts_while_tasks_are_active(tmp_path: Path, monkeypatch):
+    import subprocess
+    import yaml
+    from devflow.deploy import schedule_idle_reload
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump({
+            "data_dir": str(tmp_path),
+            "feishu": {"chat_id": "c1", "owner_open_id": "o1", "bots": {}},
+            "roles": {
+                "supervisor": {"cli": "agy", "model": "m", "effort": "low"},
+                "dev": {"cli": "codex", "model": "m", "effort": "low"},
+                "audit": {"cli": "codex", "model": "m", "effort": "low"},
+                "release": {"cli": "codex", "model": "m", "effort": "low"},
+            },
+            "projects": {
+                "demo": {"label": "Demo", "repository": "owner/demo", "default_branch": "main"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg = _make_cfg(tmp_path)
+    cfg = cfg.__class__(**{**cfg.__dict__, "config_path": cfg_file})
+    store = TaskStore(cfg.db_path)
+    task = store.create_task(chat_id="c1", root_message_id="m1", thread_id="t1", project_id="demo", request_text="busy", preset="fast")
+    store.update_task(task.id, status="DEVELOPING")
+
+    marker = tmp_path / "reloaded.flag"
+    proj = ProjectConfig(
+        id="demo",
+        label="Demo",
+        aliases=("demo",),
+        repository="owner/demo",
+        default_branch="main",
+        stack="Python",
+        description="",
+        test_commands=(),
+        deploy={
+            "type": "command",
+            "reload_delay_sec": 0,
+            "reload_max_wait_sec": 0,
+            "reload_when_idle_cmd": [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('ok')"],
+        },
+    )
+
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def _capture_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr("devflow.deploy.subprocess.Popen", _capture_popen)
+
+    # 1. With an active DEVELOPING task, timeout must skip reload rather than force-killing the daemon
+    assert schedule_idle_reload(cfg, proj, task_id="T1", root_message_id="m1", merged_sha="abcdef123456")
+    assert spawned[-1].wait(timeout=15) == 0
+    assert not marker.exists()
+
+    # 2. Once no active tasks remain, idle reload executes normally
+    store.update_task(task.id, status="DONE")
+    assert schedule_idle_reload(cfg, proj, task_id="T1", root_message_id="m1", merged_sha="abcdef123456")
+    assert spawned[-1].wait(timeout=15) == 0
+    assert marker.read_text(encoding="utf-8") == "ok"
