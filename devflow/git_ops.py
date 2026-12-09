@@ -298,6 +298,34 @@ def run_project_tests(cfg: AppConfig, project: ProjectConfig, wt_path: Path) -> 
     )
 
 
+def _push_branch_force_with_lease(wt_path: Path, branch: str, env: dict[str, str]) -> None:
+    """Force-with-lease push using live remote ref state so deleted remote branches never fail with stale info."""
+    ref = f"refs/heads/{branch}"
+    ls_out = _run(
+        [*_git_auth_args(), "ls-remote", "--heads", "origin", ref],
+        cwd=wt_path,
+        env=env,
+        timeout=60,
+    ).stdout.strip()
+    remote_sha = ls_out.splitlines()[0].split()[0] if ls_out else ""
+    if not remote_sha:
+        # Clean up any stale local remote-tracking ref left over from a previously merged/deleted PR branch
+        _run(
+            ["git", "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+            cwd=wt_path,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+    lease_arg = f"--force-with-lease={ref}:{remote_sha}"
+    _run(
+        [*_git_auth_args(), "push", lease_arg, "origin", f"HEAD:{ref}"],
+        cwd=wt_path,
+        env=env,
+        timeout=120,
+    )
+
+
 def push_and_upsert_pr(
     cfg: AppConfig,
     project: ProjectConfig,
@@ -308,8 +336,7 @@ def push_and_upsert_pr(
 ) -> tuple[int, str]:
     """Push branch and create (or reuse existing) GitHub PR."""
     env = build_subprocess_env(cfg)
-    _run([*_git_auth_args(), "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"],
-         cwd=wt_path, env=env, timeout=120)
+    _push_branch_force_with_lease(wt_path, branch, env)
 
     existing_raw = _run(
         [
@@ -401,12 +428,7 @@ def rebase_worktree_onto_default(
         raise RuntimeError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
 
     new_head = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
-    _run(
-        [*_git_auth_args(), "push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"],
-        cwd=wt_path,
-        env=env,
-        timeout=120,
-    )
+    _push_branch_force_with_lease(wt_path, branch, env)
     return True, new_head, origin_sha
 
 

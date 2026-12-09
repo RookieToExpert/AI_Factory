@@ -258,3 +258,63 @@ def test_rebase_conflict_automatically_bounces_back_to_dev_and_merges(tmp_path: 
         assert any("开始解决与最新" in t for t in dev_msgs)
         assert any("合并冲突已解决并通过测试" in t for t in dev_msgs)
         mock_merge.assert_called_once_with(cfg, cfg.projects["rayctl"], 55, "head2")
+
+
+def test_push_branch_force_with_lease_recovers_from_deleted_remote_branch(tmp_path: Path):
+    import os
+    import subprocess
+    from devflow.git_ops import _push_branch_force_with_lease
+
+    remote = tmp_path / "origin.git"
+    local = tmp_path / "local"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    subprocess.run(["git", "clone", "-q", str(remote), str(local)], check=True)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    (local / "a.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=local, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=local, env=env, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=local, env=env, check=True)
+
+    branch = "devflow/df-1208-001-task"
+    # 1. Push initial branch so local repo records refs/remotes/origin/<branch>
+    subprocess.run(["git", "checkout", "-qb", branch], cwd=local, env=env, check=True)
+    (local / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "v1"], cwd=local, env=env, check=True)
+    subprocess.run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], cwd=local, env=env, check=True)
+    subprocess.run(["git", "fetch", "-q", "origin"], cwd=local, env=env, check=True)
+
+    # 2. Simulate GitHub deleting the remote branch after PR merge while local tracking ref stays stale
+    subprocess.run(["git", "branch", "-D", branch], cwd=remote, env=env, check=True)
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=local, env=env, check=True)
+    subprocess.run(["git", "branch", "-D", branch], cwd=local, env=env, check=True)
+    subprocess.run(["git", "checkout", "-qb", branch], cwd=local, env=env, check=True)
+    (local / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "v2"], cwd=local, env=env, check=True)
+
+    # Plain --force-with-lease would fail with "(stale info)"; helper must succeed
+    _push_branch_force_with_lease(local, branch, env)
+    pushed_sha = subprocess.run(
+        ["git", "rev-parse", f"refs/heads/{branch}"], cwd=remote, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    local_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=local, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert pushed_sha == local_sha
+
+    # 3. Rewrite commit on existing remote branch -> force-with-lease must still succeed
+    (local / "a.txt").write_text("v3\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "v3", "--amend"], cwd=local, env=env, check=True)
+    _push_branch_force_with_lease(local, branch, env)
+    pushed_sha_2 = subprocess.run(
+        ["git", "rev-parse", f"refs/heads/{branch}"], cwd=remote, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    local_sha_2 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=local, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert pushed_sha_2 == local_sha_2
