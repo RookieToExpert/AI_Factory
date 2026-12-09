@@ -579,9 +579,10 @@ function boardTasksHtml(tasks, total, terminalPayload) {
         ? (terminalPayload.total || 0)
         : items.length;
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
-        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
+        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
+        ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
         <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
-        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div>` : ""}
+        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
       </div>`;
     }).join("")}</div>`;
   } else {
@@ -689,6 +690,9 @@ async function applyBoardSnapshot(data) {
       const collapsed = toggle.closest(".kanban").classList.toggle("is-terminal-collapsed");
       state.kanbanTerminalCollapsed = collapsed;
       const action = collapsed ? "展开" : "折叠";
+      const terminalBody = $("#terminal-body");
+      terminalBody.inert = collapsed;
+      terminalBody.setAttribute("aria-hidden", String(collapsed));
       toggle.textContent = action;
       toggle.title = action + "已结束列";
       toggle.setAttribute("aria-label", toggle.title);
@@ -696,7 +700,10 @@ async function applyBoardSnapshot(data) {
       localStorage.setItem("devflow-kanban-terminal-collapsed", collapsed ? "1" : "0");
     };
     const more = $("#load-terminal");
-    if (more) more.onclick = () => { state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10); render(); };
+    if (more) more.onclick = () => withBusy(more, () => {
+      state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10);
+      return applyBoardSnapshot(state.lastBoard);
+    });
     const all = $("#all-terminal");
     if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   } else {

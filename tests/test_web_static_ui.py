@@ -79,6 +79,10 @@ def test_static_ui_contract_and_contrast():
         assert "flex-direction:column" not in rule
         assert "grid-template-columns" not in rule
     assert ".column-header #toggle-terminal{min-height:22px" in css
+    assert ".terminal-body{display:grid;grid-template-rows:1fr;opacity:1;visibility:visible" in css
+    assert "transition:grid-template-rows 180ms ease,opacity 180ms ease,visibility 180ms" in css
+    assert collapsed + " .terminal-body{grid-template-rows:0fr;opacity:0;visibility:hidden}" in css
+    assert "@media(prefers-reduced-motion:reduce){.terminal-body{transition:none}}" in css
     for minimum in (190, 240):
         assert f"grid-template-columns:repeat(5,minmax({minimum}px,1fr))" in css
     for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
@@ -153,6 +157,8 @@ const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
 const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
+let busyButton;
+const withBusy = (button, action) => {busyButton = button; return action();};
 const storage = new Map();
 const localStorage = {setItem(key, value){storage.set(key, value);}};
 const esc = (v) => String(v ?? "");
@@ -207,10 +213,11 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   await renderTasks(current);
   if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
   if (!$("#tasks-body").innerHTML.includes('aria-expanded="true">折叠</button>')) throw new Error("expanded toggle");
+  if (!$("#tasks-body").innerHTML.includes('class="terminal-body" aria-hidden="false">')) throw new Error("expanded body");
   state.kanbanTerminalCollapsed = true;
-  responses = [{total: 0, items: []}, {total: 0, items: []}];
-  await renderTasks(current);
-  for (const token of ['is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
+  responses = [{total: 0, items: []}, {total: 16, items: []}];
+  await applyBoardSnapshot(state.lastBoard);
+  for (const token of ['aria-controls="terminal-body"', 'id="terminal-body" class="terminal-body" aria-hidden="true" inert>', 'is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
     if (!$("#tasks-body").innerHTML.includes(token)) throw new Error("missing " + token);
   }
   const button = $("#toggle-terminal");
@@ -222,17 +229,26 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   }}};
   button.closest = selector => selector === ".kanban" ? grid : null;
   button.setAttribute = (key, value) => {button[key] = value;};
+  const terminalBody = $("#terminal-body");
+  terminalBody.setAttribute = (key, value) => {terminalBody[key] = value;};
   const body = $("#tasks-body").innerHTML;
   for (const collapsed of [false, true]) {
     button.onclick();
     const action = collapsed ? "展开" : "折叠";
     if (state.kanbanTerminalCollapsed !== collapsed || classes.has("is-terminal-collapsed") !== collapsed ||
         storage.get("devflow-kanban-terminal-collapsed") !== (collapsed ? "1" : "0") ||
+        terminalBody.inert !== collapsed || terminalBody["aria-hidden"] !== String(collapsed) ||
         button.textContent !== action || button["aria-expanded"] !== String(!collapsed) ||
         button["aria-label"] !== action + "已结束列" || $("#tasks-body").innerHTML !== body)
       throw new Error("in-place toggle failed");
   }
-  if (calls !== 8) throw new Error("unexpected request count " + calls);
+  const more = $("#load-terminal");
+  const kanbanShell = current.innerHTML;
+  responses = [{total: 0, items: []}, {total: 1, items: [{id:"T3",status:"DONE"}]}];
+  await more.onclick();
+  if (busyButton !== more || state.kanbanTerminalLimit !== 20 || current.innerHTML !== kanbanShell ||
+      !$("#tasks-body").innerHTML.includes("T3")) throw new Error("load more snapshot failed");
+  if (calls !== 10) throw new Error("unexpected request count " + calls);
 })();
 '''
     try:
