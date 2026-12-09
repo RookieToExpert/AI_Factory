@@ -685,7 +685,16 @@ async function applyBoardSnapshot(data) {
   $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   if (state.viewMode === "kanban") {
     const toggle = $("#toggle-terminal");
-    if (toggle) toggle.onclick = () => { state.kanbanTerminalCollapsed = !state.kanbanTerminalCollapsed; localStorage.setItem("devflow-kanban-terminal-collapsed", state.kanbanTerminalCollapsed ? "1" : "0"); render(); };
+    if (toggle) toggle.onclick = () => {
+      const collapsed = toggle.closest(".kanban").classList.toggle("is-terminal-collapsed");
+      state.kanbanTerminalCollapsed = collapsed;
+      const action = collapsed ? "展开" : "折叠";
+      toggle.textContent = action;
+      toggle.title = action + "已结束列";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      localStorage.setItem("devflow-kanban-terminal-collapsed", collapsed ? "1" : "0");
+    };
     const more = $("#load-terminal");
     if (more) more.onclick = () => { state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10); render(); };
     const all = $("#all-terminal");

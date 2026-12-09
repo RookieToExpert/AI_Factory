@@ -71,17 +71,16 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
     collapsed = ".kanban.is-terminal-collapsed"
-    terminal = collapsed + " .terminal-column"
     assert 'class="column-title"' in js
-    assert terminal + "{min-width:0;white-space:nowrap}" in css
+    assert ".terminal-column .column-header{white-space:nowrap}" in css
     rules = re.findall(re.escape(collapsed) + r"[^{}]*\{([^}]*)}", css)
     for rule in rules:
         assert "vertical-rl" not in rule
         assert "flex-direction:column" not in rule
-        assert "48px" not in rule
+        assert "grid-template-columns" not in rule
     assert ".column-header #toggle-terminal{min-height:22px" in css
     for minimum in (190, 240):
-        assert collapsed + f"{{grid-template-columns:repeat(4,minmax({minimum}px,1fr)) max-content}}" in css
+        assert f"grid-template-columns:repeat(5,minmax({minimum}px,1fr))" in css
     for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
         assert token in css + js
     for hook in (
@@ -154,7 +153,8 @@ const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
 const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
-const localStorage = {setItem(){}};
+const storage = new Map();
+const localStorage = {setItem(key, value){storage.set(key, value);}};
 const esc = (v) => String(v ?? "");
 const fmtTime = () => "now";
 const statusBadge = () => "";
@@ -212,6 +212,25 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   await renderTasks(current);
   for (const token of ['is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
     if (!$("#tasks-body").innerHTML.includes(token)) throw new Error("missing " + token);
+  }
+  const button = $("#toggle-terminal");
+  const classes = new Set(["is-terminal-collapsed"]);
+  const grid = {classList:{toggle(name) {
+    if (classes.delete(name)) return false;
+    classes.add(name);
+    return true;
+  }}};
+  button.closest = selector => selector === ".kanban" ? grid : null;
+  button.setAttribute = (key, value) => {button[key] = value;};
+  const body = $("#tasks-body").innerHTML;
+  for (const collapsed of [false, true]) {
+    button.onclick();
+    const action = collapsed ? "展开" : "折叠";
+    if (state.kanbanTerminalCollapsed !== collapsed || classes.has("is-terminal-collapsed") !== collapsed ||
+        storage.get("devflow-kanban-terminal-collapsed") !== (collapsed ? "1" : "0") ||
+        button.textContent !== action || button["aria-expanded"] !== String(!collapsed) ||
+        button["aria-label"] !== action + "已结束列" || $("#tasks-body").innerHTML !== body)
+      throw new Error("in-place toggle failed");
   }
   if (calls !== 8) throw new Error("unexpected request count " + calls);
 })();
