@@ -452,6 +452,8 @@ async function refreshTasksBoard(silent = false) {
     if (!$("#tasks-body")) state.boardVersion = "";
     const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
     if (seq !== state.boardSeq || state.tab !== "tasks" || scopeKey !== (state.projectFilter || "*")) return;
+    // Keep the current board version so the next poll can replay a deferred update.
+    if ($("#load-terminal")?.disabled) return;
     if (!data.unchanged) {
       mountTasksShell($("#content"));
       await applyBoardSnapshot(data);
@@ -579,9 +581,10 @@ function boardTasksHtml(tasks, total, terminalPayload) {
         ? (terminalPayload.total || 0)
         : items.length;
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
-        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
+        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
+        ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
         <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
-        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div>` : ""}
+        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
       </div>`;
     }).join("")}</div>`;
   } else {
@@ -640,7 +643,7 @@ function mountTasksShell(container) {
   $("#btn-new-task").onclick = () => openNewTaskModal();
 }
 
-async function applyBoardSnapshot(data) {
+async function applyBoardSnapshot(data, terminalLimit = state.kanbanTerminalLimit) {
   if (!data || data.unchanged) return;
   const request = ++state.taskRequest;
   const projectId = state.projectFilter;
@@ -661,7 +664,7 @@ async function applyBoardSnapshot(data) {
   } else {
     [page, terminal] = await Promise.all([
       fetchPage({scope: "active", limit: 200}),
-      fetchPage({scope: "terminal", limit: state.kanbanTerminalLimit}),
+      fetchPage({scope: "terminal", limit: terminalLimit}),
     ]);
     for (let offset = 200; offset < page.total; offset += 200) {
       const extra = await fetchPage({scope: "active", limit: 200, offset});
@@ -672,6 +675,7 @@ async function applyBoardSnapshot(data) {
   const stats = $("#tasks-stats");
   const body = $("#tasks-body");
   if (!stats || !body) return;
+  state.kanbanTerminalLimit = terminalLimit;
   state.lastBoard = data;
   state.activeTaskCount = data.active_tasks || 0;
   state.boardVersion = data.version || state.boardVersion;
@@ -685,9 +689,28 @@ async function applyBoardSnapshot(data) {
   $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   if (state.viewMode === "kanban") {
     const toggle = $("#toggle-terminal");
-    if (toggle) toggle.onclick = () => { state.kanbanTerminalCollapsed = !state.kanbanTerminalCollapsed; localStorage.setItem("devflow-kanban-terminal-collapsed", state.kanbanTerminalCollapsed ? "1" : "0"); render(); };
+    if (toggle) toggle.onclick = () => {
+      const collapsed = toggle.closest(".kanban").classList.toggle("is-terminal-collapsed");
+      state.kanbanTerminalCollapsed = collapsed;
+      const action = collapsed ? "展开" : "折叠";
+      const terminalBody = $("#terminal-body");
+      terminalBody.inert = collapsed;
+      terminalBody.setAttribute("aria-hidden", String(collapsed));
+      toggle.textContent = action;
+      toggle.title = action + "已结束列";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      localStorage.setItem("devflow-kanban-terminal-collapsed", collapsed ? "1" : "0");
+    };
     const more = $("#load-terminal");
-    if (more) more.onclick = () => { state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10); render(); };
+    if (more) more.onclick = () => withBusy(more, async () => {
+      const nextLimit = Math.min(200, state.kanbanTerminalLimit + 10);
+      try {
+        await applyBoardSnapshot(state.lastBoard, nextLimit);
+      } catch (err) {
+        if ($("#load-terminal") === more) toast("加载更多已结束任务失败：" + err.message, "error");
+      }
+    });
     const all = $("#all-terminal");
     if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
   } else {

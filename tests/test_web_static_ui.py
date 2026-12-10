@@ -71,17 +71,20 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
     collapsed = ".kanban.is-terminal-collapsed"
-    terminal = collapsed + " .terminal-column"
     assert 'class="column-title"' in js
-    assert terminal + "{min-width:0;white-space:nowrap}" in css
+    assert ".terminal-column .column-header{white-space:nowrap}" in css
     rules = re.findall(re.escape(collapsed) + r"[^{}]*\{([^}]*)}", css)
     for rule in rules:
         assert "vertical-rl" not in rule
         assert "flex-direction:column" not in rule
-        assert "48px" not in rule
+        assert "grid-template-columns" not in rule
     assert ".column-header #toggle-terminal{min-height:22px" in css
+    assert ".terminal-body{display:grid;grid-template-rows:1fr;opacity:1;visibility:visible" in css
+    assert "transition:grid-template-rows 180ms ease,opacity 180ms ease,visibility 180ms" in css
+    assert collapsed + " .terminal-body{grid-template-rows:0fr;opacity:0;visibility:hidden}" in css
+    assert "@media(prefers-reduced-motion:reduce){.terminal-body{transition:none}}" in css
     for minimum in (190, 240):
-        assert collapsed + f"{{grid-template-columns:repeat(4,minmax({minimum}px,1fr)) max-content}}" in css
+        assert f"grid-template-columns:repeat(5,minmax({minimum}px,1fr))" in css
     for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
         assert token in css + js
     for hook in (
@@ -154,7 +157,18 @@ const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
 const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
-const localStorage = {setItem(){}};
+let board = {projects: []};
+const notices = [];
+const terminalLimits = [];
+const toast = (message, tone) => notices.push({message, tone});
+let busyButton;
+const withBusy = (button, action) => {
+  busyButton = button;
+  return runWithBusy(button, action);
+};
+const runWithBusy = eval("(" + source.slice(source.indexOf("function withBusy("), source.indexOf("const overlayStack")) + ")");
+const storage = new Map();
+const localStorage = {setItem(key, value){storage.set(key, value);}};
 const esc = (v) => String(v ?? "");
 const fmtTime = () => "now";
 const statusBadge = () => "";
@@ -172,15 +186,19 @@ function $(selector) {
   if (selector === "#page-title") return {};
   const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
   if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
-  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", classList:{toggle(){}}});
+  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", setAttribute(){}, removeAttribute(){}, insertAdjacentHTML(){}, classList:{toggle(){}}});
   return elements.get(selector);
 }
 async function api(url) {
-  if (url.startsWith("/api/board?")) return {projects: []};
+  if (url.startsWith("/api/board?")) return board;
   if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
   if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
   calls++;
-  return responses.shift();
+  const params = new URL(url, "http://localhost").searchParams;
+  if (params.get("scope") === "terminal") terminalLimits.push(params.get("limit"));
+  const response = responses.shift();
+  if (response instanceof Error) throw response;
+  return response;
 }
 eval(source.slice(start, end));
 const current = {innerHTML: "", get firstChild() { return this.innerHTML || null; }};
@@ -207,13 +225,94 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   await renderTasks(current);
   if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
   if (!$("#tasks-body").innerHTML.includes('aria-expanded="true">折叠</button>')) throw new Error("expanded toggle");
+  if (!$("#tasks-body").innerHTML.includes('class="terminal-body" aria-hidden="false">')) throw new Error("expanded body");
   state.kanbanTerminalCollapsed = true;
-  responses = [{total: 0, items: []}, {total: 0, items: []}];
-  await renderTasks(current);
-  for (const token of ['is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
+  responses = [{total: 0, items: []}, {total: 16, items: []}];
+  await applyBoardSnapshot(state.lastBoard);
+  for (const token of ['aria-controls="terminal-body"', 'id="terminal-body" class="terminal-body" aria-hidden="true" inert>', 'is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
     if (!$("#tasks-body").innerHTML.includes(token)) throw new Error("missing " + token);
   }
-  if (calls !== 8) throw new Error("unexpected request count " + calls);
+  const button = $("#toggle-terminal");
+  const classes = new Set(["is-terminal-collapsed"]);
+  const grid = {classList:{toggle(name) {
+    if (classes.delete(name)) return false;
+    classes.add(name);
+    return true;
+  }}};
+  button.closest = selector => selector === ".kanban" ? grid : null;
+  button.setAttribute = (key, value) => {button[key] = value;};
+  const terminalBody = $("#terminal-body");
+  terminalBody.setAttribute = (key, value) => {terminalBody[key] = value;};
+  const body = $("#tasks-body").innerHTML;
+  for (const collapsed of [false, true]) {
+    button.onclick();
+    const action = collapsed ? "展开" : "折叠";
+    if (state.kanbanTerminalCollapsed !== collapsed || classes.has("is-terminal-collapsed") !== collapsed ||
+        storage.get("devflow-kanban-terminal-collapsed") !== (collapsed ? "1" : "0") ||
+        terminalBody.inert !== collapsed || terminalBody["aria-hidden"] !== String(collapsed) ||
+        button.textContent !== action || button["aria-expanded"] !== String(!collapsed) ||
+        button["aria-label"] !== action + "已结束列" || $("#tasks-body").innerHTML !== body)
+      throw new Error("in-place toggle failed");
+  }
+  const more = $("#load-terminal");
+  const kanbanShell = current.innerHTML;
+  responses = [{total: 0, items: []}, new Error("HTTP 500")];
+  const failedLoad = more.onclick();
+  if (state.kanbanTerminalLimit !== 10) throw new Error("pending limit committed");
+  await failedLoad;
+  if (notices.length !== 1 || notices[0].tone !== "error" || !notices[0].message.includes("HTTP 500") ||
+      state.kanbanTerminalLimit !== 10 || $("#tasks-body").innerHTML !== body || current.innerHTML !== kanbanShell)
+    throw new Error("failed load lost state or error feedback");
+  eval(source.slice(source.indexOf("async function refreshTasksBoard"), source.indexOf('document.addEventListener("visibilitychange"')));
+  let finishLoad;
+  responses = [{total: 0, items: []}, new Promise(resolve => { finishLoad = resolve; })];
+  const retry = more.onclick();
+  document.visibilityState = "visible";
+  state.boardSeq = 0;
+  state.boardScopeKey = "*";
+  state.boardVersion = "before-load";
+  board = {projects: [], version: "after-load"};
+  const beforePoll = calls;
+  await refreshTasksBoard(true);
+  if (calls !== beforePoll || state.boardVersion !== "before-load") throw new Error("poll superseded load");
+  finishLoad({total: 1, items: [{id:"T3",status:"DONE"}]});
+  await retry;
+  if (busyButton !== more || state.kanbanTerminalLimit !== 20 || current.innerHTML !== kanbanShell ||
+      !$("#tasks-body").innerHTML.includes("T3")) throw new Error("load more snapshot failed");
+  if (terminalLimits.slice(-2).join(",") !== "20,20") throw new Error("retry skipped a page");
+  if (calls !== 12) throw new Error("unexpected request count " + calls);
+  responses = [{total: 0, items: []}, {total: 1, items: [{id:"T4",status:"DONE"}]}];
+  await refreshTasksBoard(true);
+  if (state.boardVersion !== "after-load" || terminalLimits.pop() !== "20" ||
+      !$("#tasks-body").innerHTML.includes("T4")) throw new Error("deferred poll did not catch up");
+
+  const active = {total: 0, items: []};
+  const terminalPage = id => ({total: 35, items: [{id, status: "DONE"}]});
+  state.projectFilter = "first";
+  state.kanbanTerminalLimit = 10;
+  responses = [active, terminalPage("FIRST")];
+  await renderTasks(current);
+  let finishOld;
+  responses = [active, new Promise(resolve => { finishOld = resolve; })];
+  const oldLoad = $("#load-terminal").onclick();
+
+  state.projectFilter = "second";
+  elements.clear(); // A full render replaces the previous project's DOM nodes.
+  board = {projects: [], version: "second-1"};
+  responses = [active, terminalPage("SECOND")];
+  await render();
+  board = {projects: [], version: "second-2"};
+  responses = [active, terminalPage("UPDATED")];
+  await refreshTasksBoard(true);
+  if (state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("UPDATED"))
+    throw new Error("old load blocked new project's poll");
+  responses = [active, terminalPage("MORE")];
+  await $("#load-terminal").onclick();
+  finishOld(terminalPage("STALE"));
+  await oldLoad;
+  if (state.kanbanTerminalLimit !== 20 || terminalLimits.pop() !== "20" ||
+      state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("MORE"))
+    throw new Error("old load interfered with new project's load");
 })();
 '''
     try:
