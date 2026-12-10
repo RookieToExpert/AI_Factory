@@ -641,7 +641,7 @@ function mountTasksShell(container) {
   $("#btn-new-task").onclick = () => openNewTaskModal();
 }
 
-async function applyBoardSnapshot(data) {
+async function applyBoardSnapshot(data, terminalLimit = state.kanbanTerminalLimit) {
   if (!data || data.unchanged) return;
   const request = ++state.taskRequest;
   const projectId = state.projectFilter;
@@ -662,7 +662,7 @@ async function applyBoardSnapshot(data) {
   } else {
     [page, terminal] = await Promise.all([
       fetchPage({scope: "active", limit: 200}),
-      fetchPage({scope: "terminal", limit: state.kanbanTerminalLimit}),
+      fetchPage({scope: "terminal", limit: terminalLimit}),
     ]);
     for (let offset = 200; offset < page.total; offset += 200) {
       const extra = await fetchPage({scope: "active", limit: 200, offset});
@@ -673,6 +673,7 @@ async function applyBoardSnapshot(data) {
   const stats = $("#tasks-stats");
   const body = $("#tasks-body");
   if (!stats || !body) return;
+  state.kanbanTerminalLimit = terminalLimit;
   state.lastBoard = data;
   state.activeTaskCount = data.active_tasks || 0;
   state.boardVersion = data.version || state.boardVersion;
@@ -700,9 +701,13 @@ async function applyBoardSnapshot(data) {
       localStorage.setItem("devflow-kanban-terminal-collapsed", collapsed ? "1" : "0");
     };
     const more = $("#load-terminal");
-    if (more) more.onclick = () => withBusy(more, () => {
-      state.kanbanTerminalLimit = Math.min(200, state.kanbanTerminalLimit + 10);
-      return applyBoardSnapshot(state.lastBoard);
+    if (more) more.onclick = () => withBusy(more, async () => {
+      const nextLimit = Math.min(200, state.kanbanTerminalLimit + 10);
+      try {
+        await applyBoardSnapshot(state.lastBoard, nextLimit);
+      } catch (err) {
+        toast("加载更多已结束任务失败：" + err.message, "error");
+      }
     });
     const all = $("#all-terminal");
     if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };

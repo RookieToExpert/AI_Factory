@@ -157,6 +157,9 @@ const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
 const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
+const notices = [];
+const terminalLimits = [];
+const toast = (message, tone) => notices.push({message, tone});
 let busyButton;
 const withBusy = (button, action) => {busyButton = button; return action();};
 const storage = new Map();
@@ -186,7 +189,11 @@ async function api(url) {
   if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
   if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
   calls++;
-  return responses.shift();
+  const params = new URL(url, "http://localhost").searchParams;
+  if (params.get("scope") === "terminal") terminalLimits.push(params.get("limit"));
+  const response = responses.shift();
+  if (response instanceof Error) throw response;
+  return response;
 }
 eval(source.slice(start, end));
 const current = {innerHTML: "", get firstChild() { return this.innerHTML || null; }};
@@ -244,11 +251,19 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   }
   const more = $("#load-terminal");
   const kanbanShell = current.innerHTML;
+  responses = [{total: 0, items: []}, new Error("HTTP 500")];
+  const failedLoad = more.onclick();
+  if (state.kanbanTerminalLimit !== 10) throw new Error("pending limit committed");
+  await failedLoad;
+  if (notices.length !== 1 || notices[0].tone !== "error" || !notices[0].message.includes("HTTP 500") ||
+      state.kanbanTerminalLimit !== 10 || $("#tasks-body").innerHTML !== body || current.innerHTML !== kanbanShell)
+    throw new Error("failed load lost state or error feedback");
   responses = [{total: 0, items: []}, {total: 1, items: [{id:"T3",status:"DONE"}]}];
   await more.onclick();
   if (busyButton !== more || state.kanbanTerminalLimit !== 20 || current.innerHTML !== kanbanShell ||
       !$("#tasks-body").innerHTML.includes("T3")) throw new Error("load more snapshot failed");
-  if (calls !== 10) throw new Error("unexpected request count " + calls);
+  if (terminalLimits.slice(-2).join(",") !== "20,20") throw new Error("retry skipped a page");
+  if (calls !== 12) throw new Error("unexpected request count " + calls);
 })();
 '''
     try:
