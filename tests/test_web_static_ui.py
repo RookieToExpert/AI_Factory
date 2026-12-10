@@ -157,6 +157,7 @@ const start = source.indexOf("async function renderTasks");
 const end = source.indexOf("\nasync function openTaskDrawer", start);
 const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
 let responses = [], calls = 0;
+let board = {projects: []};
 const notices = [];
 const terminalLimits = [];
 const toast = (message, tone) => notices.push({message, tone});
@@ -185,7 +186,7 @@ function $(selector) {
   return elements.get(selector);
 }
 async function api(url) {
-  if (url.startsWith("/api/board?")) return {projects: []};
+  if (url.startsWith("/api/board?")) return board;
   if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
   if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
   calls++;
@@ -258,12 +259,28 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   if (notices.length !== 1 || notices[0].tone !== "error" || !notices[0].message.includes("HTTP 500") ||
       state.kanbanTerminalLimit !== 10 || $("#tasks-body").innerHTML !== body || current.innerHTML !== kanbanShell)
     throw new Error("failed load lost state or error feedback");
-  responses = [{total: 0, items: []}, {total: 1, items: [{id:"T3",status:"DONE"}]}];
-  await more.onclick();
+  eval(source.slice(source.indexOf("async function refreshTasksBoard"), source.indexOf('document.addEventListener("visibilitychange"')));
+  let finishLoad;
+  responses = [{total: 0, items: []}, new Promise(resolve => { finishLoad = resolve; })];
+  const retry = more.onclick();
+  document.visibilityState = "visible";
+  state.boardSeq = 0;
+  state.boardScopeKey = "*";
+  state.boardVersion = "before-load";
+  board = {projects: [], version: "after-load"};
+  const beforePoll = calls;
+  await refreshTasksBoard(true);
+  if (calls !== beforePoll || state.boardVersion !== "before-load") throw new Error("poll superseded load");
+  finishLoad({total: 1, items: [{id:"T3",status:"DONE"}]});
+  await retry;
   if (busyButton !== more || state.kanbanTerminalLimit !== 20 || current.innerHTML !== kanbanShell ||
       !$("#tasks-body").innerHTML.includes("T3")) throw new Error("load more snapshot failed");
   if (terminalLimits.slice(-2).join(",") !== "20,20") throw new Error("retry skipped a page");
   if (calls !== 12) throw new Error("unexpected request count " + calls);
+  responses = [{total: 0, items: []}, {total: 1, items: [{id:"T4",status:"DONE"}]}];
+  await refreshTasksBoard(true);
+  if (state.boardVersion !== "after-load" || terminalLimits.pop() !== "20" ||
+      !$("#tasks-body").innerHTML.includes("T4")) throw new Error("deferred poll did not catch up");
 })();
 '''
     try:
