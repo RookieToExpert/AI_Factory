@@ -8,7 +8,6 @@ const state = {
   listPage: 1,
   listPageSize: 20,
   kanbanTerminalLimit: 5,
-  loadingTerminal: false,
   kanbanTerminalCollapsed: localStorage.getItem("devflow-kanban-terminal-collapsed") === "1",
   taskRequest: 0,
   memSub: "global",
@@ -454,7 +453,7 @@ async function refreshTasksBoard(silent = false) {
     const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
     if (seq !== state.boardSeq || state.tab !== "tasks" || scopeKey !== (state.projectFilter || "*")) return;
     // Keep the current board version so the next poll can replay a deferred update.
-    if (state.loadingTerminal) return;
+    if ($("#load-terminal")?.disabled) return;
     if (!data.unchanged) {
       mountTasksShell($("#content"));
       await applyBoardSnapshot(data);
@@ -706,14 +705,10 @@ async function applyBoardSnapshot(data, terminalLimit = state.kanbanTerminalLimi
     const more = $("#load-terminal");
     if (more) more.onclick = () => withBusy(more, async () => {
       const nextLimit = Math.min(200, state.kanbanTerminalLimit + 10);
-      if (state.loadingTerminal) return;
-      state.loadingTerminal = true;
       try {
         await applyBoardSnapshot(state.lastBoard, nextLimit);
       } catch (err) {
-        toast("加载更多已结束任务失败：" + err.message, "error");
-      } finally {
-        state.loadingTerminal = false;
+        if ($("#load-terminal") === more) toast("加载更多已结束任务失败：" + err.message, "error");
       }
     });
     const all = $("#all-terminal");

@@ -162,7 +162,11 @@ const notices = [];
 const terminalLimits = [];
 const toast = (message, tone) => notices.push({message, tone});
 let busyButton;
-const withBusy = (button, action) => {busyButton = button; return action();};
+const withBusy = (button, action) => {
+  busyButton = button;
+  return runWithBusy(button, action);
+};
+const runWithBusy = eval("(" + source.slice(source.indexOf("function withBusy("), source.indexOf("const overlayStack")) + ")");
 const storage = new Map();
 const localStorage = {setItem(key, value){storage.set(key, value);}};
 const esc = (v) => String(v ?? "");
@@ -182,7 +186,7 @@ function $(selector) {
   if (selector === "#page-title") return {};
   const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
   if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
-  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", classList:{toggle(){}}});
+  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", setAttribute(){}, removeAttribute(){}, insertAdjacentHTML(){}, classList:{toggle(){}}});
   return elements.get(selector);
 }
 async function api(url) {
@@ -281,6 +285,34 @@ const current = {innerHTML: "", get firstChild() { return this.innerHTML || null
   await refreshTasksBoard(true);
   if (state.boardVersion !== "after-load" || terminalLimits.pop() !== "20" ||
       !$("#tasks-body").innerHTML.includes("T4")) throw new Error("deferred poll did not catch up");
+
+  const active = {total: 0, items: []};
+  const terminalPage = id => ({total: 35, items: [{id, status: "DONE"}]});
+  state.projectFilter = "first";
+  state.kanbanTerminalLimit = 10;
+  responses = [active, terminalPage("FIRST")];
+  await renderTasks(current);
+  let finishOld;
+  responses = [active, new Promise(resolve => { finishOld = resolve; })];
+  const oldLoad = $("#load-terminal").onclick();
+
+  state.projectFilter = "second";
+  elements.clear(); // A full render replaces the previous project's DOM nodes.
+  board = {projects: [], version: "second-1"};
+  responses = [active, terminalPage("SECOND")];
+  await render();
+  board = {projects: [], version: "second-2"};
+  responses = [active, terminalPage("UPDATED")];
+  await refreshTasksBoard(true);
+  if (state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("UPDATED"))
+    throw new Error("old load blocked new project's poll");
+  responses = [active, terminalPage("MORE")];
+  await $("#load-terminal").onclick();
+  finishOld(terminalPage("STALE"));
+  await oldLoad;
+  if (state.kanbanTerminalLimit !== 20 || terminalLimits.pop() !== "20" ||
+      state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("MORE"))
+    throw new Error("old load interfered with new project's load");
 })();
 '''
     try:
