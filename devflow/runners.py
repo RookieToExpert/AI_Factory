@@ -529,12 +529,15 @@ class CLIRunner:
             out_file = tmp_dir / "last_message.json"
 
             artifact_dir = None
+            effective_add_dirs = list(add_dirs or [])
             if isolate_release:
-                if role_cfg.cli != "codex":
-                    raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 后端")
+                if role_cfg.cli not in {"codex", "agy"}:
+                    raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 或 agy 后端")
                 artifact_dir = tmp_dir.resolve() / "artifacts"
                 artifact_dir.mkdir()
                 prompt += f"\n本次验收专用临时产物目录：{artifact_dir}"
+                if role_cfg.cli == "agy":
+                    effective_add_dirs.append(artifact_dir)
             if role_cfg.cli == "agy":
                 raw, data, session_id = self._run_agy(
                     task_id=task_id,
@@ -542,7 +545,7 @@ class CLIRunner:
                     prompt=prompt,
                     schema_file=schema_file,
                     cwd=cwd,
-                    add_dirs=add_dirs or [],
+                    add_dirs=effective_add_dirs,
                     read_only=read_only,
                     env=env,
                     live_log=live_log,

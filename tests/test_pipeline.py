@@ -979,3 +979,24 @@ def test_release_isolation_survives_capacity_retries(tmp_path, monkeypatch, back
         with pytest.raises(RuntimeError, match="发布验收需要"):
             runner.run_structured(**args)
     assert attempts == [f"{stage}-codex.live.log" for stage in stages]
+
+
+def test_release_isolation_supports_agy_backend(tmp_path, monkeypatch):
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    role = RoleConfig("release", "agy", "gemini-4-hydrogen-high", "high", 60, 30, 30)
+    seen = {}
+
+    def fake_run_agy(*, add_dirs, prompt, **kwargs):
+        seen["add_dirs"] = list(add_dirs)
+        seen["prompt"] = prompt
+        assert len(add_dirs) == 1 and add_dirs[0].is_dir()
+        assert str(add_dirs[0]) in prompt
+        return "{}", {"status": "ok"}, "agy-sid"
+
+    monkeypatch.setattr(runner, "_run_agy", fake_run_agy)
+    res = runner.run_structured(
+        task_id="T-AGY", stage="release", role_cfg=role, prompt="verify", schema={}, cwd=tmp_path
+    )
+    assert res.cli == "agy"
+    assert seen.get("add_dirs")
+
