@@ -1000,3 +1000,14 @@ def test_release_isolation_supports_agy_backend(tmp_path, monkeypatch):
     assert res.cli == "agy"
     assert seen.get("add_dirs")
 
+
+def test_task_store_connect_closes_sqlite_connections(tmp_path):
+    import sqlite3
+
+    store = TaskStore(tmp_path / "state.db")
+    with store._connect() as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
