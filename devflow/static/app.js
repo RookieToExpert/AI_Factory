@@ -563,6 +563,21 @@ function boardStatsHtml(data) {
 }
 
 function boardTasksHtml(tasks, total, terminalPayload) {
+  const tierSrcMap = {
+    manual_tag: "手动指定",
+    manual_preset: "预设指定",
+    manual_command: "手动改档",
+    rule: "关键词规则",
+    model: "模型分诊",
+    default: "未开分诊·默认",
+    fallback: "分诊失败·兜底",
+    auto_escalation: "自动升档",
+  };
+  const tierTitle = (t) => {
+    const src = t && t.tier_source ? (Object.prototype.hasOwnProperty.call(tierSrcMap, t.tier_source) ? tierSrcMap[t.tier_source] : t.tier_source) : "";
+    const reason = (t && t.tier_reason) || "";
+    return [src ? `来源：${src}` : "", reason].filter(Boolean).join(" · ");
+  };
   const terminalTasks = terminalPayload.items;
   let bodyHtml = "";
   if (state.viewMode === "kanban") {
@@ -583,7 +598,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
         <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
         ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
-        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(t.tier_reason || "")}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
+        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
         ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
       </div>`;
     }).join("")}</div>`;
@@ -595,7 +610,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
         <tbody>
           ${tasks.map((t) => `
             <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <td><strong>${esc(t.id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(t.tier_reason || "")}">${esc(t.tier)}</span>` : ""}</td>
+              <td><strong>${esc(t.id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</td>
               <td>${statusBadge(t.status)}</td>
               <td>${esc(t.project_id || "-")}</td>
               <td>${esc(t.request_text.slice(0, 80))}</td>
@@ -819,7 +834,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -875,7 +890,19 @@ async function refreshDrawer({ silent = false } = {}) {
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
-  $("#drawer-title").innerHTML = `${esc(task.id)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(task.tier_reason || "")}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
+  const drawerTierSrcMap = {
+    manual_tag: "手动指定",
+    manual_preset: "预设指定",
+    manual_command: "手动改档",
+    rule: "关键词规则",
+    model: "模型分诊",
+    default: "未开分诊·默认",
+    fallback: "分诊失败·兜底",
+    auto_escalation: "自动升档",
+  };
+  const drawerTierSrc = task.tier_source ? (Object.prototype.hasOwnProperty.call(drawerTierSrcMap, task.tier_source) ? drawerTierSrcMap[task.tier_source] : task.tier_source) : "";
+  const drawerTierTitle = [drawerTierSrc ? `来源：${drawerTierSrc}` : "", task.tier_reason || ""].filter(Boolean).join(" · ");
+  $("#drawer-title").innerHTML = `${esc(task.id)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;

@@ -18,6 +18,7 @@ cp config.example.yaml config.yaml
 - `roles` 定义任意数量的 Bot，可设置 CLI、模型、能力模式、回退模型和系统提示词。
 - `projects` 定义仓库、测试命令、默认工作流和部署驱动。
 - `workflows` 定义由 agent、测试、人审、合并和部署步骤组成的可复用链路。
+- `pipeline` 控制审批、分诊与复核：启用交叉复核需同时配置 `plan_review: true` 与 `plan_reviewer` 角色；启用分诊需 `triage: true` 与 `triage` 角色；按默认分档，交叉复核只在 L 档执行，可用 `pipeline.tiers.M.plan_review: true` 让 M 档也复核。
 - `none`、`command`、`ssh_artifact` 提供无部署、命令部署和通用构建上传部署能力。
 
 ## 常用命令

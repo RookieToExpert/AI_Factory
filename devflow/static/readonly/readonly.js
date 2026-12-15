@@ -20,6 +20,30 @@
   const ACTIVE_STATUSES = new Set(["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"]);
   const TERMINAL_STATUSES = new Set(["DONE", "FAILED", "CANCELLED"]);
 
+  const TIER_SOURCE_LABELS = {
+    manual_tag: "手动指定",
+    manual_preset: "预设指定",
+    manual_command: "手动改档",
+    rule: "关键词规则",
+    model: "模型分诊",
+    default: "未开分诊·默认",
+    fallback: "分诊失败·兜底",
+    auto_escalation: "自动升档",
+  };
+
+  function tierSourceLabel(source) {
+    const key = String(source || "").trim();
+    if (!key) return "";
+    return Object.prototype.hasOwnProperty.call(TIER_SOURCE_LABELS, key) ? TIER_SOURCE_LABELS[key] : key;
+  }
+
+  function formatTierTooltip(task) {
+    const srcLabel = tierSourceLabel(task && task.tier_source);
+    const reason = String((task && task.tier_reason) || "").trim();
+    if (srcLabel && reason) return srcLabel + " · " + reason;
+    return srcLabel || reason;
+  }
+
   function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, function (ch) {
       return {
@@ -319,13 +343,19 @@
     const reworkHtml = Number(task.rework_count || 0) > 0
       ? '<span class="ro-rework">返工 ' + esc(task.rework_count) + " 次</span>"
       : "";
+    const tierSrcLabel = tierSourceLabel(task.tier_source);
+    const tierBadgeHtml = task.tier
+      ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(formatTierTooltip(task)) + '">' +
+          esc(tierSrcLabel ? (task.tier + " · " + tierSrcLabel) : task.tier) +
+        "</span>"
+      : "";
 
     return (
       '<article class="ro-card" data-task-id="' + esc(task.id) + '" data-tone="' + esc(tone) + '" tabindex="0" role="button" aria-label="查看任务 ' + esc(task.id) + '">' +
         '<div class="ro-card-top">' +
           '<div class="ro-card-ids">' +
             '<span class="ro-task-id mono">' + esc(task.id) + "</span>" +
-            (task.tier ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(task.tier_reason || "") + '">' + esc(task.tier) + "</span>" : "") +
+            tierBadgeHtml +
             '<span class="ro-project-pill">' + esc(projLabel) + "</span>" +
           "</div>" +
           statusBadge(status) +
@@ -454,6 +484,13 @@
         }).join("") + "</ul>"
       : '<div class="ro-empty">暂无事件记录</div>';
 
+    const detailTierSrcLabel = tierSourceLabel(task.tier_source);
+    const detailTierHtml = task.tier
+      ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(formatTierTooltip(task)) + '">档位 ' +
+          esc(detailTierSrcLabel ? (task.tier + "（" + detailTierSrcLabel + "）") : task.tier) +
+        "</span>"
+      : "";
+
     return (
       '<div class="ro-detail-nav">' +
         '<button id="btn-back" type="button" class="ro-back-btn">返回任务列表</button>' +
@@ -464,7 +501,7 @@
           '<div class="ro-card-ids">' +
             '<span class="ro-task-id mono">' + esc(task.id) + "</span>" +
             '<span class="ro-project-pill">' + esc(projLabel) + "</span>" +
-            (task.tier ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(task.tier_reason || "") + '">档位 ' + esc(task.tier) + "</span>" : "") +
+            detailTierHtml +
             (task.preset ? '<span class="ro-badge" data-tone="idle">#' + esc(task.preset) + "</span>" : "") +
           "</div>" +
           statusBadge(task.status) +
@@ -787,6 +824,7 @@
     formatBeijingTime: formatBeijingTime,
     formatBeijingFull: formatBeijingFull,
     isSnapshotStale: isSnapshotStale,
+    tierSourceLabel: tierSourceLabel,
     statusBadge: statusBadge,
     groupTasks: groupTasks,
     filterTasks: filterTasks,

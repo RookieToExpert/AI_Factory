@@ -16,6 +16,7 @@ import urllib.parse
 import uuid
 
 from .config import AppConfig, load_config
+from .store import extract_tier_source
 from .web import _model_metrics
 
 EXIT_CHANGED = 0
@@ -76,6 +77,7 @@ _TASK_COLUMNS: tuple[str, ...] = (
     "preset",
     "tier",
     "tier_reason",
+    "tier_history",
     "created_at",
     "updated_at",
     "pr_number",
@@ -437,6 +439,7 @@ def build_snapshot(
             "preset": row.get("preset"),
             "tier": str(row["tier"]) if row.get("tier") is not None else None,
             "tier_reason": str(row["tier_reason"]) if row.get("tier_reason") is not None else None,
+            "tier_source": extract_tier_source(row.get("tier_history")),
             "created_at": str(row.get("created_at") or ""),
             "updated_at": str(row.get("updated_at") or ""),
             "pr_number": int(row["pr_number"]) if row.get("pr_number") is not None else None,

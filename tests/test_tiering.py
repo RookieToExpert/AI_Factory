@@ -824,7 +824,7 @@ def test_tier_metrics_api_and_sensitive_paths_project_persistence(tmp_path: Path
 def test_export_includes_tier_and_config_example_loads_triage(tmp_path: Path):
     example = Path(__file__).parents[1] / "config.example.yaml"
     example_cfg = load_config(example)
-    assert example_cfg.pipeline.triage is False
+    assert example_cfg.pipeline.triage is True
     assert "triage" in example_cfg.roles
     assert example_cfg.roles["triage"].cli == "agy"
     assert example_cfg.roles["triage"].model == "gemini-4-hydrogen-low"
