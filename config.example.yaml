@@ -41,6 +41,15 @@ feishu:
       env_file: ~/dev/devflow/bots/release.env
 
 roles:
+  # 需求分诊角色（可选，不绑定飞书；pipeline.triage: true 时在 Plan 之前快速判定 S/M/L 档位，只读不探查代码）
+  triage:
+    cli: agy
+    model: gemini-4-hydrogen-low
+    effort: low
+    description: 需求分诊器：仅根据需求原文、项目元信息与仓库顶层目录快速判定需求档位（S/M/L）与风险标签
+    timeout_sec: 120
+    idle_timeout_sec: 60
+    heartbeat_sec: 120
   supervisor:
     cli: agy
     model: gemini-4-carbon-high
@@ -127,6 +136,28 @@ pipeline:
   # 方案交叉复核流程：supervisor 出方案 -> plan_reviewer 只读对照代码镜像核实 ->
   # 若判 revise 则自动退回 supervisor 修订最多 1 轮（不再二次复核），随后交由人工确认（#fast 任务自动跳过）
   plan_review: true
+  # 需求分档分诊（默认 false = 保持既有行为；开启后按 S/M/L 分档执行，开发后按 diff 规模与敏感路径自动兜底升档）
+  triage: false
+  # 各档位策略覆盖（可选；未配置时采用内置默认：S 轻量快速、M 常规、L 强制方案复核 + heavy）
+  tiers:
+    S:
+      supervisor_model: gemini-4-neon-medium
+      plan_review: false
+      dev_effort: medium
+      audit_mode: diff_only
+    M:
+      plan_review: false
+      audit_mode: full
+    L:
+      plan_review: true
+      audit_mode: full
+      effort_preset: heavy
+  # 开发后自动兜底升档阈值（按 base_sha..head_sha 的改动文件数和增删总行数统计，只升不降）
+  escalation:
+    max_files_S: 3
+    max_lines_S: 120
+    max_files_M: 10
+    max_lines_M: 600
   max_rework: 2
   merge_method: squash
   abort_on_empty_diff: true
@@ -150,6 +181,10 @@ projects:
     # Optional local read-only/shared paths linked into the worktree.
     # shared_links:
     #   - {source: ~/.cache/ai_factory, target: .cache/ai_factory}
+    # 敏感路径 glob 列表（可选；开发 diff 命中任意路径时自动升档至 L）
+    # sensitive_paths:
+    #   - "devflow/web.py"
+    #   - "**/auth/*"
     deploy:
       type: none
       # Optional post-deploy live verification (supported on all deploy types):

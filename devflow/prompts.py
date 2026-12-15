@@ -13,6 +13,17 @@ from typing import Any
 from .config import AppConfig, ProjectConfig
 
 
+TRIAGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "tier": {"type": "string", "enum": ["S", "M", "L"]},
+        "reason": {"type": "string"},
+        "risk_flags": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["tier", "reason", "risk_flags"],
+}
+
 PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -223,6 +234,55 @@ def format_audit_diff(diff_text: str, max_chars: int = 80_000) -> str:
     return (summary + "\n".join(selected))[:max_chars]
 
 
+def build_triage_prompt(
+    cfg: AppConfig,
+    request_text: str,
+    project: ProjectConfig | None = None,
+    top_level_entries: list[str] | None = None,
+    bot_name: str = "",
+    custom_system_prompt: str = "",
+) -> str:
+    if project is not None:
+        proj_block = (
+            f"- 项目 ID：`{project.id}`\n"
+            f"- 项目名称：{project.label}\n"
+            f"- 技术栈：{project.stack or '（未注明）'}"
+        )
+    else:
+        proj_lines = [
+            f"- `{pid}` ({p.label}): stack={p.stack or '未注明'}"
+            for pid, p in cfg.projects.items()
+        ]
+        proj_block = "候选项目尚未确定，已托管项目列表：\n" + ("\n".join(proj_lines) or "- （无）")
+
+    entries = list(top_level_entries or [])[:200]
+    if entries:
+        dir_block = "\n".join(f"- `{item}`" for item in entries)
+    else:
+        dir_block = "- （无顶层目录信息）"
+
+    return f"""你是需求分诊器（{bot_name or 'triage'}），负责在正式架构规划前快速判定本次研发需求的复杂度与风险档位（`S` / `M` / `L`）。
+{custom_system_prompt}
+## 严格约束
+1. **禁止探查代码与执行命令**：不要读取仓库源码文件、不要执行 shell 命令，仅依据下方给出的需求原文、项目元信息和仓库顶层目录清单做快速分诊。
+2. **输出严格 JSON**：必须符合 `TRIAGE_SCHEMA`，`tier` 只能是 `"S"` / `"M"` / `"L"`，`reason` 用一句简洁中文说明分档依据（不超过 80 字），`risk_flags` 列出识别到的风险标签（无风险则填 `[]`）。
+
+## 分档标准
+- **`S`（小改）**：局部小改动、文案/样式/配置微调、单一参数或小 Bug 修复，预计改动文件少（≤ 3 个文件、≤ 120 行）且影响面局限、无高风险域。
+- **`M`（常规）**：标准新功能或中等缺陷修复，涉及多个文件/模块联动、接口/UI 常规变更，预计改动规模中等（≤ 10 个文件、≤ 600 行），无高危风险。
+- **`L`（复杂/高风险）**：跨模块架构改动、大范围重构，或涉及认证/鉴权/权限/token/密钥/数据迁移/删除/部署/数据库 schema/安全边界等高风险领域，或不确定性高。
+
+## 项目信息
+{proj_block}
+
+## 镜像仓库顶层目录（最多 200 项）
+{dir_block}
+
+## 用户原始需求
+{request_text}
+"""
+
+
 def build_plan_prompt(
     cfg: AppConfig,
     request_text: str,
@@ -292,6 +352,7 @@ def build_plan_review_prompt(
     custom_system_prompt: str = "",
     host_capabilities: str = "",
     attachments: list[str] | None = None,
+    diff_text: str = "",
 ) -> str:
     repo_dir = cfg.repos_dir / project.id
     notes_block = ""
@@ -303,6 +364,12 @@ def build_plan_review_prompt(
     if attachments:
         attach_lines = "\n".join(f"- `{p}`" for p in attachments)
         attach_block = f"\n\n## 用户附带的本地截图（必要时直接读取核实）\n{attach_lines}"
+    diff_block = ""
+    if diff_text.strip():
+        diff_block = (
+            "\n\n## 当前开发实现的 Git Diff（升档补审参考，请结合方案与真实改动核实风险与遗漏）\n```diff\n"
+            f"{format_audit_diff(diff_text, max_chars=30_000)}\n```"
+        )
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
     test_cmds = json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)
@@ -325,7 +392,7 @@ def build_plan_review_prompt(
 ```json
 {json.dumps(plan, ensure_ascii=False, indent=2)}
 ```
-{memory_block}{host_block}
+{diff_block}{memory_block}{host_block}
 
 ## 核实维度与硬性纪律
 1. **严格只读**：只读取代码镜像与配置核实事实，**严禁修改任何文件、提交代码或执行写操作**。
@@ -488,6 +555,8 @@ def build_audit_prompt(
     previous_reviews: list[dict[str, Any]] | None = None,
     incremental_diff: str = "",
     host_capabilities: str = "",
+    audit_mode: str = "full",
+    extra_review_notes: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     diff_view = format_audit_diff(diff_text, max_chars=80_000)
@@ -501,6 +570,19 @@ def build_audit_prompt(
     if attempt > 1 and incremental_diff.strip():
         incremental_block = "\n\n## 本轮返工增量 Diff（上轮提交 -> 本轮提交）\n```diff\n" + format_audit_diff(incremental_diff, max_chars=30_000) + "\n```"
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
+    audit_mode_block = ""
+    if str(audit_mode or "full").strip().lower() == "diff_only":
+        audit_mode_block = (
+            "\n\n## 审计范围模式：仅审 Diff（diff_only）\n"
+            "本次为轻量档位审查：请**仅基于上方提供的真实 Git Diff、方案与编排器独立测试结果进行审查**，"
+            "**不要做全仓代码探查或运行耗时命令**，确认改动正确、无明显缺陷与回归后直接输出 JSON 结论。"
+        )
+    extra_review_block = ""
+    if extra_review_notes.strip():
+        extra_review_block = (
+            "\n\n## 升档补审：方案交叉复核意见（请作为额外重点审计意见逐条核查）\n"
+            f"{extra_review_notes.strip()}"
+        )
 
     return f"""你是独立代码审计工程师（{bot_name or 'audit'}），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
 {custom_system_prompt}
@@ -525,7 +607,7 @@ def build_audit_prompt(
 {diff_view}
 ```
 
-{reviews_block}{incremental_block}{host_block}{memory_block}
+{reviews_block}{incremental_block}{extra_review_block}{audit_mode_block}{host_block}{memory_block}
 
 ## 审核原则（严格但务实，绝不吹毛求疵踢皮球）
 1. **必须打回 (`changes_requested`)** 的情况：

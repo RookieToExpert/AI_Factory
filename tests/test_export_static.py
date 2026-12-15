@@ -134,6 +134,9 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         error_message=long_error,
         plan_json=json.dumps(plan_payload, ensure_ascii=False),
         last_review_json=json.dumps({"blocking_issues": ["LAST_REVIEW_SENTINEL"]}),
+        tier="L",
+        tier_reason="命中高风险关键词：security",
+        tier_history=json.dumps([{"from": None, "to": "L", "reason": "TIER_HISTORY_SHOULD_NOT_EXPORT"}]),
     )
     store.append_user_note(task.id, "PLANNING", "USER_NOTE_SENTINEL")
 
@@ -204,6 +207,7 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "/var/private/shared",
         "ARCH_NOTE_NOT_IN_ALLOWLIST",
         "DROP_ME",
+        "TIER_HISTORY_SHOULD_NOT_EXPORT",
     ):
         assert forbidden not in raw_js
 
@@ -230,6 +234,8 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "status",
         "request_text",
         "preset",
+        "tier",
+        "tier_reason",
         "created_at",
         "updated_at",
         "pr_number",
@@ -243,6 +249,8 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "events",
     }
     assert set(exported_task.keys()) == expected_task_keys
+    assert exported_task["tier"] == "L"
+    assert exported_task["tier_reason"] == "命中高风险关键词：security"
     assert exported_task["pr_number"] == 42
     assert exported_task["rework_count"] == 1
     assert exported_task["dev_round"] == 2
@@ -464,6 +472,8 @@ def test_export_opens_db_readonly_without_mutating_file_or_legacy_schema(tmp_pat
         assert snap is not None
         assert snap["tasks"][0]["id"] == "DF-1215-001"
         assert snap["tasks"][0]["dev_round"] == 0
+        assert snap["tasks"][0]["tier"] is None
+        assert snap["tasks"][0]["tier_reason"] is None
     finally:
         os.chmod(db_path, 0o644)
 

@@ -23,6 +23,18 @@ class TestReport:
     output: str
 
 
+@dataclass(frozen=True)
+class DiffStats:
+    files: tuple[str, ...]
+    file_count: int
+    lines_added: int
+    lines_deleted: int
+
+    @property
+    def total_lines(self) -> int:
+        return self.lines_added + self.lines_deleted
+
+
 def _run(
     argv: list[str],
     *,
@@ -243,6 +255,87 @@ def get_diff_between(cfg: AppConfig, wt_path: Path, from_sha: str | None, to_sha
     except Exception:
         return ""
     return proc.stdout if proc.returncode == 0 else ""
+
+
+def _normalize_numstat_path(raw_path: str) -> str:
+    """Normalize git diff --numstat path (handling rename syntax like `dir/{a => b}` or `a => b`)."""
+    text = raw_path.strip()
+    if " => " not in text:
+        return text
+    brace_match = re.match(r"^(.*)\{[^}]* => ([^}]*)\}(.*)$", text)
+    if brace_match:
+        prefix, new_part, suffix = brace_match.groups()
+        return re.sub(r"//+", "/", f"{prefix}{new_part}{suffix}").lstrip("/")
+    return text.rsplit(" => ", 1)[-1].strip()
+
+
+def parse_diff_text_stats(diff_text: str) -> DiffStats:
+    """Fallback diff statistics parser from unified diff text when git numstat is unavailable."""
+    if not diff_text:
+        return DiffStats(files=(), file_count=0, lines_added=0, lines_deleted=0)
+    files: list[str] = []
+    seen: set[str] = set()
+    added = 0
+    deleted = 0
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
+            path = m.group(2) if m else line.removeprefix("diff --git ").strip()
+            if path and path not in seen:
+                seen.add(path)
+                files.append(path)
+        elif line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            deleted += 1
+    return DiffStats(files=tuple(files), file_count=len(files), lines_added=added, lines_deleted=deleted)
+
+
+def get_diff_numstat(
+    cfg: AppConfig,
+    wt_path: Path | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    *,
+    fallback_diff_text: str = "",
+) -> DiffStats:
+    """Compute changed files and added/deleted lines via `git diff --numstat base_sha..head_sha`."""
+    if wt_path and (wt_path / ".git").exists() and base_sha and head_sha and base_sha != head_sha:
+        try:
+            proc = _run(
+                ["git", "diff", "--numstat", f"{base_sha}..{head_sha}"],
+                cwd=wt_path,
+                env=build_subprocess_env(cfg),
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0:
+                files: list[str] = []
+                added_total = 0
+                deleted_total = 0
+                for raw_line in proc.stdout.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    parts = raw_line.split("\t", 2)
+                    if len(parts) != 3:
+                        continue
+                    add_s, del_s, path_s = parts
+                    norm_path = _normalize_numstat_path(path_s)
+                    if norm_path:
+                        files.append(norm_path)
+                    if add_s.isdigit():
+                        added_total += int(add_s)
+                    if del_s.isdigit():
+                        deleted_total += int(del_s)
+                return DiffStats(
+                    files=tuple(files),
+                    file_count=len(files),
+                    lines_added=added_total,
+                    lines_deleted=deleted_total,
+                )
+        except Exception:
+            pass
+    return parse_diff_text_stats(fallback_diff_text)
 
 
 def _resolve_test_command(cmd: tuple[str, ...], wt_path: Path, env: dict[str, str]) -> list[str]:

@@ -325,6 +325,7 @@
         '<div class="ro-card-top">' +
           '<div class="ro-card-ids">' +
             '<span class="ro-task-id mono">' + esc(task.id) + "</span>" +
+            (task.tier ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(task.tier_reason || "") + '">' + esc(task.tier) + "</span>" : "") +
             '<span class="ro-project-pill">' + esc(projLabel) + "</span>" +
           "</div>" +
           statusBadge(status) +
@@ -463,6 +464,7 @@
           '<div class="ro-card-ids">' +
             '<span class="ro-task-id mono">' + esc(task.id) + "</span>" +
             '<span class="ro-project-pill">' + esc(projLabel) + "</span>" +
+            (task.tier ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(task.tier_reason || "") + '">档位 ' + esc(task.tier) + "</span>" : "") +
             (task.preset ? '<span class="ro-badge" data-tone="idle">#' + esc(task.preset) + "</span>" : "") +
           "</div>" +
           statusBadge(task.status) +

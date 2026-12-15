@@ -191,7 +191,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     task_summary = [{k: d.get(k) for k in (
         "id", "status", "project_id", "updated_at", "request_text", "pr_number",
         "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
-        "rework_count",
+        "rework_count", "tier", "tier_reason",
     )} for d in task_data]
     summary = {
         "counts": counts,
@@ -308,6 +308,54 @@ def _model_metrics(orch, cfg) -> dict:
             except (TypeError, ValueError, json.JSONDecodeError):
                 pass
     return metrics
+
+
+def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
+    """Aggregate terminal tier_outcome events by tier (S/M/L) for threshold calibration."""
+    buckets: dict[str, dict[str, float | int]] = {
+        t: {"tasks": 0, "duration_sum": 0.0, "rework_sum": 0, "escalated_count": 0}
+        for t in ("S", "M", "L")
+    }
+    events = orch.store.list_recent_events(5000)
+    for event in events:
+        if event.get("kind") != "tier_outcome":
+            continue
+        try:
+            payload = json.loads(event.get("payload_json") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        tier = str(payload.get("tier") or "M").strip().upper()
+        if tier not in buckets:
+            tier = "M"
+        b = buckets[tier]
+        b["tasks"] = int(b["tasks"]) + 1
+        dur = payload.get("total_duration_sec")
+        if not isinstance(dur, (int, float)):
+            stage_durs = payload.get("stage_durations")
+            if isinstance(stage_durs, dict):
+                dur = sum(float(v) for v in stage_durs.values() if isinstance(v, (int, float)))
+            else:
+                dur = 0.0
+        b["duration_sum"] = float(b["duration_sum"]) + float(dur)
+        b["rework_sum"] = int(b["rework_sum"]) + int(payload.get("rework_count") or 0)
+        if payload.get("escalated"):
+            b["escalated_count"] = int(b["escalated_count"]) + 1
+
+    result: dict[str, dict[str, int | float]] = {}
+    for tier in ("S", "M", "L"):
+        b = buckets[tier]
+        count = int(b["tasks"])
+        esc_count = int(b["escalated_count"])
+        result[tier] = {
+            "tasks": count,
+            "avg_duration_sec": round(float(b["duration_sum"]) / count, 2) if count else 0.0,
+            "avg_rework": round(int(b["rework_sum"]) / count, 2) if count else 0.0,
+            "escalated_count": esc_count,
+            "escalation_rate": round(esc_count / count, 4) if count else 0.0,
+        }
+    return result
 
 
 def _cleanup_terminal_worktrees(orch) -> list[str]:
@@ -575,7 +623,7 @@ def make_handler(orch, scheduler):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -584,6 +632,7 @@ def make_handler(orch, scheduler):
             if path == "/api/bots": return self._send(200, [_bot_dict(r, v, r in orch.cfg.feishu.bots) for r, v in orch.cfg.roles.items()])
             if path == "/api/workflows": return self._send(200, [_workflow_dict(w) for w in orch.cfg.workflows.values()])
             if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
+            if path == "/api/metrics/tiers": return self._send(200,_tier_metrics(orch))
             return self._send(404,{"error":"not found"})
         def do_POST(self):
             cfg = orch.cfg
