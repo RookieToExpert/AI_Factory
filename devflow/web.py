@@ -29,6 +29,7 @@ _STATIC_TEXT = {
     "index.html": "text/html; charset=utf-8",
     "styles.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
 }
 _FONT_RE = re.compile(r"fonts/[a-z0-9-]{1,80}\.woff2")
 _HOST_FORBIDDEN_CHARS = set("/\\?#@ \t\r\n")
@@ -420,9 +421,7 @@ def make_handler(orch, scheduler):
             if path == "/api/auth/status":
                 ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
             if path == "/favicon.ico":
-                self.send_response(204)
-                self.end_headers()
-                return
+                return self._serve_static("favicon.svg")
             if path == "/" or path.startswith("/static/"):
                 name = "index.html" if path == "/" else path.removeprefix("/static/")
                 return self._serve_static(name)

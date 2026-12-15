@@ -31,9 +31,16 @@ def test_static_assets_and_font_cache_headers(tmp_path: Path):
     orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
     handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
     try:
+        favicon_bytes = (STATIC / "favicon.svg").read_bytes()
+        assert b"<svg" in favicon_bytes and b"var(" not in favicon_bytes
+        with urlopen(handle.url + "/static/favicon.svg", timeout=5) as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"].startswith("image/svg+xml")
+            assert response.read() == favicon_bytes
         with urlopen(handle.url + "/favicon.ico", timeout=5) as response:
-            assert response.status == 204
-            assert response.read() == b""
+            assert response.status == 200
+            assert response.headers["Content-Type"].startswith("image/svg+xml")
+            assert response.read() == favicon_bytes
         for path, mime in (("/", "text/html"), ("/static/styles.css", "text/css"), ("/static/app.js", "text/javascript")):
             with urlopen(handle.url + path, timeout=5) as response:
                 assert response.status == 200
@@ -61,6 +68,8 @@ def test_static_ui_contract_and_contrast():
         assert token in css
     assert "Inter" not in css
     assert 'role="dialog"' in html and 'aria-modal="true"' in html
+    assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in html
+    assert '<link rel="apple-touch-icon" href="/static/favicon.svg">' in html
     assert 'aria-live="polite"' in html and 'data-theme' in html
     refs = re.findall(r"url\(['\"]?/static/fonts/([^'\")]+)", css)
     assert refs and all((STATIC / "fonts" / ref).is_file() for ref in refs)
