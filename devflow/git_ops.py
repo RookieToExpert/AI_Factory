@@ -422,10 +422,21 @@ def rebase_worktree_onto_default(
         check=False,
     )
     if reb.returncode != 0:
-        status_out = _run(["git", "status", "--short"], cwd=wt_path, env=env, timeout=30, check=False).stdout.strip()
-        detail = ((status_out + "\n") if status_out else "") + ((reb.stderr or reb.stdout or "").strip()[-800:])
+        status_raw = _run(["git", "status", "--short"], cwd=wt_path, env=env, timeout=30, check=False).stdout
+        status_out = status_raw.strip()
+        raw_err = (reb.stderr or reb.stdout or "").strip()[-800:]
+        detail = ((status_out + "\n") if status_out else "") + raw_err
+        conflict_codes = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+        has_conflict_status = any(
+            len(line) >= 2 and line[:2] in conflict_codes
+            for line in status_raw.splitlines()
+        )
+        combined_err = "\n".join(part for part in (reb.stderr or "", reb.stdout or "") if part)
+        has_conflict = has_conflict_status or ("CONFLICT" in combined_err)
         _run(["git", "rebase", "--abort"], cwd=wt_path, env=env, timeout=30, check=False)
-        raise RuntimeError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
+        if has_conflict:
+            raise RuntimeError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
+        raise RuntimeError(f"rebase 失败（目标 `{project.default_branch}`），已自动中止 rebase：\n{detail.strip()}")
 
     new_head = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
     _push_branch_force_with_lease(wt_path, branch, env)
