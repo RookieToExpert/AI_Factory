@@ -30,3 +30,5 @@ cp config.example.yaml config.yaml
 ```
 
 所有 Bot 和工作流也可以从 Web Console 的 Bot 中心与工作流编排页面动态维护，保存后立即热重载。
+
+如需在手机上远程查看任务进度与方案，可参考 [只读看板快照部署指南（Cloudflare Pages + Access）](docs/readonly-dashboard.md)。

@@ -19,6 +19,7 @@ from .store import TaskStore
 from .scheduler import ScheduleRunner
 from .web import start_web_server
 from .project_admin import probe_github_repo, save_project
+from .export_static import DEFAULT_TASK_LIMIT, run_export_cli
 
 
 def _setup_logging(log_dir: Path) -> None:
@@ -179,6 +180,15 @@ def cmd_add_project(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_static(args: argparse.Namespace) -> int:
+    return run_export_cli(
+        config_path=args.config,
+        out_dir=args.out,
+        limit=args.limit,
+        empty=bool(args.empty),
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Interactive local CLI run (stdout notifier, no Feishu needed for testing)."""
     dns_fallback.install()
@@ -249,6 +259,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run one task interactively in local terminal (no Feishu)")
     p_run.add_argument("request", help="Requirement text")
 
+    p_export = sub.add_parser("export-static", help="Export read-only static snapshot for Pages deployment")
+    p_export.add_argument("--out", required=True, help="Output directory for static snapshot")
+    p_export.add_argument("--limit", type=int, default=DEFAULT_TASK_LIMIT, help="Max tasks to export (default: 200)")
+    p_export.add_argument("--empty", action="store_true", help="Export an empty placeholder snapshot with no tasks")
+
     args = parser.parse_args(argv)
     return {
         "serve": cmd_serve,
@@ -259,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         "init-repos": cmd_init_repos,
         "status": cmd_status,
         "run": cmd_run,
+        "export-static": cmd_export_static,
     }[args.command](args)
 
 

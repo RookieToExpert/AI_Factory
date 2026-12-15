@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0f1011">
+  <title>AI Factory · 只读看板快照</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="apple-touch-icon" href="./favicon.svg">
+  <link rel="stylesheet" href="./readonly.css">
+</head>
+<body>
+  <div id="app" class="ro-app">
+    <header class="ro-topbar">
+      <div class="ro-topbar-inner">
+        <div class="ro-brand">
+          <svg class="ro-brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="6" fill="currentColor"/>
+            <path d="M9 9h6v6H9zm8 8h6v6h-6zM17 9h6v6h-6zM9 17h6v6H9z" fill="var(--signal-fg)"/>
+          </svg>
+          <div class="ro-brand-text">
+            <div class="ro-brand-row">
+              <span class="ro-brand-title">AI Factory</span>
+              <span class="ro-badge" data-tone="signal">只读快照</span>
+            </div>
+            <div class="ro-updated-row">
+              <span id="snapshot-updated" class="ro-updated">数据加载中…</span>
+              <span id="snapshot-stale" class="ro-badge ro-stale hidden" data-tone="signal" role="status">快照可能已过期</span>
+            </div>
+          </div>
+        </div>
+        <button id="btn-theme" type="button" class="ro-theme-btn" aria-label="切换深浅色主题">浅色</button>
+      </div>
+    </header>
+
+    <main id="main-content" class="ro-main" aria-live="polite"></main>
+
+    <footer class="ro-footer">
+      <p>操作请在飞书或本地控制台进行</p>
+    </footer>
+  </div>
+  <script src="./data.js"></script>
+  <script src="./readonly.js"></script>
+</body>
+</html>
