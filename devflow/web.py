@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,133 @@ _STATIC_TEXT = {
     "app.js": "text/javascript; charset=utf-8",
 }
 _FONT_RE = re.compile(r"fonts/[a-z0-9-]{1,80}\.woff2")
+_HOST_FORBIDDEN_CHARS = set("/\\?#@ \t\r\n")
+
+
+def _extract_host_parts(raw_host: str | None) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host header into (lowercase hostname, optional port) or None if invalid."""
+    if not raw_host:
+        return None
+    text = raw_host.strip()
+    if not text or any(ch in _HOST_FORBIDDEN_CHARS for ch in text):
+        return None
+    if text.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", text)
+        if not m:
+            return None
+        inner = m.group(1)
+        port_s = m.group(2)
+        try:
+            ipaddress.ip_address(inner.split("%", 1)[0])
+        except ValueError:
+            return None
+        port = int(port_s) if port_s else None
+        if port is not None and not (1 <= port <= 65535):
+            return None
+        return inner.lower(), port
+    if text.count(":") > 1:
+        try:
+            ipaddress.ip_address(text.split("%", 1)[0])
+        except ValueError:
+            return None
+        return text.lower(), None
+    if ":" in text:
+        host, port_s = text.rsplit(":", 1)
+        if not host or not port_s.isdigit():
+            return None
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            return None
+        return host.lower(), port
+    return text.lower(), None
+
+
+def _normalize_origin(raw_origin: str | None) -> str | None:
+    """Normalize an HTTP(S) origin or URL to scheme://host[:non-default-port]."""
+    if not raw_origin:
+        return None
+    text = raw_origin.strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    parts = _extract_host_parts(parsed.netloc)
+    if parts is None:
+        return None
+    hostname, port = parts
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_display}:{port}" if port is not None else f"{scheme}://{host_display}"
+
+
+def _configured_allowed_hosts(cfg) -> set[str]:
+    """Collect configured domain/host allowlist from public_url, allowed_origins, and allowed_hosts."""
+    allowed: set[str] = set()
+    for url in (cfg.web.public_url, *(cfg.web.allowed_origins or ())):
+        if not url or not str(url).strip():
+            continue
+        norm = _normalize_origin(str(url))
+        if norm:
+            parts = _extract_host_parts(urlparse(norm).netloc)
+            if parts:
+                allowed.add(parts[0])
+    for entry in (cfg.web.allowed_hosts or ()):
+        text = str(entry).strip()
+        if not text:
+            continue
+        if "://" in text:
+            norm = _normalize_origin(text)
+            if norm:
+                parts = _extract_host_parts(urlparse(norm).netloc)
+                if parts:
+                    allowed.add(parts[0])
+        else:
+            parts = _extract_host_parts(text)
+            if parts:
+                allowed.add(parts[0])
+    return allowed
+
+
+def _is_host_allowed(raw_host: str | None, cfg) -> bool:
+    parts = _extract_host_parts(raw_host)
+    if parts is None:
+        return False
+    hostname, _ = parts
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        ipaddress.ip_address(hostname.split("%", 1)[0])
+        return True
+    except ValueError:
+        pass
+    return hostname in _configured_allowed_hosts(cfg)
+
+
+def _allowed_origins_for_request(raw_host: str | None, cfg) -> set[str]:
+    allowed: set[str] = set()
+    parts = _extract_host_parts(raw_host)
+    if parts is not None:
+        hostname, port = parts
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        host_with_port = f"{host_display}:{port}" if port is not None else host_display
+        for scheme in ("http", "https"):
+            norm = _normalize_origin(f"{scheme}://{host_with_port}")
+            if norm:
+                allowed.add(norm)
+    for url in (cfg.web.public_url, *(cfg.web.allowed_origins or ())):
+        if url and str(url).strip():
+            norm = _normalize_origin(str(url))
+            if norm:
+                allowed.add(norm)
+    return allowed
 
 
 def _json_default(value):
@@ -235,6 +363,37 @@ def make_handler(orch, scheduler):
             val = next((x.split("=",1)[1] for x in cookie.split("; ") if x.startswith("devflow_session=")), "")
             expected = hmac.new(token.encode(), b"devflow-session", hashlib.sha256).hexdigest()
             return bool(val and hmac.compare_digest(val, expected)), required, local
+        def _check_host(self):
+            if not _is_host_allowed(self.headers.get("Host"), orch.cfg):
+                self._send(403, {"error": "forbidden host"})
+                return False
+            return True
+        def _has_request_body(self):
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                return True
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len:
+                return False
+            try:
+                return int(raw_len) > 0
+            except ValueError:
+                return True
+        def _check_write_request(self, *, require_json_body: bool):
+            if not self._check_host():
+                return False
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is not None:
+                norm_origin = _normalize_origin(raw_origin)
+                if not norm_origin or norm_origin not in _allowed_origins_for_request(self.headers.get("Host"), orch.cfg):
+                    self._send(403, {"error": "forbidden origin"})
+                    return False
+            if require_json_body and self._has_request_body():
+                ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                media_type = ctype.split(";", 1)[0].strip()
+                if media_type != "application/json":
+                    self._send(415, {"error": "Content-Type must be application/json"})
+                    return False
+            return True
         def _guard(self):
             ok, required, local = self._auth()
             if not ok: self._send(401, {"error":"authentication required"}); return False
@@ -256,6 +415,8 @@ def make_handler(orch, scheduler):
         def do_GET(self):
             cfg = orch.cfg
             u = urlparse(self.path); path = u.path
+            if path.startswith("/api/") and not self._check_host():
+                return
             if path == "/api/auth/status":
                 ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
             if path == "/favicon.ico":
@@ -427,6 +588,7 @@ def make_handler(orch, scheduler):
             return self._send(404,{"error":"not found"})
         def do_POST(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=True): return
             path=urlparse(self.path).path
             if path == "/api/auth/login":
                 token=_token(cfg); supplied=str(self._body().get("token", ""))
@@ -520,6 +682,7 @@ def make_handler(orch, scheduler):
             return self._send(404,{"error":"not found"})
         def do_PUT(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=True): return
             if not self._guard(): return
             path=urlparse(self.path).path; body=self._body()
             if path == "/api/memory":
@@ -554,6 +717,7 @@ def make_handler(orch, scheduler):
             return self._send(404,{"error":"not found"})
         def do_DELETE(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=False): return
             if not self._guard(): return
             path=urlparse(self.path).path
             m=re.fullmatch(r"/api/projects/([^/]+)",path)

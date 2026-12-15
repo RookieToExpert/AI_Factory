@@ -19,6 +19,8 @@ web:
   auth_token_file: ~/dev/devflow/bots/web_token
   require_auth_local: false
   # public_url: "" # Optional override for clickable links in Feishu cards (auto-detects LAN IP by default)
+  # allowed_origins: [] # Additional allowed Origin URLs for cross-origin / reverse-proxy access (e.g. ["https://devflow.example.com"])
+  # allowed_hosts: [] # Additional allowed Host header hostnames for domain / reverse-proxy access (e.g. ["devflow.example.com"])
 
 feishu:
   chat_id: oc_replace_with_your_group_chat_id

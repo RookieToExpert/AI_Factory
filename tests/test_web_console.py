@@ -46,7 +46,14 @@ class _DummyRunner:
         )
 
 
-def _write_temp_config(tmp_path: Path, *, require_auth_local: bool = False) -> tuple[Path, AppConfig]:
+def _write_temp_config(
+    tmp_path: Path,
+    *,
+    require_auth_local: bool = False,
+    public_url: str = "",
+    allowed_origins: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+) -> tuple[Path, AppConfig]:
     bots_dir = tmp_path / "bots"
     bots_dir.mkdir(parents=True, exist_ok=True)
     for role in ("supervisor", "dev", "audit", "release"):
@@ -65,6 +72,9 @@ def _write_temp_config(tmp_path: Path, *, require_auth_local: bool = False) -> t
             "port": 0,
             "auth_token_file": str(bots_dir / "web_token"),
             "require_auth_local": require_auth_local,
+            "public_url": public_url,
+            "allowed_origins": allowed_origins or [],
+            "allowed_hosts": allowed_hosts or [],
         },
         "feishu": {
             "chat_id": "oc_test",
@@ -346,5 +356,154 @@ def test_web_board_snapshot_auth_filter_version_and_no_subprocess(tmp_path: Path
         code, changed, _ = _http_json(f"{base}/api/board?since={board['version']}", headers=auth)
         assert code == 200 and changed["version"] != board["version"] and changed["tasks"][0]["status"] == "DONE"
         assert calls == []
+    finally:
+        handle.stop()
+
+
+def test_web_csrf_origin_content_type_and_host_protection(tmp_path: Path):
+    import http.client
+
+    _, cfg = _write_temp_config(
+        tmp_path,
+        require_auth_local=False,
+        public_url="https://pub.example.test",
+        allowed_origins=["https://console.example.test:8443"],
+        allowed_hosts=["proxy.example.test"],
+    )
+    assert cfg.web.allowed_origins == ("https://console.example.test:8443",)
+    assert cfg.web.allowed_hosts == ("proxy.example.test",)
+
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    port = handle.server.server_address[1]
+
+    def raw_req(method: str, path: str, *, body: bytes | None = None, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            hdrs = dict(headers or {})
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+        finally:
+            conn.close()
+
+    try:
+        project_body = json.dumps({
+            "id": "demo_csrf",
+            "label": "Demo CSRF",
+            "repository": "owner/demo",
+            "default_branch": "main",
+            "aliases": ["demo_csrf"],
+            "stack": "Python",
+            "description": "test",
+            "test_commands": [],
+            "deploy": {"type": "none"},
+        }).encode("utf-8")
+
+        # 1. Cross-site Origin on POST/DELETE rejected with 403 (including auth endpoints)
+        status, _ = raw_req(
+            "POST", "/api/projects", body=project_body,
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+        )
+        assert status == 403
+        assert "demo_csrf" not in orch.cfg.projects
+
+        status, _ = raw_req(
+            "POST", "/api/auth/login", body=json.dumps({"token": _token(cfg)}).encode("utf-8"),
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+        )
+        assert status == 403
+
+        status, _ = raw_req(
+            "POST", "/api/auth/logout",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example"},
+        )
+        assert status == 403
+
+        status, _ = raw_req(
+            "DELETE", "/api/projects/rayctl",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example"},
+        )
+        assert status == 403
+
+        # 2. Origin: null always rejected
+        status, _ = raw_req(
+            "POST", "/api/projects", body=project_body,
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "null", "Content-Type": "application/json"},
+        )
+        assert status == 403
+
+        # 3. text/plain POST and PUT with body rejected with 415
+        status, _ = raw_req(
+            "POST", "/api/projects", body=project_body,
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+        )
+        assert status == 415
+
+        status, _ = raw_req(
+            "PUT", "/api/memory", body=json.dumps({"scope": "global", "key": None, "content": "x"}).encode("utf-8"),
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain; charset=utf-8"},
+        )
+        assert status == 415
+
+        status, _ = raw_req(
+            "POST", "/api/auth/login", body=json.dumps({"token": _token(cfg)}).encode("utf-8"),
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+        )
+        assert status == 415
+
+        # 4. Empty-body POST allowed without Content-Type (e.g. logout / cleanup)
+        status, payload = raw_req("POST", "/api/auth/logout", headers={"Host": f"127.0.0.1:{port}"})
+        assert status == 200 and payload["authenticated"] is False
+
+        status, payload = raw_req("POST", "/api/system/cleanup-worktrees", headers={"Host": f"127.0.0.1:{port}"})
+        assert status == 200 and "cleaned_task_ids" in payload
+
+        # 5. Same-origin Origin passes on JSON POST
+        status, created = raw_req(
+            "POST", "/api/projects", body=project_body,
+            headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        assert status == 200 and created["id"] == "demo_csrf"
+
+        # 6. No Origin (curl/script) JSON POST passes
+        status, payload = raw_req(
+            "POST", "/api/system/cleanup-worktrees", body=b"{}",
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json; charset=utf-8"},
+        )
+        assert status == 200 and "cleaned_task_ids" in payload
+
+        # 7. Allowed configured Origin passes
+        status, payload = raw_req(
+            "POST", "/api/system/cleanup-worktrees", body=b"{}",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Origin": "https://console.example.test:8443",
+                "Content-Type": "application/json",
+            },
+        )
+        assert status == 200 and "cleaned_task_ids" in payload
+
+        # 8. DNS rebinding protection: malicious Host rejected on GET /api/board & /api/auth/status
+        status, _ = raw_req("GET", "/api/board", headers={"Host": "evil.example"})
+        assert status in (403, 421)
+
+        status, _ = raw_req("GET", "/api/auth/status", headers={"Host": f"evil.example:{port}"})
+        assert status in (403, 421)
+
+        # 9. Valid hosts pass: 127.0.0.1, localhost, IPv6, LAN IP literal, configured hosts/origins/public_url
+        for good_host in (
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
+            f"[::1]:{port}",
+            f"192.168.10.20:{port}",
+            "pub.example.test",
+            "console.example.test:8443",
+            "proxy.example.test",
+        ):
+            status, _ = raw_req("GET", "/api/board", headers={"Host": good_host})
+            assert status == 200, f"expected 200 for Host={good_host}, got {status}"
     finally:
         handle.stop()

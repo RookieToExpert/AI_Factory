@@ -118,6 +118,8 @@ class WebConfig:
     auth_token_file: Path | None = None
     require_auth_local: bool = False
     public_url: str = ""
+    allowed_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,6 +291,16 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
     )
     web_raw = raw.get("web", {}) or {}
     token_file = web_raw.get("auth_token_file")
+    allowed_origins = tuple(
+        str(x).strip()
+        for x in (web_raw.get("allowed_origins") or [])
+        if str(x).strip()
+    )
+    allowed_hosts = tuple(
+        str(x).strip()
+        for x in (web_raw.get("allowed_hosts") or [])
+        if str(x).strip()
+    )
     web = WebConfig(
         enabled=bool(web_raw.get("enabled", True)),
         host=str(web_raw.get("host", "0.0.0.0")),
@@ -296,6 +308,8 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         auth_token_file=_expand(str(token_file)) if token_file else None,
         require_auth_local=bool(web_raw.get("require_auth_local", False)),
         public_url=str(web_raw.get("public_url", "")),
+        allowed_origins=allowed_origins,
+        allowed_hosts=allowed_hosts,
     )
     from .workflows import load_workflows
     return AppConfig(
