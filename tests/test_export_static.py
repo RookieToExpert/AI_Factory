@@ -236,6 +236,7 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "preset",
         "tier",
         "tier_reason",
+        "tier_source",
         "created_at",
         "updated_at",
         "pr_number",

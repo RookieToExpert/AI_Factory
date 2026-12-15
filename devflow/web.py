@@ -169,6 +169,7 @@ def _json_default(value):
 def _task_dict(t, cfg):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
+    d["tier_source"] = t.tier_source
     d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
     logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
     d["latest_log_file"] = logs[-1].name if logs else None
@@ -191,7 +192,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     task_summary = [{k: d.get(k) for k in (
         "id", "status", "project_id", "updated_at", "request_text", "pr_number",
         "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
-        "rework_count", "tier", "tier_reason",
+        "rework_count", "tier", "tier_reason", "tier_source",
     )} for d in task_data]
     summary = {
         "counts": counts,

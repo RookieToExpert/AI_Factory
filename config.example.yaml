@@ -136,8 +136,8 @@ pipeline:
   # 方案交叉复核流程：supervisor 出方案 -> plan_reviewer 只读对照代码镜像核实 ->
   # 若判 revise 则自动退回 supervisor 修订最多 1 轮（不再二次复核），随后交由人工确认（#fast 任务自动跳过）
   plan_review: true
-  # 需求分档分诊（默认 false = 保持既有行为；开启后按 S/M/L 分档执行，开发后按 diff 规模与敏感路径自动兜底升档）
-  triage: false
+  # 需求分档分诊（开启后按 S/M/L 分档执行，开发后按 diff 规模与敏感路径自动兜底升档；关闭后一律按 M 执行）
+  triage: true
   # 各档位策略覆盖（可选；未配置时采用内置默认：S 轻量快速、M 常规、L 强制方案复核 + heavy）
   tiers:
     S:

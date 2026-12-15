@@ -14,6 +14,47 @@ from typing import Any, Iterator
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED"})
 ACTIVE_STATES = frozenset({"PLANNING", "DEVELOPING", "AUDITING", "RELEASING"})
 
+TIER_SOURCE_LABELS: dict[str, str] = {
+    "manual_tag": "手动指定",
+    "manual_preset": "预设指定",
+    "manual_command": "手动改档",
+    "rule": "关键词规则",
+    "model": "模型分诊",
+    "default": "未开分诊·默认",
+    "fallback": "分诊失败·兜底",
+    "auto_escalation": "自动升档",
+}
+
+
+def tier_source_label(source: str | None) -> str:
+    """Map an internal tier source key to its Chinese display label."""
+    key = str(source or "").strip()
+    if not key:
+        return ""
+    return TIER_SOURCE_LABELS.get(key, key)
+
+
+def extract_tier_source(tier_history: str | list[dict[str, Any]] | None) -> str | None:
+    """Read the latest tier source from the last entry of tier_history."""
+    if not tier_history:
+        return None
+    if isinstance(tier_history, str):
+        try:
+            items = json.loads(tier_history)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+    elif isinstance(tier_history, list):
+        items = tier_history
+    else:
+        return None
+    if not isinstance(items, list) or not items:
+        return None
+    last = items[-1]
+    if not isinstance(last, dict):
+        return None
+    src = str(last.get("source") or "").strip()
+    return src or None
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -80,6 +121,10 @@ class Task:
             return data if isinstance(data, list) else []
         except (TypeError, ValueError, json.JSONDecodeError):
             return []
+
+    @property
+    def tier_source(self) -> str | None:
+        return extract_tier_source(self.tier_history_list)
 
 
 class TaskStore:

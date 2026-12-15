@@ -63,7 +63,16 @@ from .runners import (
     detect_host_capabilities,
     format_host_capabilities,
 )
-from .store import ACTIVE_STATES, TERMINAL_STATES, Task, TaskStore, _utc_now
+from .store import (
+    ACTIVE_STATES,
+    TERMINAL_STATES,
+    TIER_SOURCE_LABELS,
+    Task,
+    TaskStore,
+    _utc_now,
+    extract_tier_source,
+    tier_source_label,
+)
 from .memory import MemoryStore
 
 log = logging.getLogger("devflow.pipeline")
@@ -96,6 +105,7 @@ def _eligible_warm_dev_session(task: Task, dev_role: RoleConfig, ttl_sec: int = 
 
 _TIER_RANK: dict[str, int] = {"S": 0, "M": 1, "L": 2}
 _RANK_TO_TIER: dict[int, str] = {0: "S", 1: "M", 2: "L"}
+_DEFAULT_TIER_REASON = "未开启 pipeline.triage，按 M 执行"
 _HIGH_RISK_KEYWORDS_RE = re.compile(
     r"认证|鉴权|权限|token|密钥|secret|迁移|migration|删除|delete|部署|deploy|数据库|schema|安全|security",
     re.IGNORECASE,
@@ -168,6 +178,23 @@ def match_sensitive_paths(files: tuple[str, ...] | list[str], patterns: tuple[st
                 matched.append(norm)
                 break
     return matched
+
+
+def _count_review_responses(responses: list[str]) -> tuple[int, int]:
+    """Count adopted vs rejected items from supervisor's review_responses list."""
+    adopted = 0
+    rejected = 0
+    for item in responses:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if re.search(r"不采纳|未采纳|不接受|未接受|拒绝|维持原|暂不|忽略", text):
+            rejected += 1
+        elif re.search(r"采纳|接受|已补充|已修改|已修订|已调整|已采", text):
+            adopted += 1
+        else:
+            adopted += 1
+    return adopted, rejected
 
 
 class Orchestrator:
@@ -728,7 +755,7 @@ class Orchestrator:
                         log.warning("Task %s model triage failed, falling back to M: %s", task.id, err)
                         self.store.log_event(task.id, "PLANNING", "triage_skipped", f"模型分诊异常：{err[:200]}")
                         base_tier = "M"
-                        base_reason = f"模型分诊异常默认 M（{err[:80]}）"
+                        base_reason = f"模型分诊异常：{err[:80]}"
                         base_source = "fallback"
                     else:
                         data = triage_res.data if isinstance(triage_res.data, dict) else {}
@@ -745,7 +772,7 @@ class Orchestrator:
                         }
             else:
                 base_tier = "M"
-                base_reason = "默认档位 M"
+                base_reason = _DEFAULT_TIER_REASON
                 base_source = "default"
 
             # 4. Final tier = max(model/default, rule floor)
@@ -784,6 +811,18 @@ class Orchestrator:
         if meta is not None:
             payload["_meta"] = meta
         self.store.log_event(task.id, "PLANNING", "triaged", f"档位 {final_tier}：{final_reason}"[:240], payload)
+        src_label = tier_source_label(source)
+        display_reason = _DEFAULT_TIER_REASON if source == "default" else final_reason
+        triage_text = f"🔍 需求分诊：{final_tier}（{src_label}）· {display_reason}"
+        if source == "model" and meta is not None:
+            triage_dur = float(meta.get("duration_sec") or 0.0)
+            triage_text += f" · {meta['model']} · {triage_dur:.1f}s"
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=triage_text,
+            dedup_key=f"triage-{task.id}",
+        )
         return updated
 
     def _has_plan_been_reviewed(self, task: Task) -> bool:
@@ -808,9 +847,24 @@ class Orchestrator:
         store_stage: str = "PLANNING",
         diff_text: str = "",
         readonly_warnings_sink: list[str] | None = None,
+        supervisor_model: str = "",
+        supplemental: bool = False,
+        dedup_suffix: str = "r1",
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Execute one read-only plan cross-review call via plan_reviewer (reused by plan & escalation)."""
         reviewer_cfg = self.cfg.role_with_preset("plan_reviewer", preset)
+        key_prefix = "escalation-review" if supplemental else "plan-review"
+        start_text = (
+            f"🧐 {reviewer_cfg.model} 正在进行升档补充复核…"
+            if supplemental
+            else f"🧐 {reviewer_cfg.model} 正在交叉复核方案…"
+        )
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=start_text,
+            dedup_key=f"{key_prefix}-start-{task.id}-{dedup_suffix}",
+        )
         host_caps = format_host_capabilities(detect_host_capabilities(self.cfg))
         review_prompt = build_plan_review_prompt(
             self.cfg,
@@ -846,6 +900,13 @@ class Orchestrator:
             reason = str(exc).strip() or exc.__class__.__name__
             log.warning("Task %s plan-review failed, continuing without review: %s", task.id, reason)
             self.store.log_event(task.id, store_stage, "plan_review_skipped", f"复核失败：{reason[:200]}")
+            skip_label = "跳过升档补充复核" if supplemental else "跳过交叉复核"
+            self._post_notification(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"⏭ {skip_label}：{reason[:200]}",
+                dedup_key=f"{key_prefix}-skip-{task.id}-{dedup_suffix}",
+            )
             return None, {"status": "skipped", "reason": reason}
 
         if readonly_warnings_sink is not None:
@@ -880,6 +941,40 @@ class Orchestrator:
             "revised": False,
             "responses": [],
         }
+        if review_status == "approve":
+            done_prefix = "升档补充复核通过" if supplemental else "交叉复核通过"
+            done_text = f"✅ {done_prefix}（{review_res.model} · {review_res.duration_sec:.1f}s）"
+        else:
+            n_blocker = 0
+            n_major = 0
+            n_minor = 0
+            for item in review_issues:
+                sev = str(item.get("severity") or "major").strip().lower()
+                if sev == "blocker":
+                    n_blocker += 1
+                elif sev == "minor":
+                    n_minor += 1
+                else:
+                    n_major += 1
+            if supplemental:
+                done_text = (
+                    f"✏️ 升档补充复核提出 {len(review_issues)} 条修改意见"
+                    f"（blocker {n_blocker} / major {n_major} / minor {n_minor}），已转交审计重点核查"
+                )
+            else:
+                sup_model = supervisor_model or (
+                    self.cfg.roles["supervisor"].model if "supervisor" in self.cfg.roles else "supervisor"
+                )
+                done_text = (
+                    f"✏️ 交叉复核提出 {len(review_issues)} 条修改意见"
+                    f"（blocker {n_blocker} / major {n_major} / minor {n_minor}），已退回 {sup_model} 修订"
+                )
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=done_text,
+            dedup_key=f"{key_prefix}-done-{task.id}-{dedup_suffix}",
+        )
         return review_data, review_record
 
     def _format_escalated_review_for_audit(self, review_data: dict[str, Any]) -> str:
@@ -987,6 +1082,12 @@ class Orchestrator:
                     "plan_review_skipped",
                     "升档至 L 但未配置 plan_reviewer 角色",
                 )
+                self._post_notification(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text="⏭ 跳过升档补充复核：未配置 plan_reviewer 角色",
+                    dedup_key=f"escalation-review-skip-{task.id}-r{round_num}",
+                )
             else:
                 attach_paths = self._extract_attachment_paths(task)
                 add_dirs = [wt_path] if wt_path and wt_path.is_dir() else []
@@ -1001,6 +1102,8 @@ class Orchestrator:
                     preset=eff_preset,
                     store_stage="AUDITING",
                     diff_text=diff_text,
+                    supplemental=True,
+                    dedup_suffix=f"r{round_num}",
                 )
                 if review_data is not None:
                     updated_plan = dict(task.plan or {})
@@ -1251,6 +1354,9 @@ class Orchestrator:
             target_project = self.cfg.projects[pid]
             tier_active = self._is_tier_execution_active(task, target_project)
             tier_policy = resolve_tier_policy(self.cfg, task.effective_tier) if tier_active else None
+            plan_round = sum(
+                1 for ev in self.store.list_events(task_id, limit=500) if ev.get("kind") == "plan_ready"
+            ) + 1
             if tier_active:
                 want_review = bool(tier_policy and tier_policy.plan_review)
                 review_preset = (
@@ -1269,6 +1375,12 @@ class Orchestrator:
                     log.info("Task %s uses #fast preset; skipping plan cross-review", task_id)
                     self.store.log_event(task_id, "PLANNING", "plan_review_skipped", "#fast 预设跳过方案交叉复核")
                     review_record = {"status": "skipped", "reason": "#fast 预设跳过复核"}
+                    self._post_notification(
+                        role="supervisor",
+                        parent_message_id=task.root_message_id,
+                        text="⏭ 跳过交叉复核：#fast 预设跳过复核",
+                        dedup_key=f"plan-review-skip-{task_id}-r{plan_round}",
+                    )
                 elif "plan_reviewer" not in self.cfg.roles:
                     log.warning(
                         "Task %s: plan cross-review enabled but role 'plan_reviewer' is not configured; skipping",
@@ -1276,6 +1388,12 @@ class Orchestrator:
                     )
                     self.store.log_event(task_id, "PLANNING", "plan_review_skipped", "未配置 plan_reviewer 角色")
                     review_record = {"status": "skipped", "reason": "未配置 plan_reviewer 角色"}
+                    self._post_notification(
+                        role="supervisor",
+                        parent_message_id=task.root_message_id,
+                        text="⏭ 跳过交叉复核：未配置 plan_reviewer 角色",
+                        dedup_key=f"plan-review-skip-{task_id}-r{plan_round}",
+                    )
                 else:
                     try:
                         review_data, review_record = self._run_plan_review_once(
@@ -1287,6 +1405,9 @@ class Orchestrator:
                             preset=review_preset,
                             store_stage="PLANNING",
                             readonly_warnings_sink=plan_ro_warnings,
+                            supervisor_model=role_cfg.model,
+                            supplemental=False,
+                            dedup_suffix=f"r{plan_round}",
                         )
                     except CancelledError:
                         return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -1376,6 +1497,15 @@ class Orchestrator:
                             res = revise_res
                             review_record["revised"] = True
                             review_record["responses"] = responses
+                            adopted, rejected = _count_review_responses(responses)
+                            self._post_notification(
+                                role="supervisor",
+                                parent_message_id=task.root_message_id,
+                                text=f"📝 方案已按复核意见修订（采纳 {adopted} 条 / 未采纳 {rejected} 条）",
+                                dedup_key=f"plan-revise-done-{task_id}-r{plan_round}",
+                            )
+            elif tier_active:
+                review_record = {"status": "skipped", "reason": f"{task.effective_tier} 档不需要复核"}
 
             stored_plan = dict(plan)
             stored_plan.pop("review_responses", None)
@@ -2229,6 +2359,20 @@ class Orchestrator:
             lines.append(f"- **修订异常**：未复核修订（{revise_error}），保留初版方案供人工确认。")
         return "\n".join(lines)
 
+    def _format_tier_line(self, task: Task) -> str:
+        if not task.tier:
+            return ""
+        source = task.tier_source
+        label = tier_source_label(source)
+        reason = _DEFAULT_TIER_REASON if source == "default" else (task.tier_reason or "").strip()
+        if label and reason:
+            return f"档位：{task.tier}（{label}）· {reason}\n"
+        if label:
+            return f"档位：{task.tier}（{label}）\n"
+        if reason:
+            return f"档位：{task.tier}（{reason}）\n"
+        return f"档位：{task.tier}\n"
+
     def _format_plan_card(
         self,
         task: Task,
@@ -2252,11 +2396,7 @@ class Orchestrator:
             if self.cfg.pipeline.require_plan_approval
             else ""
         )
-        tier_line = (
-            f"档位：{task.tier}（{task.tier_reason}）\n"
-            if task.tier and task.tier_reason
-            else (f"档位：{task.tier}\n" if task.tier else "")
-        )
+        tier_line = self._format_tier_line(task)
         return (
             f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration}s）\n"
             f"{tier_line}"
@@ -2286,11 +2426,7 @@ class Orchestrator:
         plan_url = task_web_url(self.cfg, task.id, "plan")
         review_block = self._format_plan_review_section(plan, brief=True)
         ro_block = ("\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
-        tier_line = (
-            f"档位：{task.tier}（{task.tier_reason}）\n"
-            if task.tier and task.tier_reason
-            else (f"档位：{task.tier}\n" if task.tier else "")
-        )
+        tier_line = self._format_tier_line(task)
         footer = (
             "👉 回复 `go` 开始自动开发→审核→合并发布；直接回复修改意见可修订方案；回复 `cancel` 取消。"
             if self.cfg.pipeline.require_plan_approval
