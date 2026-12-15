@@ -147,7 +147,7 @@ def _resolve_agy_model(model: str, effort: str) -> tuple[str, str | None]:
     Clamps unsupported effort tiers (e.g. claude-opus-5-5 maxes out at `high`, not `xhigh`).
     """
     eff = effort
-    if model.startswith("claude-") and eff in ("xhigh", "max"):
+    if (model.startswith("claude-") or model.startswith("gemini-4-carbon")) and eff in ("xhigh", "max"):
         eff = "high"
     if _AGY_EFFORT_SUFFIX.search(model):
         return _AGY_EFFORT_SUFFIX.sub(f"-{eff}", model), None
@@ -718,6 +718,27 @@ class CLIRunner:
         }
 
         log_fp = live_log.open("w", encoding="utf-8", buffering=1)
+        cli_name = Path(argv[0]).name if argv else ""
+
+        def _error_scan_text(tag: str, line: str) -> str | None:
+            if cli_name == "agy" and tag == "OUT":
+                stripped = line.strip()
+                if stripped.startswith("{"):
+                    try:
+                        ev = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        return line
+                    if isinstance(ev, dict):
+                        ev_type = ev.get("event")
+                        if ev_type in ("init", "step_update"):
+                            # Never mistake tool outputs or model prose for upstream capacity/429 errors.
+                            return None
+                        if ev_type == "result":
+                            res_obj = ev.get("result") or {}
+                            if isinstance(res_obj, dict) and res_obj.get("status") == "ERROR":
+                                return str(res_obj.get("error") or "")
+                            return None
+            return line
 
         def _pump(stream, sink: list[str], tag: str) -> None:
             if stream is None:
@@ -725,19 +746,23 @@ class CLIRunner:
             try:
                 for line in stream:
                     sink.append(line)
-                    lower = line.lower()
-                    is_rate_limit = any(m in lower for m in rate_limit_markers)
+                    scan_text = _error_scan_text(tag, line)
+                    lower = scan_text.lower() if scan_text else ""
+                    is_rate_limit = bool(lower) and any(m in lower for m in rate_limit_markers)
                     is_sse_err = (
-                        "event.kind=response.completed" in lower
+                        bool(lower)
+                        and "event.kind=response.completed" in lower
                         and "error.message=" in lower
                         and not any(f in lower for f in fatal_error_markers)
                     )
-                    is_cap = (not is_rate_limit) and (is_sse_err or any(m in lower for m in capacity_markers))
+                    is_cap = bool(lower) and (not is_rate_limit) and (
+                        is_sse_err or any(m in lower for m in capacity_markers)
+                    )
                     if is_rate_limit:
-                        rate_limit_msg_box.append(line.strip()[:220])
+                        rate_limit_msg_box.append((scan_text or line).strip()[:220])
                         rate_limit_event.set()
                     elif is_cap:
-                        capacity_msg_box.append(line.strip()[:220])
+                        capacity_msg_box.append((scan_text or line).strip()[:220])
                         capacity_event.set()
                     else:
                         made_progress = False

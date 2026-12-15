@@ -1011,6 +1011,48 @@ def test_task_store_connect_closes_sqlite_connections(tmp_path):
         conn.execute("SELECT 1")
 
 
+def test_agy_step_update_tool_output_does_not_trigger_false_capacity_abort(tmp_path):
+    from devflow.runners import _resolve_agy_model
+
+    # Verify gemini-4-carbon xhigh/max clamps safely to high
+    assert _resolve_agy_model("gemini-4-carbon-high", "xhigh") == ("gemini-4-carbon-high", None)
+    assert _resolve_agy_model("gemini-4-carbon", "max") == ("gemini-4-carbon-high", None)
+
+    # Create a fake `agy` executable that emits a step_update containing historical
+    # Codex capacity/429 log text in tool_info.output, pauses >3.5s (longer than
+    # the 3s capacity grace window), and then finishes with status=SUCCESS.
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'c1'}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {\n"
+        "    'conversation_id': 'c1', 'step_index': 1, 'state': 'DONE', 'step_type': 'tool',\n"
+        "    'tool_name': 'run_command', 'tool_info': {'output': 'error.message=Selected model is at capacity. 429 Too Many Requests'}\n"
+        "}}), flush=True)\n"
+        "time.sleep(3.5)\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', 'response': '{\"ok\": true}'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    live_log = tmp_path / "agy.live.log"
+    rc, stdout, _ = runner._exec(
+        task_id="T-CAP-FP",
+        argv=[str(fake_agy)],
+        cwd=tmp_path,
+        env={},
+        timeout_sec=20,
+        idle_timeout_sec=15,
+        heartbeat_sec=0,
+        live_log=live_log,
+    )
+    assert rc == 0
+    assert '"status": "SUCCESS"' in stdout
+
+
+
 def test_run_agy_respects_read_only_flag(tmp_path, monkeypatch):
     runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
     role = RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60, 30, 30)
