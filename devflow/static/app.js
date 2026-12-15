@@ -402,7 +402,7 @@ function closeDrawer({ syncUrl = true } = {}) {
     const url = new URL(window.location.href);
     url.searchParams.delete("task");
     url.searchParams.delete("sub");
-    url.hash = "";
+    url.hash = state.tab && state.tab !== "tasks" ? `#/${encodeURIComponent(state.tab)}` : "";
     window.history.replaceState({}, "", url);
   }
 }
@@ -869,7 +869,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   state.selectedLogFile = "";
   openOverlay($("#drawer"));
   $("#drawer-backdrop").classList.remove("hidden");
-  if (syncHash) {
+  if (syncHash && state.tab === "tasks") {
     const targetHash = "#/" + "tasks/" + encodeURIComponent(taskId) + "/" + state.drawerSub;
     if (window.location.hash !== targetHash) setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
   }
@@ -993,7 +993,7 @@ async function refreshDrawer({ silent = false } = {}) {
     b.setAttribute("aria-selected", selected ? "true" : "false");
     b.onclick = () => {
       state.drawerSub = b.dataset.sub;
-      setHash(`tasks/${encodeURIComponent(state.drawerTaskId)}/${state.drawerSub}`);
+      if (state.tab === "tasks") setHash(`tasks/${encodeURIComponent(state.drawerTaskId)}/${state.drawerSub}`);
       renderDrawerBody(task);
       $$("#drawer-tabs button").forEach((x) => { const selected = x.dataset.sub === state.drawerSub; x.classList.toggle("active", selected); x.setAttribute("aria-selected", selected ? "true" : "false"); });
     };
@@ -1952,7 +1952,7 @@ async function renderModels(container) {
     };
   });
   $$("[data-top-task-id]").forEach((row) => {
-    const goTask = () => openTaskDrawer(row.dataset.topTaskId, "tokens");
+    const goTask = () => openTaskDrawer(row.dataset.topTaskId, "tokens", { syncHash: state.tab === "tasks" });
     row.onclick = goTask;
     row.onkeydown = (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
@@ -2079,11 +2079,19 @@ window.addEventListener("keydown", (event) => {
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
-window.addEventListener("hashchange", () => {
-  const route = parseHash(); state.tab = route.tab || "tasks";
-  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) openTaskDrawer(route.taskId, route.sub, { syncHash: false });
-  else { if (state.drawerTaskId || overlayStack.some((entry) => entry.el.id === "drawer")) closeDrawer({ syncUrl: false }); render(); }
-});
+function handleHashChange() {
+  const prevTab = state.tab;
+  const route = parseHash();
+  state.tab = route.tab || "tasks";
+  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) {
+    if (prevTab !== state.tab) render();
+    openTaskDrawer(route.taskId, route.sub, { syncHash: false });
+  } else {
+    if (state.drawerTaskId || overlayStack.some((entry) => entry.el.id === "drawer")) closeDrawer({ syncUrl: false });
+    render();
+  }
+}
+window.addEventListener("hashchange", handleHashChange);
 applyTheme();
 mountIcons();
 bindGlobalEvents();
