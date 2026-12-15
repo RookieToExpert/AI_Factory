@@ -43,10 +43,23 @@ feishu:
 roles:
   supervisor:
     cli: agy
-    model: claude-opus-5-5-high
+    model: gemini-4-carbon-high
     effort: high
     idle_timeout_sec: 180
     timeout_sec: 1200
+    heartbeat_sec: 180
+    fallback:
+      - cli: agy
+        model: gemini-4-neon-high
+        effort: high
+  # 方案交叉复核角色（只读核实 supervisor 产出的 Plan；pipeline.plan_review: true 时生效）
+  plan_reviewer:
+    cli: agy
+    model: claude-opus-5-5-high
+    effort: high
+    description: 独立方案交叉复核者：只读对照代码镜像核实 Plan 的范围覆盖、改动点真实性、风险与测试方案，发现实质缺陷时退回总指挥修订（最多 1 轮）
+    idle_timeout_sec: 180
+    timeout_sec: 900
     heartbeat_sec: 180
     fallback:
       - cli: agy
@@ -99,6 +112,7 @@ roles:
 effort_presets:
   heavy:
     supervisor: xhigh
+    plan_reviewer: xhigh
     dev: high
     audit: high
     release: high
@@ -110,6 +124,9 @@ effort_presets:
 
 pipeline:
   require_plan_approval: true
+  # 方案交叉复核流程：supervisor 出方案 -> plan_reviewer 只读对照代码镜像核实 ->
+  # 若判 revise 则自动退回 supervisor 修订最多 1 轮（不再二次复核），随后交由人工确认（#fast 任务自动跳过）
+  plan_review: true
   max_rework: 2
   merge_method: squash
   abort_on_empty_diff: true

@@ -76,6 +76,7 @@ class PipelineConfig:
     abort_on_empty_diff: bool = True
     abort_on_identical_diff: bool = True
     codex_backend: str = "exec"  # exec | app_server
+    plan_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         abort_on_empty_diff=bool(p_raw.get("abort_on_empty_diff", True)),
         abort_on_identical_diff=bool(p_raw.get("abort_on_identical_diff", True)),
         codex_backend=codex_backend,
+        plan_review=bool(p_raw.get("plan_review", False)),
     )
     projects = {
         pid: ProjectConfig(

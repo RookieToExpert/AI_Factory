@@ -37,11 +37,14 @@ from .git_ops import (
 from .prompts import (
     AUDIT_SCHEMA,
     DEV_SCHEMA,
+    PLAN_REVIEW_SCHEMA,
     PLAN_SCHEMA,
     RELEASE_SCHEMA,
     build_audit_prompt,
     build_dev_prompt,
     build_plan_prompt,
+    build_plan_review_prompt,
+    build_plan_revision_prompt,
     build_release_prompt,
 )
 from .runners import (
@@ -547,24 +550,189 @@ class Orchestrator:
                 )
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
+            review_record: dict[str, Any] | None = None
+            if self.cfg.pipeline.plan_review:
+                if task.preset == "fast":
+                    log.info("Task %s uses #fast preset; skipping plan cross-review", task_id)
+                    self.store.log_event(task_id, "PLANNING", "plan_review_skipped", "#fast 预设跳过方案交叉复核")
+                    review_record = {"status": "skipped", "reason": "#fast 预设跳过复核"}
+                elif "plan_reviewer" not in self.cfg.roles:
+                    log.warning(
+                        "Task %s: pipeline.plan_review=True but role 'plan_reviewer' is not configured; skipping",
+                        task_id,
+                    )
+                    self.store.log_event(task_id, "PLANNING", "plan_review_skipped", "未配置 plan_reviewer 角色")
+                    review_record = {"status": "skipped", "reason": "未配置 plan_reviewer 角色"}
+                else:
+                    reviewer_cfg = self.cfg.role_with_preset("plan_reviewer", task.preset)
+                    host_caps = format_host_capabilities(detect_host_capabilities(self.cfg))
+                    review_prompt = build_plan_review_prompt(
+                        self.cfg,
+                        self.cfg.projects[pid],
+                        task.request_text,
+                        task.user_notes,
+                        plan,
+                        memory_context=self.memory.compose_for("plan_reviewer", pid),
+                        bot_name=reviewer_cfg.display_name,
+                        custom_system_prompt=reviewer_cfg.system_prompt,
+                        host_capabilities=host_caps,
+                        attachments=[str(p) for p in attach_paths],
+                    )
+                    try:
+                        review_res = self.runner.run_structured(
+                            task_id=task_id,
+                            stage="plan-review",
+                            role_cfg=reviewer_cfg,
+                            prompt=review_prompt,
+                            schema=PLAN_REVIEW_SCHEMA,
+                            cwd=self.cfg.data_dir,
+                            add_dirs=add_dirs,
+                            read_only=True,
+                            on_failover=self._make_failover_notifier(task, "plan_reviewer", "plan-review"),
+                            on_heartbeat=self._make_heartbeat_notifier(task, "plan_reviewer", "方案交叉复核"),
+                            **extra_plan_kwargs,
+                        )
+                    except CancelledError:
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
+                    except Exception as exc:
+                        reason = str(exc).strip() or exc.__class__.__name__
+                        log.warning("Task %s plan-review failed, continuing without review: %s", task_id, reason)
+                        self.store.log_event(task_id, "PLANNING", "plan_review_skipped", f"复核失败：{reason[:200]}")
+                        review_record = {"status": "skipped", "reason": reason}
+                    else:
+                        review_data = review_res.data if isinstance(review_res.data, dict) else {}
+                        review_status = str(review_data.get("status") or "approve").strip().lower()
+                        review_summary = str(review_data.get("summary") or "").strip()
+                        review_issues = [item for item in (review_data.get("issues") or []) if isinstance(item, dict)]
+                        review_event_payload = dict(review_data)
+                        review_event_payload["_meta"] = {
+                            "cli": review_res.cli,
+                            "model": review_res.model,
+                            "effort": review_res.effort,
+                            "duration_sec": review_res.duration_sec,
+                        }
+                        self.store.log_event(
+                            task_id,
+                            "PLANNING",
+                            "plan_review",
+                            f"[{review_status}] {review_summary}"[:240],
+                            review_event_payload,
+                        )
+                        review_record = {
+                            "status": review_status,
+                            "cli": review_res.cli,
+                            "model": review_res.model,
+                            "effort": review_res.effort,
+                            "duration_sec": review_res.duration_sec,
+                            "summary": review_summary,
+                            "issues": review_issues,
+                            "revised": False,
+                            "responses": [],
+                        }
+                        if review_status == "revise":
+                            refreshed = self.store.get_task(task_id) or task
+                            revise_resume_sid = refreshed.plan_session_id if role_cfg.cli == "agy" else None
+                            if revise_resume_sid:
+                                revise_prompt = build_plan_revision_prompt(review_data=review_data)
+                            else:
+                                base_plan_prompt = build_plan_prompt(
+                                    self.cfg,
+                                    task.request_text,
+                                    pid,
+                                    task.user_notes,
+                                    memory_context=self.memory.compose_for("supervisor", pid),
+                                    bot_name=role_cfg.display_name,
+                                    custom_system_prompt=role_cfg.system_prompt,
+                                    host_capabilities=host_caps,
+                                    attachments=[str(p) for p in attach_paths],
+                                )
+                                revise_prompt = build_plan_revision_prompt(
+                                    review_data=review_data,
+                                    base_plan_prompt=base_plan_prompt,
+                                    previous_plan=plan,
+                                )
+                            try:
+                                revise_res = self.runner.run_structured(
+                                    task_id=task_id,
+                                    stage="plan-revise",
+                                    role_cfg=role_cfg,
+                                    prompt=revise_prompt,
+                                    schema=PLAN_SCHEMA,
+                                    cwd=self.cfg.data_dir,
+                                    add_dirs=add_dirs,
+                                    read_only=True,
+                                    on_failover=self._make_failover_notifier(task, "supervisor", "plan-revise"),
+                                    resume_session_id=revise_resume_sid,
+                                    on_session_id=lambda sid: self.store.update_task(task_id, plan_session_id=sid),
+                                    on_heartbeat=self._make_heartbeat_notifier(task, "supervisor", "方案修订"),
+                                    **extra_plan_kwargs,
+                                )
+                            except CancelledError:
+                                return self.store.get_task(task_id)  # type: ignore[return-value]
+                            except Exception as exc:
+                                reason = str(exc).strip() or exc.__class__.__name__
+                                log.warning(
+                                    "Task %s plan-revise failed, keeping initial plan: %s",
+                                    task_id,
+                                    reason,
+                                )
+                                self.store.log_event(
+                                    task_id,
+                                    "PLANNING",
+                                    "plan_review_skipped",
+                                    f"方案修订失败：{reason[:200]}",
+                                )
+                                review_record["revise_error"] = reason
+                            else:
+                                revised_plan = revise_res.data
+                                revised_status = revised_plan.get("status")
+                                if revised_status in ("needs_user", "blocked"):
+                                    q = revised_plan.get("question") or revised_plan.get("summary") or "总指挥修订方案时需要你补充需求细节。"
+                                    self._pause_for_user(task_id, "PLANNING", "supervisor", q)
+                                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                                new_pid = str(revised_plan.get("project_id", "")).strip()
+                                if new_pid not in self.cfg.projects:
+                                    self._pause_for_user(
+                                        task_id,
+                                        "PLANNING",
+                                        "supervisor",
+                                        f"未能确定目标项目（模型返回 `{new_pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。",
+                                    )
+                                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                                responses = [
+                                    str(item).strip()
+                                    for item in (revised_plan.get("review_responses") or [])
+                                    if str(item).strip()
+                                ]
+                                pid = new_pid
+                                plan = revised_plan
+                                res = revise_res
+                                review_record["revised"] = True
+                                review_record["responses"] = responses
+
+            stored_plan = dict(plan)
+            stored_plan.pop("review_responses", None)
+            if review_record is not None:
+                stored_plan["_review"] = review_record
+
             task = self.store.update_task(
                 task_id,
                 project_id=pid,
-                plan_json=json.dumps(plan, ensure_ascii=False),
+                plan_json=json.dumps(stored_plan, ensure_ascii=False),
                 status="AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
                 last_question=None,
             )
-            plan_payload = dict(plan)
+            plan_payload = dict(stored_plan)
             plan_payload["_meta"] = {"cli": res.cli, "model": res.model, "effort": res.effort, "duration_sec": res.duration_sec}
-            self.store.log_event(task_id, "PLANNING", "plan_ready", plan.get("title", ""), plan_payload)
-            plan_card_full = self._format_plan_card(task, plan, res.duration_sec, res.model, res.effort)
+            self.store.log_event(task_id, "PLANNING", "plan_ready", stored_plan.get("title", ""), plan_payload)
+            plan_card_full = self._format_plan_card(task, stored_plan, res.duration_sec, res.model, res.effort)
             try:
                 plan_dir = self.cfg.logs_dir / task_id
                 plan_dir.mkdir(parents=True, exist_ok=True)
                 (plan_dir / "plan.md").write_text(plan_card_full, encoding="utf-8")
             except Exception:
                 log.exception("Failed to write plan.md for %s", task_id)
-            plan_card_brief = self._format_plan_card_brief(task, plan, res.duration_sec, res.model, res.effort)
+            plan_card_brief = self._format_plan_card_brief(task, stored_plan, res.duration_sec, res.model, res.effort)
             self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
@@ -1284,6 +1452,91 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Message formatters
     # ------------------------------------------------------------------
+    def _format_plan_review_section(self, plan: dict[str, Any], *, brief: bool = False) -> str:
+        review = plan.get("_review")
+        if not isinstance(review, dict):
+            return ""
+        status = str(review.get("status") or "").strip().lower()
+        if status == "skipped":
+            reason = str(review.get("reason") or "已跳过").strip()
+            prefix = "\n" if brief else "\n\n"
+            return f"{prefix}🔍 **交叉复核**：未复核：{reason}"
+
+        model = str(review.get("model") or "unknown")
+        effort = str(review.get("effort") or "")
+        dur = review.get("duration_sec")
+        summary = str(review.get("summary") or "").strip()
+        issues = [i for i in (review.get("issues") or []) if isinstance(i, dict)]
+        revised = bool(review.get("revised"))
+        responses = [str(r).strip() for r in (review.get("responses") or []) if str(r).strip()]
+        revise_error = str(review.get("revise_error") or "").strip()
+
+        if status == "approve":
+            verdict = "通过 (`approve`)"
+        elif revised:
+            verdict = "建议修订 → 已修订 1 轮 (`revise`)"
+        else:
+            verdict = f"建议修订 (`{status or 'revise'}`)"
+
+        meta_parts = [f"`{model}`"]
+        if effort:
+            meta_parts.append(f"`{effort}`")
+        meta = " / ".join(meta_parts)
+        if isinstance(dur, (int, float)):
+            meta = f"{meta}, {dur:.1f}s"
+
+        if brief:
+            lines = [f"\n🔍 **交叉复核**（{meta}）：{verdict}（{len(issues)} 条意见）"]
+            if summary:
+                lines.append(f"  - 结论：{summary[:160]}")
+            for item in issues[:3]:
+                sev = str(item.get("severity") or "major")
+                point = str(item.get("point") or "").strip()
+                lines.append(f"  - [{sev}] {point[:120]}")
+            if len(issues) > 3:
+                lines.append(f"  - … 其余 {len(issues) - 3} 条详见完整方案")
+            if revised:
+                if responses:
+                    for resp in responses[:3]:
+                        lines.append(f"  - 处理：{resp[:120]}")
+                else:
+                    lines.append("  - 处理：总指挥已按复核意见完成 1 轮修订")
+            if revise_error:
+                lines.append(f"  - ⚠️ 修订失败（未复核修订）：{revise_error[:120]}")
+            return "\n".join(lines)
+
+        lines = [f"\n\n🔍 **交叉复核**（{meta}）：{verdict}"]
+        if summary:
+            lines.append(f"- **复核结论**：{summary}")
+        if issues:
+            lines.append("- **问题清单**：")
+            for idx, item in enumerate(issues, 1):
+                sev = str(item.get("severity") or "major")
+                point = str(item.get("point") or "").strip()
+                evidence = str(item.get("evidence") or "").strip()
+                suggestion = str(item.get("suggestion") or "").strip()
+                detail = f"  {idx}. [{sev}] {point}"
+                extras = []
+                if evidence:
+                    extras.append(f"证据：{evidence}")
+                if suggestion:
+                    extras.append(f"建议：{suggestion}")
+                if extras:
+                    detail += f"（{'；'.join(extras)}）"
+                lines.append(detail)
+        else:
+            lines.append("- **问题清单**：无")
+        if revised:
+            lines.append("- **Supervisor 逐条处理说明**：")
+            if responses:
+                for resp in responses:
+                    lines.append(f"  - {resp}")
+            else:
+                lines.append("  - 已按复核意见修订方案。")
+        if revise_error:
+            lines.append(f"- **修订异常**：未复核修订（{revise_error}），保留初版方案供人工确认。")
+        return "\n".join(lines)
+
     def _format_plan_card(
         self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
     ) -> str:
@@ -1292,6 +1545,7 @@ class Orchestrator:
         criteria = "\n".join(f"  - {c}" for c in (plan.get("acceptance_criteria") or []))
         risks = plan.get("risks") or []
         risk_block = ("\n⚠️ **风险点**：\n" + "\n".join(f"  - {r}" for r in risks)) if risks else ""
+        review_block = self._format_plan_review_section(plan, brief=False)
         footer = (
             "\n\n👉 **请确认**：在本话题回复 `go`（或 `@supervisor go`）开始自动开发→审核→合并发布；"
             "直接回复修改意见可重出 Plan；回复 `cancel` 取消。"
@@ -1305,7 +1559,7 @@ class Orchestrator:
             f"🏗 **架构说明**：{plan.get('architecture_notes', '')}\n\n"
             f"📁 **预计改动文件**：\n{files}\n\n"
             f"📝 **实施步骤**：\n{steps}\n\n"
-            f"🎯 **验收标准**：\n{criteria}{risk_block}{footer}"
+            f"🎯 **验收标准**：\n{criteria}{risk_block}{review_block}{footer}"
         )
 
     def _format_plan_card_brief(
@@ -1317,6 +1571,7 @@ class Orchestrator:
         n_steps = len(plan.get("implementation_steps") or [])
         n_criteria = len(plan.get("acceptance_criteria") or [])
         plan_url = task_web_url(self.cfg, task.id, "plan")
+        review_block = self._format_plan_review_section(plan, brief=True)
         footer = (
             "👉 回复 `go` 开始自动开发→审核→合并发布；直接回复修改意见可修订方案；回复 `cancel` 取消。"
             if self.cfg.pipeline.require_plan_approval
@@ -1325,7 +1580,8 @@ class Orchestrator:
         return (
             f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
             f"**标题**：{title}\n"
-            f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准\n"
+            f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准"
+            f"{review_block}\n"
             f"🔗 **查看完整方案**：[点击在 Web 控制台查看完整 Plan]({plan_url})\n"
             f"本地文件：`logs/{task.id}/plan.md`\n\n"
             f"{footer}"
