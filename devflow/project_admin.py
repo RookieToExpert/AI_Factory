@@ -59,6 +59,10 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
         if not target_path.parts or target_path.is_absolute() or ".." in target_path.parts:
             raise ValueError("shared_links target must be a safe relative path")
         normalized_links.append({"source": link["source"], "target": target})
+    sensitive_paths = payload.get("sensitive_paths", [])
+    if not isinstance(sensitive_paths, list) or not all(isinstance(x, str) for x in sensitive_paths):
+        raise ValueError("invalid sensitive_paths")
+    normalized_sensitive_paths = [x.strip() for x in sensitive_paths if x.strip()]
     deploy = payload.get("deploy", {"type": "none"})
     if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str): raise ValueError("invalid deploy")
     raw = _raw(cfg_path)
@@ -75,12 +79,17 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
         item["shared_links"] = normalized_links
     elif "shared_links" in existing:
         item["shared_links"] = existing["shared_links"]
+    if "sensitive_paths" in payload or normalized_sensitive_paths:
+        item["sensitive_paths"] = normalized_sensitive_paths
+    elif "sensitive_paths" in existing:
+        item["sensitive_paths"] = existing["sensitive_paths"]
     raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
     return {
         "id": project_id,
         **item,
         "setup_commands": item.get("setup_commands", []),
         "shared_links": item.get("shared_links", []),
+        "sensitive_paths": item.get("sensitive_paths", []),
     }
 
 
@@ -189,4 +198,4 @@ def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
     return {"id": suggested, "label": data.get("name", suggested), "aliases": [suggested], "repository": value,
             "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main"), "stack": " / ".join(stacks),
             "description": data.get("description") or "", "test_commands": tests, "setup_commands": setup_commands,
-            "shared_links": [], "deploy": {"type": "none"}}
+            "shared_links": [], "sensitive_paths": [], "deploy": {"type": "none"}}

@@ -66,6 +66,26 @@ class ProjectConfig:
     default_workflow: str = "standard_delivery"
     setup_commands: tuple[tuple[str, ...], ...] = ()
     shared_links: tuple[dict[str, str], ...] = ()
+    sensitive_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TierOverrideConfig:
+    supervisor_cli: str | None = None
+    supervisor_model: str | None = None
+    supervisor_effort: str | None = None
+    plan_review: bool | None = None
+    dev_effort: str | None = None
+    audit_mode: str | None = None       # full | diff_only
+    effort_preset: str | None = None    # heavy | fast | None
+
+
+@dataclass(frozen=True)
+class EscalationConfig:
+    max_files_S: int = 3
+    max_lines_S: int = 120
+    max_files_M: int = 10
+    max_lines_M: int = 600
 
 
 @dataclass(frozen=True)
@@ -76,6 +96,10 @@ class PipelineConfig:
     abort_on_empty_diff: bool = True
     abort_on_identical_diff: bool = True
     codex_backend: str = "exec"  # exec | app_server
+    plan_review: bool = False
+    triage: bool = False
+    tiers: dict[str, TierOverrideConfig] = field(default_factory=dict)
+    escalation: EscalationConfig = field(default_factory=EscalationConfig)
 
 
 @dataclass(frozen=True)
@@ -118,6 +142,8 @@ class WebConfig:
     auth_token_file: Path | None = None
     require_auth_local: bool = False
     public_url: str = ""
+    allowed_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,6 +218,50 @@ def _expand(p: str) -> Path:
     return Path(p).expanduser().resolve()
 
 
+def resolve_tier_policy(cfg: AppConfig, tier: str) -> TierOverrideConfig:
+    """Resolve effective tier policy by merging built-in S/M/L defaults with cfg.pipeline.tiers."""
+    t = str(tier or "M").strip().upper()
+    if t not in {"S", "M", "L"}:
+        t = "M"
+    custom = cfg.pipeline.tiers.get(t)
+    if t == "S":
+        sup_model = custom.supervisor_model if custom and custom.supervisor_model else None
+        if custom and custom.supervisor_cli:
+            sup_cli: str | None = custom.supervisor_cli
+        elif sup_model and "triage" in cfg.roles:
+            sup_cli = cfg.roles["triage"].cli
+        else:
+            sup_cli = None
+        return TierOverrideConfig(
+            supervisor_cli=sup_cli,
+            supervisor_model=sup_model,
+            supervisor_effort=custom.supervisor_effort if custom and custom.supervisor_effort else None,
+            plan_review=custom.plan_review if custom and custom.plan_review is not None else False,
+            dev_effort=custom.dev_effort if custom and custom.dev_effort else "medium",
+            audit_mode=custom.audit_mode if custom and custom.audit_mode else "diff_only",
+            effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else None,
+        )
+    if t == "L":
+        return TierOverrideConfig(
+            supervisor_cli=custom.supervisor_cli if custom and custom.supervisor_cli else None,
+            supervisor_model=custom.supervisor_model if custom and custom.supervisor_model else None,
+            supervisor_effort=custom.supervisor_effort if custom and custom.supervisor_effort else None,
+            plan_review=custom.plan_review if custom and custom.plan_review is not None else True,
+            dev_effort=custom.dev_effort if custom and custom.dev_effort else None,
+            audit_mode=custom.audit_mode if custom and custom.audit_mode else "full",
+            effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else "heavy",
+        )
+    return TierOverrideConfig(
+        supervisor_cli=custom.supervisor_cli if custom and custom.supervisor_cli else None,
+        supervisor_model=custom.supervisor_model if custom and custom.supervisor_model else None,
+        supervisor_effort=custom.supervisor_effort if custom and custom.supervisor_effort else None,
+        plan_review=custom.plan_review if custom and custom.plan_review is not None else False,
+        dev_effort=custom.dev_effort if custom and custom.dev_effort else None,
+        audit_mode=custom.audit_mode if custom and custom.audit_mode else "full",
+        effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else None,
+    )
+
+
 def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
     cfg_path = _expand(str(path))
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
@@ -243,6 +313,34 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
     codex_backend = str(p_raw.get("codex_backend", "exec")).strip().lower() or "exec"
     if codex_backend not in {"exec", "app_server"}:
         codex_backend = "exec"
+    tiers_parsed: dict[str, TierOverrideConfig] = {}
+    for tier_key, t_val in (p_raw.get("tiers") or {}).items():
+        if not isinstance(t_val, dict):
+            continue
+        tier_name = str(tier_key).strip().upper()
+        if tier_name not in {"S", "M", "L"}:
+            continue
+        raw_audit_mode = str(t_val.get("audit_mode") or "").strip().lower() or None
+        if raw_audit_mode not in {None, "full", "diff_only"}:
+            raw_audit_mode = None
+        raw_preset = t_val.get("effort_preset")
+        effort_preset = str(raw_preset).strip().lower() if raw_preset is not None and str(raw_preset).strip() else None
+        tiers_parsed[tier_name] = TierOverrideConfig(
+            supervisor_cli=str(t_val["supervisor_cli"]).strip() if t_val.get("supervisor_cli") else None,
+            supervisor_model=str(t_val["supervisor_model"]).strip() if t_val.get("supervisor_model") else None,
+            supervisor_effort=str(t_val["supervisor_effort"]).strip() if t_val.get("supervisor_effort") else None,
+            plan_review=bool(t_val["plan_review"]) if t_val.get("plan_review") is not None else None,
+            dev_effort=str(t_val["dev_effort"]).strip() if t_val.get("dev_effort") else None,
+            audit_mode=raw_audit_mode,
+            effort_preset=effort_preset,
+        )
+    esc_raw = p_raw.get("escalation") or {}
+    escalation = EscalationConfig(
+        max_files_S=int(esc_raw.get("max_files_S", 3)),
+        max_lines_S=int(esc_raw.get("max_lines_S", 120)),
+        max_files_M=int(esc_raw.get("max_files_M", 10)),
+        max_lines_M=int(esc_raw.get("max_lines_M", 600)),
+    )
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),
         max_rework=int(p_raw.get("max_rework", 2)),
@@ -250,6 +348,10 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         abort_on_empty_diff=bool(p_raw.get("abort_on_empty_diff", True)),
         abort_on_identical_diff=bool(p_raw.get("abort_on_identical_diff", True)),
         codex_backend=codex_backend,
+        plan_review=bool(p_raw.get("plan_review", False)),
+        triage=bool(p_raw.get("triage", False)),
+        tiers=tiers_parsed,
+        escalation=escalation,
     )
     projects = {
         pid: ProjectConfig(
@@ -275,6 +377,11 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 and str(item.get("source")).strip()
                 and str(item.get("target")).strip()
             ),
+            sensitive_paths=tuple(
+                str(x).strip()
+                for x in (p.get("sensitive_paths") or [])
+                if str(x).strip()
+            ),
             deploy=dict(p.get("deploy", {"type": "none"})),
             default_workflow=str(p.get("default_workflow", "standard_delivery")),
         )
@@ -289,6 +396,16 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
     )
     web_raw = raw.get("web", {}) or {}
     token_file = web_raw.get("auth_token_file")
+    allowed_origins = tuple(
+        str(x).strip()
+        for x in (web_raw.get("allowed_origins") or [])
+        if str(x).strip()
+    )
+    allowed_hosts = tuple(
+        str(x).strip()
+        for x in (web_raw.get("allowed_hosts") or [])
+        if str(x).strip()
+    )
     web = WebConfig(
         enabled=bool(web_raw.get("enabled", True)),
         host=str(web_raw.get("host", "0.0.0.0")),
@@ -296,6 +413,8 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         auth_token_file=_expand(str(token_file)) if token_file else None,
         require_auth_local=bool(web_raw.get("require_auth_local", False)),
         public_url=str(web_raw.get("public_url", "")),
+        allowed_origins=allowed_origins,
+        allowed_hosts=allowed_hosts,
     )
     from .workflows import load_workflows
     return AppConfig(

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,136 @@ _STATIC_TEXT = {
     "index.html": "text/html; charset=utf-8",
     "styles.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
 }
 _FONT_RE = re.compile(r"fonts/[a-z0-9-]{1,80}\.woff2")
+_HOST_FORBIDDEN_CHARS = set("/\\?#@ \t\r\n")
+
+
+def _extract_host_parts(raw_host: str | None) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host header into (lowercase hostname, optional port) or None if invalid."""
+    if not raw_host:
+        return None
+    text = raw_host.strip()
+    if not text or any(ch in _HOST_FORBIDDEN_CHARS for ch in text):
+        return None
+    if text.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", text)
+        if not m:
+            return None
+        inner = m.group(1)
+        port_s = m.group(2)
+        try:
+            ipaddress.ip_address(inner.split("%", 1)[0])
+        except ValueError:
+            return None
+        port = int(port_s) if port_s else None
+        if port is not None and not (1 <= port <= 65535):
+            return None
+        return inner.lower(), port
+    if text.count(":") > 1:
+        try:
+            ipaddress.ip_address(text.split("%", 1)[0])
+        except ValueError:
+            return None
+        return text.lower(), None
+    if ":" in text:
+        host, port_s = text.rsplit(":", 1)
+        if not host or not port_s.isdigit():
+            return None
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            return None
+        return host.lower(), port
+    return text.lower(), None
+
+
+def _normalize_origin(raw_origin: str | None) -> str | None:
+    """Normalize an HTTP(S) origin or URL to scheme://host[:non-default-port]."""
+    if not raw_origin:
+        return None
+    text = raw_origin.strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    parts = _extract_host_parts(parsed.netloc)
+    if parts is None:
+        return None
+    hostname, port = parts
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_display}:{port}" if port is not None else f"{scheme}://{host_display}"
+
+
+def _configured_allowed_hosts(cfg) -> set[str]:
+    """Collect configured domain/host allowlist from public_url, allowed_origins, and allowed_hosts."""
+    allowed: set[str] = set()
+    for url in (cfg.web.public_url, *(cfg.web.allowed_origins or ())):
+        if not url or not str(url).strip():
+            continue
+        norm = _normalize_origin(str(url))
+        if norm:
+            parts = _extract_host_parts(urlparse(norm).netloc)
+            if parts:
+                allowed.add(parts[0])
+    for entry in (cfg.web.allowed_hosts or ()):
+        text = str(entry).strip()
+        if not text:
+            continue
+        if "://" in text:
+            norm = _normalize_origin(text)
+            if norm:
+                parts = _extract_host_parts(urlparse(norm).netloc)
+                if parts:
+                    allowed.add(parts[0])
+        else:
+            parts = _extract_host_parts(text)
+            if parts:
+                allowed.add(parts[0])
+    return allowed
+
+
+def _is_host_allowed(raw_host: str | None, cfg) -> bool:
+    parts = _extract_host_parts(raw_host)
+    if parts is None:
+        return False
+    hostname, _ = parts
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        ipaddress.ip_address(hostname.split("%", 1)[0])
+        return True
+    except ValueError:
+        pass
+    return hostname in _configured_allowed_hosts(cfg)
+
+
+def _allowed_origins_for_request(raw_host: str | None, cfg) -> set[str]:
+    allowed: set[str] = set()
+    parts = _extract_host_parts(raw_host)
+    if parts is not None:
+        hostname, port = parts
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        host_with_port = f"{host_display}:{port}" if port is not None else host_display
+        for scheme in ("http", "https"):
+            norm = _normalize_origin(f"{scheme}://{host_with_port}")
+            if norm:
+                allowed.add(norm)
+    for url in (cfg.web.public_url, *(cfg.web.allowed_origins or ())):
+        if url and str(url).strip():
+            norm = _normalize_origin(str(url))
+            if norm:
+                allowed.add(norm)
+    return allowed
 
 
 def _json_default(value):
@@ -62,7 +191,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     task_summary = [{k: d.get(k) for k in (
         "id", "status", "project_id", "updated_at", "request_text", "pr_number",
         "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
-        "rework_count",
+        "rework_count", "tier", "tier_reason",
     )} for d in task_data]
     summary = {
         "counts": counts,
@@ -181,6 +310,54 @@ def _model_metrics(orch, cfg) -> dict:
     return metrics
 
 
+def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
+    """Aggregate terminal tier_outcome events by tier (S/M/L) for threshold calibration."""
+    buckets: dict[str, dict[str, float | int]] = {
+        t: {"tasks": 0, "duration_sum": 0.0, "rework_sum": 0, "escalated_count": 0}
+        for t in ("S", "M", "L")
+    }
+    events = orch.store.list_recent_events(5000)
+    for event in events:
+        if event.get("kind") != "tier_outcome":
+            continue
+        try:
+            payload = json.loads(event.get("payload_json") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        tier = str(payload.get("tier") or "M").strip().upper()
+        if tier not in buckets:
+            tier = "M"
+        b = buckets[tier]
+        b["tasks"] = int(b["tasks"]) + 1
+        dur = payload.get("total_duration_sec")
+        if not isinstance(dur, (int, float)):
+            stage_durs = payload.get("stage_durations")
+            if isinstance(stage_durs, dict):
+                dur = sum(float(v) for v in stage_durs.values() if isinstance(v, (int, float)))
+            else:
+                dur = 0.0
+        b["duration_sum"] = float(b["duration_sum"]) + float(dur)
+        b["rework_sum"] = int(b["rework_sum"]) + int(payload.get("rework_count") or 0)
+        if payload.get("escalated"):
+            b["escalated_count"] = int(b["escalated_count"]) + 1
+
+    result: dict[str, dict[str, int | float]] = {}
+    for tier in ("S", "M", "L"):
+        b = buckets[tier]
+        count = int(b["tasks"])
+        esc_count = int(b["escalated_count"])
+        result[tier] = {
+            "tasks": count,
+            "avg_duration_sec": round(float(b["duration_sum"]) / count, 2) if count else 0.0,
+            "avg_rework": round(int(b["rework_sum"]) / count, 2) if count else 0.0,
+            "escalated_count": esc_count,
+            "escalation_rate": round(esc_count / count, 4) if count else 0.0,
+        }
+    return result
+
+
 def _cleanup_terminal_worktrees(orch) -> list[str]:
     allowed = orch.cfg.worktrees_dir.resolve()
     cleaned: list[str] = []
@@ -235,6 +412,37 @@ def make_handler(orch, scheduler):
             val = next((x.split("=",1)[1] for x in cookie.split("; ") if x.startswith("devflow_session=")), "")
             expected = hmac.new(token.encode(), b"devflow-session", hashlib.sha256).hexdigest()
             return bool(val and hmac.compare_digest(val, expected)), required, local
+        def _check_host(self):
+            if not _is_host_allowed(self.headers.get("Host"), orch.cfg):
+                self._send(403, {"error": "forbidden host"})
+                return False
+            return True
+        def _has_request_body(self):
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                return True
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len:
+                return False
+            try:
+                return int(raw_len) > 0
+            except ValueError:
+                return True
+        def _check_write_request(self, *, require_json_body: bool):
+            if not self._check_host():
+                return False
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is not None:
+                norm_origin = _normalize_origin(raw_origin)
+                if not norm_origin or norm_origin not in _allowed_origins_for_request(self.headers.get("Host"), orch.cfg):
+                    self._send(403, {"error": "forbidden origin"})
+                    return False
+            if require_json_body and self._has_request_body():
+                ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                media_type = ctype.split(";", 1)[0].strip()
+                if media_type != "application/json":
+                    self._send(415, {"error": "Content-Type must be application/json"})
+                    return False
+            return True
         def _guard(self):
             ok, required, local = self._auth()
             if not ok: self._send(401, {"error":"authentication required"}); return False
@@ -256,12 +464,12 @@ def make_handler(orch, scheduler):
         def do_GET(self):
             cfg = orch.cfg
             u = urlparse(self.path); path = u.path
+            if path.startswith("/api/") and not self._check_host():
+                return
             if path == "/api/auth/status":
                 ok, required, local = self._auth(); return self._send(200, {"authenticated":ok,"auth_required":required,"is_local":local,"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1])})
             if path == "/favicon.ico":
-                self.send_response(204)
-                self.end_headers()
-                return
+                return self._serve_static("favicon.svg")
             if path == "/" or path.startswith("/static/"):
                 name = "index.html" if path == "/" else path.removeprefix("/static/")
                 return self._serve_static(name)
@@ -415,7 +623,7 @@ def make_handler(orch, scheduler):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -424,9 +632,11 @@ def make_handler(orch, scheduler):
             if path == "/api/bots": return self._send(200, [_bot_dict(r, v, r in orch.cfg.feishu.bots) for r, v in orch.cfg.roles.items()])
             if path == "/api/workflows": return self._send(200, [_workflow_dict(w) for w in orch.cfg.workflows.values()])
             if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
+            if path == "/api/metrics/tiers": return self._send(200,_tier_metrics(orch))
             return self._send(404,{"error":"not found"})
         def do_POST(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=True): return
             path=urlparse(self.path).path
             if path == "/api/auth/login":
                 token=_token(cfg); supplied=str(self._body().get("token", ""))
@@ -520,6 +730,7 @@ def make_handler(orch, scheduler):
             return self._send(404,{"error":"not found"})
         def do_PUT(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=True): return
             if not self._guard(): return
             path=urlparse(self.path).path; body=self._body()
             if path == "/api/memory":
@@ -554,6 +765,7 @@ def make_handler(orch, scheduler):
             return self._send(404,{"error":"not found"})
         def do_DELETE(self):
             cfg = orch.cfg
+            if not self._check_write_request(require_json_body=False): return
             if not self._guard(): return
             path=urlparse(self.path).path
             m=re.fullmatch(r"/api/projects/([^/]+)",path)

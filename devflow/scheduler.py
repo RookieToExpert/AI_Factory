@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import re
 import threading
 import time
@@ -11,6 +12,8 @@ from pathlib import Path
 from .feishu import IncomingMessage
 from .git_ops import ensure_clean_mirror
 from .prompts import build_plan_prompt
+
+log = logging.getLogger("devflow.scheduler")
 
 _PART = re.compile(r"^(\*|\*/[1-9]\d*|\d+|\d+-\d+|\d+,\d+(?:,\d+)*|\d+-\d+/[1-9]\d*)$")
 _RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
@@ -103,9 +106,28 @@ class ScheduleRunner:
             project_id = row.get("project_id")
             mirror = ensure_clean_mirror(self.orch.cfg, self.orch.cfg.projects[project_id]) if project_id else self.orch.cfg.data_dir
             role = self.orch.cfg.role_with_preset("supervisor", row.get("preset"))
-            res = self.orch.runner.run_structured(task_id=f"schedule-{schedule_id}", stage="inspect", role_cfg=role,
-                prompt=row["prompt"], schema={"type":"object"}, cwd=Path(mirror), read_only=True)
+            res = self.orch.runner.run_structured(
+                task_id=f"schedule-{schedule_id}",
+                stage="inspect",
+                role_cfg=role,
+                prompt=row["prompt"],
+                schema={"type": "object"},
+                cwd=Path(mirror),
+                read_only=True,
+            )
             summary = res.data.get("summary") or res.raw_output[:2000]
+            violation = getattr(res, "readonly_violation", None)
+            if violation is not None:
+                warning = violation.format_warning(role.display_name)
+                log.warning(
+                    "Schedule %s inspect readonly violation: %s (dirs=%s paths=%s fully_reverted=%s)",
+                    schedule_id,
+                    warning,
+                    violation.directories,
+                    violation.paths,
+                    violation.fully_reverted,
+                )
+                summary = f"{summary}\n{warning}"
             if self.orch.notifier.enabled:
                 self.orch.notifier.send_chat(
                     self.orch.cfg.feishu.chat_id,

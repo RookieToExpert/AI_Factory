@@ -36,3 +36,7 @@ html[data-theme=light]{color-scheme:light;--bg:#f6f5f1;--surface-1:#fffffe;--sur
 .logs-panel>.toolbar{flex-shrink:0}
 .logs-panel>.terminal{flex:1 1 0%;min-height:280px;overflow:auto}
 .terminal,.diff-box{font-family:'IBM Plex Mono','SFMono-Regular',monospace;font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.tier-badge{margin-left:4px;font-weight:600}
+.tier-badge[data-tier=S]{border-color:var(--ok);color:var(--ok)}
+.tier-badge[data-tier=M]{border-color:var(--run);color:var(--run)}
+.tier-badge[data-tier=L]{border-color:var(--signal);color:var(--signal)}

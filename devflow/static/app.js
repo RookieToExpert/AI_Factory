@@ -583,7 +583,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
         <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
         ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
-        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
+        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(t.tier_reason || "")}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
         ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
       </div>`;
     }).join("")}</div>`;
@@ -595,7 +595,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
         <tbody>
           ${tasks.map((t) => `
             <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <td><strong>${esc(t.id)}</strong></td>
+              <td><strong>${esc(t.id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(t.tier_reason || "")}">${esc(t.tier)}</span>` : ""}</td>
               <td>${statusBadge(t.status)}</td>
               <td>${esc(t.project_id || "-")}</td>
               <td>${esc(t.request_text.slice(0, 80))}</td>
@@ -819,7 +819,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -875,7 +875,7 @@ async function refreshDrawer({ silent = false } = {}) {
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
-  $("#drawer-title").innerHTML = `${esc(task.id)} ${statusBadge(task.status)}`;
+  $("#drawer-title").innerHTML = `${esc(task.id)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(task.tier_reason || "")}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
@@ -1118,6 +1118,7 @@ async function renderProjects(container) {
             <div class="small"><strong>测试：</strong><code>${esc((p.test_commands || []).map((c) => c.join(" ")).join(" && ") || "未配置")}</code></div>
             ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
             ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
+            ${(p.sensitive_paths || []).length ? `<div class="small"><strong>敏感路径：</strong><code>${esc(p.sensitive_paths.join(" · "))}</code></div>` : ""}
             <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
             <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
           </div>
@@ -1183,7 +1184,7 @@ async function renderProjects(container) {
 
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
-  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], deploy: { type: "none" } };
+  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], deploy: { type: "none" } };
   openModal(isEdit ? `编辑项目：${p.id}` : "添加新项目（支持自动探测）", `
     <form id="proj-form">
       <div class="field">
@@ -1207,6 +1208,7 @@ function openProjectModal(proj) {
       <div class="field"><label>测试命令（每行一条，空格分隔参数）</label><textarea name="test_commands" rows="3">${esc((p.test_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
       <div class="field"><label>初始化命令（setup_commands，每行一条，空格分隔参数）</label><textarea name="setup_commands" rows="3">${esc((p.setup_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
+      <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
       <div class="field"><label>发布配置（JSON）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
       <div class="toolbar-group" style="justify-content:flex-end">
         <button type="button" class="btn" id="proj-cancel">取消</button>
@@ -1231,6 +1233,7 @@ function openProjectModal(proj) {
         if (res.test_commands) form.test_commands.value = res.test_commands.map((c) => c.join(" ")).join("\n");
         if (res.setup_commands) form.setup_commands.value = res.setup_commands.map((c) => c.join(" ")).join("\n");
         if (res.shared_links) form.shared_links.value = JSON.stringify(res.shared_links, null, 2);
+        if (res.sensitive_paths) form.sensitive_paths.value = res.sensitive_paths.join("\n");
         toast("探测完成，请核对后保存");
       } catch (err) {
         toast("探测失败：" + err.message, "error");
@@ -1244,6 +1247,7 @@ function openProjectModal(proj) {
           const testCommands = form.test_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
           const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
           const sharedLinks = JSON.parse(form.shared_links.value || '[]');
+          const sensitivePaths = form.sensitive_paths.value.split("\n").map((l) => l.trim()).filter(Boolean);
           const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
           const payload = {
             id: form.id.value.trim(),
@@ -1257,6 +1261,7 @@ function openProjectModal(proj) {
             test_commands: testCommands,
             setup_commands: setupCommands,
             shared_links: sharedLinks,
+            sensitive_paths: sensitivePaths,
             deploy,
           };
           if (isEdit) {
@@ -1542,9 +1547,10 @@ function openScheduleModal(sched) {
 
 /* ==================== TAB 5: MODELS & SYSTEM ==================== */
 async function renderModels(container) {
-  const [roles, metrics, overview] = await Promise.all([
+  const [roles, metrics, tierMetrics, overview] = await Promise.all([
     api("/api/roles"),
     api("/api/metrics/models"),
+    api("/api/metrics/tiers").catch(() => ({})),
     api("/api/overview"),
   ]);
 
@@ -1558,6 +1564,22 @@ async function renderModels(container) {
       <td>${m.failovers || 0}</td>
     </tr>
   `).join("");
+
+  const tierRows = ["S", "M", "L"].map((tier) => {
+    const t = (tierMetrics && tierMetrics[tier]) || {};
+    const avgDur = Number(t.avg_duration_sec || 0).toFixed(1) + "s";
+    const avgRework = Number(t.avg_rework || 0).toFixed(2);
+    const escRate = (Number(t.escalation_rate || 0) * 100).toFixed(1) + "%";
+    return `
+      <tr>
+        <td><span class="badge tier-badge" data-tier="${esc(tier)}">${esc(tier)}</span></td>
+        <td>${t.tasks || 0}</td>
+        <td>${esc(avgDur)}</td>
+        <td>${esc(avgRework)}</td>
+        <td>${esc(escRate)}</td>
+      </tr>
+    `;
+  }).join("");
 
   const diskFreeGb = overview.disk && overview.disk.free ? (overview.disk.free / 1e9).toFixed(1) + " GB" : "-";
 
@@ -1579,6 +1601,12 @@ async function renderModels(container) {
     <table style="margin-bottom:20px">
       <thead><tr><th>模型</th><th>启动次数</th><th>完成次数</th><th>满载次数</th><th>同会话续跑</th><th>切模型次数</th></tr></thead>
       <tbody>${metricRows || `<tr><td colspan="6" class="muted">暂无统计数据</td></tr>`}</tbody>
+    </table>
+
+    <h3 style="margin:6px 0 10px">需求档位统计</h3>
+    <table style="margin-bottom:20px">
+      <thead><tr><th>档位</th><th>任务数</th><th>平均耗时</th><th>平均返工</th><th>升档率</th></tr></thead>
+      <tbody>${tierRows}</tbody>
     </table>
 
     <h3 style="margin:6px 0 10px">4 角色模型链热配置</h3>

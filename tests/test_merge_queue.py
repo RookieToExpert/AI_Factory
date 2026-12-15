@@ -318,3 +318,64 @@ def test_push_branch_force_with_lease_recovers_from_deleted_remote_branch(tmp_pa
         ["git", "rev-parse", "HEAD"], cwd=local, capture_output=True, text=True, check=True
     ).stdout.strip()
     assert pushed_sha_2 == local_sha_2
+
+
+def test_rebase_worktree_distinguishes_non_conflict_failure_from_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mirror = tmp_path / "repos" / "demo"
+    mirror.mkdir(parents=True)
+    wt = tmp_path / "wt-err"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+
+    cfg = AppConfig(
+        data_dir=tmp_path,
+        env_path=os.environ.get("PATH", "/usr/bin:/bin"),
+        proxy=ProxyConfig(),
+        feishu=FeishuConfig("", "", False, {}),
+        roles={},
+        effort_presets={},
+        pipeline=PipelineConfig(),
+        projects={},
+    )
+    proj = ProjectConfig("demo", "Demo", (), "owner/demo", "main", "", "", ())
+    monkeypatch.setattr("devflow.git_ops.ensure_clean_mirror", lambda _c, _p: mirror)
+
+    def make_fake_run(rebase_stderr: str, status_stdout: str):
+        def fake_run(cmd, *, cwd, env, timeout=120, check=True):
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "origin/main":
+                return subprocess.CompletedProcess(cmd, 0, "aaa111\n", "")
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "HEAD":
+                return subprocess.CompletedProcess(cmd, 0, "bbb222\n", "")
+            if "merge-base" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            if "rebase" in cmd and "--abort" not in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", rebase_stderr)
+            if cmd[:3] == ["git", "status", "--short"]:
+                return subprocess.CompletedProcess(cmd, 0, status_stdout, "")
+            if "--abort" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected git cmd: {cmd}")
+        return fake_run
+
+    # 1. Non-conflict failure (e.g. missing git committer identity)
+    monkeypatch.setattr(
+        "devflow.git_ops._run",
+        make_fake_run("Committer identity unknown\n*** Please tell me who you are.", ""),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        rebase_worktree_onto_default(cfg, proj, wt, "feat/id")
+    msg = str(exc_info.value)
+    assert "rebase 失败" in msg
+    assert "存在合并冲突" not in msg
+    assert "Committer identity unknown" in msg
+
+    # 2. Conflict reported via stderr CONFLICT even if status is empty
+    monkeypatch.setattr(
+        "devflow.git_ops._run",
+        make_fake_run("CONFLICT (content): Merge conflict in app.py", ""),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        rebase_worktree_onto_default(cfg, proj, wt, "feat/conflict")
+    msg2 = str(exc_info.value)
+    assert "存在合并冲突" in msg2
+    assert "CONFLICT (content)" in msg2

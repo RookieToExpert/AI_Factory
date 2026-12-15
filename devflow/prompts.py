@@ -13,6 +13,17 @@ from typing import Any
 from .config import AppConfig, ProjectConfig
 
 
+TRIAGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "tier": {"type": "string", "enum": ["S", "M", "L"]},
+        "reason": {"type": "string"},
+        "risk_flags": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["tier", "reason", "risk_flags"],
+}
+
 PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -27,6 +38,7 @@ PLAN_SCHEMA: dict[str, Any] = {
         "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
         "risks": {"type": "array", "items": {"type": "string"}},
         "question": {"type": "string"},
+        "review_responses": {"type": "array", "items": {"type": "string"}},
     },
     "required": [
         "status",
@@ -39,7 +51,32 @@ PLAN_SCHEMA: dict[str, Any] = {
         "acceptance_criteria",
         "risks",
         "question",
+        "review_responses",
     ],
+}
+
+PLAN_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {"type": "string", "enum": ["approve", "revise"]},
+        "summary": {"type": "string"},
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+                    "point": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "suggestion": {"type": "string"},
+                },
+                "required": ["severity", "point", "evidence", "suggestion"],
+            },
+        },
+    },
+    "required": ["status", "summary", "issues"],
 }
 
 DEV_SCHEMA: dict[str, Any] = {
@@ -197,6 +234,55 @@ def format_audit_diff(diff_text: str, max_chars: int = 80_000) -> str:
     return (summary + "\n".join(selected))[:max_chars]
 
 
+def build_triage_prompt(
+    cfg: AppConfig,
+    request_text: str,
+    project: ProjectConfig | None = None,
+    top_level_entries: list[str] | None = None,
+    bot_name: str = "",
+    custom_system_prompt: str = "",
+) -> str:
+    if project is not None:
+        proj_block = (
+            f"- 项目 ID：`{project.id}`\n"
+            f"- 项目名称：{project.label}\n"
+            f"- 技术栈：{project.stack or '（未注明）'}"
+        )
+    else:
+        proj_lines = [
+            f"- `{pid}` ({p.label}): stack={p.stack or '未注明'}"
+            for pid, p in cfg.projects.items()
+        ]
+        proj_block = "候选项目尚未确定，已托管项目列表：\n" + ("\n".join(proj_lines) or "- （无）")
+
+    entries = list(top_level_entries or [])[:200]
+    if entries:
+        dir_block = "\n".join(f"- `{item}`" for item in entries)
+    else:
+        dir_block = "- （无顶层目录信息）"
+
+    return f"""你是需求分诊器（{bot_name or 'triage'}），负责在正式架构规划前快速判定本次研发需求的复杂度与风险档位（`S` / `M` / `L`）。
+{custom_system_prompt}
+## 严格约束
+1. **禁止探查代码与执行命令**：不要读取仓库源码文件、不要执行 shell 命令，仅依据下方给出的需求原文、项目元信息和仓库顶层目录清单做快速分诊。
+2. **输出严格 JSON**：必须符合 `TRIAGE_SCHEMA`，`tier` 只能是 `"S"` / `"M"` / `"L"`，`reason` 用一句简洁中文说明分档依据（不超过 80 字），`risk_flags` 列出识别到的风险标签（无风险则填 `[]`）。
+
+## 分档标准
+- **`S`（小改）**：局部小改动、文案/样式/配置微调、单一参数或小 Bug 修复，预计改动文件少（≤ 3 个文件、≤ 120 行）且影响面局限、无高风险域。
+- **`M`（常规）**：标准新功能或中等缺陷修复，涉及多个文件/模块联动、接口/UI 常规变更，预计改动规模中等（≤ 10 个文件、≤ 600 行），无高危风险。
+- **`L`（复杂/高风险）**：跨模块架构改动、大范围重构，或涉及认证/鉴权/权限/token/密钥/数据迁移/删除/部署/数据库 schema/安全边界等高风险领域，或不确定性高。
+
+## 项目信息
+{proj_block}
+
+## 镜像仓库顶层目录（最多 200 项）
+{dir_block}
+
+## 用户原始需求
+{request_text}
+"""
+
+
 def build_plan_prompt(
     cfg: AppConfig,
     request_text: str,
@@ -250,9 +336,124 @@ def build_plan_prompt(
 3. 如果需求清晰，返回 `status: "ok"`，`project_id` 必须是 `{" | ".join(cfg.projects.keys())}` 之一，`title` 不超过 60 字，`implementation_steps` 和 `acceptance_criteria` 必须具体、可验证。
 4. **Plan 范围限制**：`implementation_steps` 只写代码实现与单元测试步骤；**严禁**写入本机安装覆盖 `~/.local/libexec`、SSH 部署开发机、`git push`、创建/合并 PR 或 GitHub Release 步骤（即使目标仓库的 `AGENTS.md` 里写了安装/部署说明，这些均由外层发布阶段自动执行）。
 5. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
-6. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`。
+6. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`；`review_responses` 仅在根据交叉复核意见修订方案时填写逐条处理说明，初次规划填 `[]`。
 7. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
 """
+
+
+def build_plan_review_prompt(
+    cfg: AppConfig,
+    project: ProjectConfig,
+    request_text: str,
+    user_notes: list[dict[str, str]],
+    plan: dict[str, Any],
+    memory_context: str = "",
+    bot_name: str = "",
+    custom_system_prompt: str = "",
+    host_capabilities: str = "",
+    attachments: list[str] | None = None,
+    diff_text: str = "",
+) -> str:
+    repo_dir = cfg.repos_dir / project.id
+    notes_block = ""
+    if user_notes:
+        notes_block = "\n\n## 用户补充意见/历史澄清\n" + "\n".join(
+            f"- [{n['stage']}] {n['text']}" for n in user_notes
+        )
+    attach_block = ""
+    if attachments:
+        attach_lines = "\n".join(f"- `{p}`" for p in attachments)
+        attach_block = f"\n\n## 用户附带的本地截图（必要时直接读取核实）\n{attach_lines}"
+    diff_block = ""
+    if diff_text.strip():
+        diff_block = (
+            "\n\n## 当前开发实现的 Git Diff（升档补审参考，请结合方案与真实改动核实风险与遗漏）\n```diff\n"
+            f"{format_audit_diff(diff_text, max_chars=30_000)}\n```"
+        )
+    memory_block = f"\n\n{memory_context}" if memory_context else ""
+    host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
+    test_cmds = json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)
+    return f"""你是独立方案交叉复核工程师（{bot_name or 'plan_reviewer'}）。
+{custom_system_prompt}
+你的职责是：在方案交付人工审批前，以只读方式对照本地代码镜像，独立核实总指挥（Supervisor）产出的实施方案（Plan）是否准确、完整、可行且无过度设计。
+
+## 目标项目信息
+- 项目：`{project.id}` ({project.label})
+- 仓库：`{project.repository}`（默认分支：`{project.default_branch}`）
+- 技术栈：{project.stack or '（未注明）'}
+- 本地只读代码镜像：`{repo_dir}`
+- 简介：{project.description or '（无）'}
+- 已配置测试命令：`{test_cmds}`
+
+## 用户原始需求
+{request_text}{notes_block}{attach_block}
+
+## 待复核方案（Plan JSON）
+```json
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+```
+{diff_block}{memory_block}{host_block}
+
+## 核实维度与硬性纪律
+1. **严格只读**：只读取代码镜像与配置核实事实，**严禁修改任何文件、提交代码或执行写操作**。
+2. **对照代码核实**（必须以代码/配置/需求为证据）：
+   - **需求覆盖**：方案范围是否完整覆盖用户原始需求与全部补充意见，有无遗漏关键路径或边界条件；
+   - **改动点真实性**：`files_to_change`、`architecture_notes`、`implementation_steps` 中提及的文件路径、函数/类/配置键、现有行为是否与代码镜像一致；
+   - **风险与验证**：兼容性/回滚风险、`acceptance_criteria` 和离线单测是否到位且在当前宿主机可执行；
+   - **克制设计**：是否存在明显过度设计、与需求无关的冗余改动或越界步骤（如写入部署/推送/合并操作）。
+3. **只提有证据的问题**：每条 `issues` 必须写明 `severity`（`blocker` / `major` / `minor`）、`point`（问题点）、`evidence`（具体文件路径/代码行或需求依据）、`suggestion`（明确修改建议）。不要空泛挑刺或凭猜测提意见。
+4. **判定口径**：
+   - 仅当存在至少一条 `blocker` 或 `major` 问题时，返回 `status: "revise"`；
+   - 若无问题，或仅有 `minor` 级改进建议，必须返回 `status: "approve"`（`minor` 建议仍可留在 `issues` 中供参考）。
+5. **输出要求**：严格输出符合 Schema 的 JSON，所有自然语言字段使用简洁专业的中文。
+"""
+
+
+def build_plan_revision_prompt(
+    *,
+    review_data: dict[str, Any],
+    base_plan_prompt: str | None = None,
+    previous_plan: dict[str, Any] | None = None,
+) -> str:
+    summary = str(review_data.get("summary") or "").strip()
+    issues = [i for i in (review_data.get("issues") or []) if isinstance(i, dict)]
+    issue_lines: list[str] = []
+    for idx, item in enumerate(issues, 1):
+        sev = str(item.get("severity") or "major").strip()
+        point = str(item.get("point") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        suggestion = str(item.get("suggestion") or "").strip()
+        issue_lines.append(
+            f"{idx}. [{sev}] {point}\n"
+            f"   - 证据：{evidence}\n"
+            f"   - 建议：{suggestion}"
+        )
+    issues_block = "\n".join(issue_lines) if issue_lines else "- （复核者未列出具体条目，请参考复核摘要审视方案）"
+    revision_instructions = f"""## 方案交叉复核意见（请逐条处理并输出修订后的最终 Plan JSON）
+- 复核结论：`revise`
+- 复核摘要：{summary or '（无）'}
+- 问题清单：
+{issues_block}
+
+## 修订要求（仅此一轮，请一次性收敛）
+1. 针对上述每一条问题逐条核实并处理：**采纳则直接修改方案对应字段，不采纳则说明具体代码/需求依据**。
+2. 在输出 JSON 的 `review_responses` 数组中按条给出简洁中文处理说明（例如 `"[采纳] #1 ..."` 或 `"[不采纳] #2 ..."`）。
+3. 严格保持 `PLAN_SCHEMA` 全部必填字段完整合法，只读分析、严禁修改任何代码文件。"""
+
+    if base_plan_prompt:
+        prev_block = ""
+        if previous_plan is not None:
+            prev_block = (
+                "\n\n## 你上一轮产出的初版方案（Plan JSON）\n```json\n"
+                f"{json.dumps(previous_plan, ensure_ascii=False, indent=2)}\n```"
+            )
+        return f"{base_plan_prompt}{prev_block}\n\n{revision_instructions}\n"
+
+    return (
+        "独立方案复核者（plan_reviewer）对照代码镜像复核了你刚才输出的方案并提出了修订意见。"
+        "请直接基于当前会话上下文（必要时仅做最小只读核对），逐条处理以下意见后输出更新后的完整 `PLAN_SCHEMA` JSON：\n\n"
+        f"{revision_instructions}\n"
+    )
 
 
 def build_dev_prompt(
@@ -354,6 +555,8 @@ def build_audit_prompt(
     previous_reviews: list[dict[str, Any]] | None = None,
     incremental_diff: str = "",
     host_capabilities: str = "",
+    audit_mode: str = "full",
+    extra_review_notes: str = "",
 ) -> str:
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     diff_view = format_audit_diff(diff_text, max_chars=80_000)
@@ -367,6 +570,19 @@ def build_audit_prompt(
     if attempt > 1 and incremental_diff.strip():
         incremental_block = "\n\n## 本轮返工增量 Diff（上轮提交 -> 本轮提交）\n```diff\n" + format_audit_diff(incremental_diff, max_chars=30_000) + "\n```"
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
+    audit_mode_block = ""
+    if str(audit_mode or "full").strip().lower() == "diff_only":
+        audit_mode_block = (
+            "\n\n## 审计范围模式：仅审 Diff（diff_only）\n"
+            "本次为轻量档位审查：请**仅基于上方提供的真实 Git Diff、方案与编排器独立测试结果进行审查**，"
+            "**不要做全仓代码探查或运行耗时命令**，确认改动正确、无明显缺陷与回归后直接输出 JSON 结论。"
+        )
+    extra_review_block = ""
+    if extra_review_notes.strip():
+        extra_review_block = (
+            "\n\n## 升档补审：方案交叉复核意见（请作为额外重点审计意见逐条核查）\n"
+            f"{extra_review_notes.strip()}"
+        )
 
     return f"""你是独立代码审计工程师（{bot_name or 'audit'}），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
 {custom_system_prompt}
@@ -391,7 +607,7 @@ def build_audit_prompt(
 {diff_view}
 ```
 
-{reviews_block}{incremental_block}{host_block}{memory_block}
+{reviews_block}{incremental_block}{extra_review_block}{audit_mode_block}{host_block}{memory_block}
 
 ## 审核原则（严格但务实，绝不吹毛求疵踢皮球）
 1. **必须打回 (`changes_requested`)** 的情况：

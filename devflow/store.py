@@ -50,6 +50,9 @@ class Task:
     dev_session_model: str | None = None
     dev_session_at: str | None = None
     dev_round: int = 0
+    tier: str | None = None
+    tier_reason: str | None = None
+    tier_history: str | None = None
 
     @property
     def plan(self) -> dict[str, Any] | None:
@@ -62,6 +65,21 @@ class Task:
     @property
     def user_notes(self) -> list[dict[str, str]]:
         return json.loads(self.user_notes_json) if self.user_notes_json else []
+
+    @property
+    def effective_tier(self) -> str:
+        t = (self.tier or "").strip().upper()
+        return t if t in {"S", "M", "L"} else "M"
+
+    @property
+    def tier_history_list(self) -> list[dict[str, Any]]:
+        if not self.tier_history:
+            return []
+        try:
+            data = json.loads(self.tier_history)
+            return data if isinstance(data, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
 
 
 class TaskStore:
@@ -148,7 +166,15 @@ class TaskStore:
             )
             # Idempotent schema migration for existing state.db
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-            for col in ("plan_session_id", "dev_session_id", "dev_session_model", "dev_session_at"):
+            for col in (
+                "plan_session_id",
+                "dev_session_id",
+                "dev_session_model",
+                "dev_session_at",
+                "tier",
+                "tier_reason",
+                "tier_history",
+            ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
             if "dev_round" not in cols:
