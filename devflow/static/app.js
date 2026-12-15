@@ -37,6 +37,8 @@ const state = {
   drawerSignature: "",
   drawerEventId: 0,
   lastBoard: null,
+  tokenDays: ["all", "1", "7", "30"].includes(localStorage.getItem("devflow-token-days")) ? localStorage.getItem("devflow-token-days") : "all",
+  tokenView: ["model", "stage", "project", "tasks"].includes(localStorage.getItem("devflow-token-view")) ? localStorage.getItem("devflow-token-view") : "model",
 };
 
 const ICONS = {
@@ -240,6 +242,37 @@ function fmtTime(iso) {
   }
 }
 
+const STAGE_LABELS = {
+  triage: "需求分诊",
+  plan: "方案规划",
+  plan_review: "方案复核",
+  dev: "代码开发",
+  audit: "代码审计",
+  release: "验收发布",
+  inspect: "定时巡检",
+  other: "其他",
+};
+
+function stageLabel(stage) {
+  const key = String(stage || "other");
+  return Object.prototype.hasOwnProperty.call(STAGE_LABELS, key) ? STAGE_LABELS[key] : key;
+}
+
+function fmtTokens(value) {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+
+function fmtPct(rate) {
+  const r = Number(rate || 0);
+  if (!Number.isFinite(r) || r <= 0) return "0.0%";
+  return (r * 100).toFixed(1) + "%";
+}
+
 let toastTimer = null;
 function toast(msg, tone = "info") {
   const el = $("#toast");
@@ -369,7 +402,7 @@ function closeDrawer({ syncUrl = true } = {}) {
     const url = new URL(window.location.href);
     url.searchParams.delete("task");
     url.searchParams.delete("sub");
-    url.hash = "";
+    url.hash = state.tab && state.tab !== "tasks" ? `#/${encodeURIComponent(state.tab)}` : "";
     window.history.replaceState({}, "", url);
   }
 }
@@ -546,7 +579,7 @@ async function renderTasks(container) {
   const params = new URLSearchParams(window.location.search);
   const deepTask = params.get("task");
   if (deepTask && !state.drawerTaskId) {
-    const allowed = ["plan", "logs", "diff", "events"];
+    const allowed = ["plan", "logs", "diff", "events", "tokens"];
     await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
   }
 }
@@ -578,6 +611,24 @@ function boardTasksHtml(tasks, total, terminalPayload) {
     const reason = (t && t.tier_reason) || "";
     return [src ? `来源：${src}` : "", reason].filter(Boolean).join(" · ");
   };
+  const fmtTok = (value) => {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  };
+  const tokTitle = (t) => {
+    const s = (t && t.token_summary) || {};
+    const tot = Number(t?.total_tokens ?? s.total_tokens ?? 0);
+    if (tot <= 0) return "";
+    const nc = Number(t?.non_cached_tokens ?? s.non_cached_tokens ?? 0);
+    const cached = Number(s.cached_input_tokens || 0);
+    const out = Number(s.output_tokens || 0);
+    const hit = (Number(s.cache_hit_rate || 0) * 100).toFixed(1);
+    return `总 Tokens（含缓存）：${fmtTok(tot)} · 非缓存：${fmtTok(nc)} · 缓存读取：${fmtTok(cached)}（${hit}%） · 输出：${fmtTok(out)}${s.has_estimated ? " · 含历史估算" : ""}`;
+  };
   const terminalTasks = terminalPayload.items;
   let bodyHtml = "";
   if (state.viewMode === "kanban") {
@@ -598,7 +649,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
       return `<div class="column${isTerminal ? " terminal-column" : ""}">
         <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
         ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
-        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
+        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span class="tok-foot-right">${Number(t.total_tokens || 0) > 0 ? `<span class="tok-pill mono" title="${esc(tokTitle(t))}">${esc(fmtTok(t.total_tokens))} tok</span>` : ""}<span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
         ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
       </div>`;
     }).join("")}</div>`;
@@ -606,7 +657,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
     bodyHtml = `
 
       ${tasks.length ? `<table>
-        <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>PR</th><th>更新时间</th></tr></thead>
+        <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>Tokens</th><th>PR</th><th>更新时间</th></tr></thead>
         <tbody>
           ${tasks.map((t) => `
             <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
@@ -614,6 +665,7 @@ function boardTasksHtml(tasks, total, terminalPayload) {
               <td>${statusBadge(t.status)}</td>
               <td>${esc(t.project_id || "-")}</td>
               <td>${esc(t.request_text.slice(0, 80))}</td>
+              <td>${Number(t.total_tokens || 0) > 0 ? `<span class="mono" title="${esc(tokTitle(t))}">${esc(fmtTok(t.total_tokens))}<span class="tok-sub">非缓存 ${esc(fmtTok(t.non_cached_tokens || 0))}</span></span>` : `<span class="muted">-</span>`}</td>
               <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
               <td class="muted small">${esc(fmtTime(t.updated_at))}</td>
             </tr>
@@ -797,7 +849,7 @@ function openNewTaskModal() {
 
 async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   if (!/^[A-Za-z0-9_.-]+$/.test(taskId)) return;
-  const nextSub = ["plan", "logs", "diff", "events"].includes(sub) ? sub : "plan";
+  const nextSub = ["plan", "logs", "diff", "events", "tokens"].includes(sub) ? sub : "plan";
   const alreadyOpen = state.drawerTaskId === taskId
     && state.drawerSub === nextSub
     && !$("#drawer").classList.contains("hidden");
@@ -817,7 +869,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   state.selectedLogFile = "";
   openOverlay($("#drawer"));
   $("#drawer-backdrop").classList.remove("hidden");
-  if (syncHash) {
+  if (syncHash && state.tab === "tasks") {
     const targetHash = "#/" + "tasks/" + encodeURIComponent(taskId) + "/" + state.drawerSub;
     if (window.location.hash !== targetHash) setHash(`tasks/${encodeURIComponent(taskId)}/${state.drawerSub}`);
   }
@@ -834,7 +886,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -902,8 +954,23 @@ async function refreshDrawer({ silent = false } = {}) {
   };
   const drawerTierSrc = task.tier_source ? (Object.prototype.hasOwnProperty.call(drawerTierSrcMap, task.tier_source) ? drawerTierSrcMap[task.tier_source] : task.tier_source) : "";
   const drawerTierTitle = [drawerTierSrc ? `来源：${drawerTierSrc}` : "", task.tier_reason || ""].filter(Boolean).join(" · ");
+  const fmtDrawerTok = (value) => {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  };
+  const tokTot = Number(task.token_usage?.totals?.total_tokens ?? task.total_tokens ?? 0);
+  const tokNc = Number(task.token_usage?.totals?.non_cached_tokens ?? task.non_cached_tokens ?? 0);
+  const tokHit = (Number(task.token_usage?.totals?.cache_hit_rate ?? task.token_summary?.cache_hit_rate ?? 0) * 100).toFixed(1);
+  const tokEst = Boolean(task.token_usage?.has_estimated ?? task.token_summary?.has_estimated);
+  const tokMetaHtml = tokTot > 0
+    ? ` · <span class="mono" title="总吞吐含缓存读取，非缓存=新输入+缓存写入+输出">Tokens：总 ${esc(fmtDrawerTok(tokTot))} / 非缓存 ${esc(fmtDrawerTok(tokNc))}（缓存 ${esc(tokHit)}%）${tokEst ? " · 含估算" : ""}</span>`
+    : "";
   $("#drawer-title").innerHTML = `${esc(task.id)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
-  $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}`;
+  $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
@@ -926,7 +993,7 @@ async function refreshDrawer({ silent = false } = {}) {
     b.setAttribute("aria-selected", selected ? "true" : "false");
     b.onclick = () => {
       state.drawerSub = b.dataset.sub;
-      setHash(`tasks/${encodeURIComponent(state.drawerTaskId)}/${state.drawerSub}`);
+      if (state.tab === "tasks") setHash(`tasks/${encodeURIComponent(state.drawerTaskId)}/${state.drawerSub}`);
       renderDrawerBody(task);
       $$("#drawer-tabs button").forEach((x) => { const selected = x.dataset.sub === state.drawerSub; x.classList.toggle("active", selected); x.setAttribute("aria-selected", selected ? "true" : "false"); });
     };
@@ -1020,12 +1087,127 @@ async function renderDrawerBody(task) {
   const request = ++state.drawerBodyRequest;
   stopSSE();
   const body = $("#drawer-body");
+  const fmtTokLocal = (value) => {
+    const n = Number(value || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  };
+  const fmtPctLocal = (rate) => {
+    const r = Number(rate || 0);
+    if (!Number.isFinite(r) || r <= 0) return "0.0%";
+    return (r * 100).toFixed(1) + "%";
+  };
+  const stageMapLocal = {
+    triage: "需求分诊",
+    plan: "方案规划",
+    plan_review: "方案复核",
+    dev: "代码开发",
+    audit: "代码审计",
+    release: "验收发布",
+    inspect: "定时巡检",
+    other: "其他",
+  };
+  const stageLbl = (s) => {
+    const k = String(s || "other");
+    return Object.prototype.hasOwnProperty.call(stageMapLocal, k) ? stageMapLocal[k] : k;
+  };
+  const renderStageBarHtml = (usage, compact = false) => {
+    const stages = usage?.by_stage || [];
+    const totals = usage?.totals || {};
+    if (!stages.length || !Number(totals.total_tokens || 0)) return "";
+    const segs = stages.map((st) => {
+      const pct = Math.max(0, Number(st.share_pct || 0));
+      return `<div class="tok-bar-seg" data-stage="${esc(st.stage)}" style="width:${pct}%" title="${esc(stageLbl(st.stage))}：总 ${esc(fmtTokLocal(st.total_tokens))} / 非缓存 ${esc(fmtTokLocal(st.non_cached_tokens))}（${pct.toFixed(1)}%）"></div>`;
+    }).join("");
+    const legend = stages.map((st) => `<span class="tok-legend-item"><span class="tok-dot" data-stage="${esc(st.stage)}"></span><span>${esc(stageLbl(st.stage))}</span><span class="mono">${esc(fmtTokLocal(st.total_tokens))}</span><span class="muted">(${Number(st.share_pct || 0).toFixed(1)}%)</span></span>`).join("");
+    return `<div class="tok-stage-card">
+      <div class="tok-stage-head">
+        <span class="small"><strong>各环节 Token 占比</strong> · 总 <span class="mono">${esc(fmtTokLocal(totals.total_tokens))}</span> / 非缓存 <span class="mono">${esc(fmtTokLocal(totals.non_cached_tokens))}</span></span>
+        ${compact ? `<button type="button" class="btn btn-sm btn-ghost" id="btn-open-tokens-tab">查看明细</button>` : `<span class="muted small">缓存命中 ${esc(fmtPctLocal(totals.cache_hit_rate))}</span>`}
+      </div>
+      <div class="tok-bar" role="img" aria-label="各环节 Token 占比条">${segs}</div>
+      <div class="tok-legend">${legend}</div>
+    </div>`;
+  };
   if (state.drawerSub === "plan") {
     const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : "尚未生成方案。");
+    const stageStrip = renderStageBarHtml(task.token_usage, true);
     body.innerHTML = `
+      ${stageStrip}
       <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
       <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>
       ${task.last_review ? `<div class="field"><label>最近一次审计结论</label><div class="plan-box">${esc(JSON.stringify(task.last_review, null, 2))}</div></div>` : ""}
+    `;
+    const openTokBtn = $("#btn-open-tokens-tab");
+    if (openTokBtn) {
+      openTokBtn.onclick = () => {
+        const tokTabBtn = $$("#drawer-tabs button").find((b) => b.dataset.sub === "tokens");
+        if (tokTabBtn) tokTabBtn.click();
+      };
+    }
+  } else if (state.drawerSub === "tokens") {
+    const usage = task.token_usage || {};
+    const totals = usage.totals || {};
+    const byStage = usage.by_stage || [];
+    const steps = usage.steps || [];
+    if (!steps.length && !Number(totals.total_tokens || 0)) {
+      body.innerHTML = `<div class="card empty-state">该任务暂无 Token 消耗记录</div>`;
+      return;
+    }
+    const estBanner = usage.has_estimated
+      ? `<div class="tok-note">提示：包含由历史截断日志按同一会话相邻累计差值估算的记录（已标记「估算」）。</div>`
+      : "";
+    const stageRows = byStage.map((st) => `
+      <tr>
+        <td><span class="tok-legend-item"><span class="tok-dot" data-stage="${esc(st.stage)}"></span><strong>${esc(stageLbl(st.stage))}</strong></span></td>
+        <td class="mono">${st.calls || 0}</td>
+        <td class="mono">${esc(fmtTokLocal(st.total_tokens))}</td>
+        <td class="mono">${esc(fmtTokLocal(st.non_cached_tokens))}</td>
+        <td class="mono">${esc(fmtPctLocal(st.cache_hit_rate))}</td>
+        <td class="mono">${esc(fmtTokLocal(st.output_tokens))}${Number(st.reasoning_tokens || 0) > 0 ? `<span class="tok-sub">思考 ${esc(fmtTokLocal(st.reasoning_tokens))}</span>` : ""}</td>
+        <td class="mono">${Number(st.duration_sec || 0).toFixed(1)}s</td>
+        <td class="mono">${Number(st.share_pct || 0).toFixed(1)}%</td>
+      </tr>
+    `).join("");
+    const stepRows = steps.map((s) => `
+      <tr>
+        <td><code>${esc(s.step_label || s.stage)}</code></td>
+        <td><span class="badge">${esc(stageLbl(s.stage))}</span></td>
+        <td><code>${esc(s.model || "-")}</code><span class="tok-sub">${esc(s.cli || "")}${s.effort ? ` · ${esc(s.effort)}` : ""}</span></td>
+        <td class="mono">${esc(fmtTokLocal(s.total_tokens))}</td>
+        <td class="mono">${esc(fmtTokLocal(s.non_cached_tokens))}</td>
+        <td class="mono">${esc(fmtTokLocal(s.cached_input_tokens))}<span class="tok-sub">命中 ${esc(fmtPctLocal(s.cache_hit_rate))}</span></td>
+        <td class="mono">${esc(fmtTokLocal(s.output_tokens))}${Number(s.reasoning_tokens || 0) > 0 ? `<span class="tok-sub">思考 ${esc(fmtTokLocal(s.reasoning_tokens))}</span>` : ""}</td>
+        <td class="mono">${Number(s.duration_sec || 0).toFixed(1)}s</td>
+        <td><span class="badge">${esc(s.status || "ok")}</span>${s.estimated || s.source === "backfill_estimated" ? ` <span class="badge tok-est-badge" title="历史截断日志估算">估算</span>` : ""}</td>
+      </tr>
+    `).join("");
+    body.innerHTML = `
+      <div class="tok-stats-row">
+        <div class="stat-card"><div class="stat-label">总吞吐 Tokens（含缓存）</div><div class="stat-value" style="font-size:20px">${esc(fmtTokLocal(totals.total_tokens))}</div><div class="tok-stat-sub">输入 ${esc(fmtTokLocal(totals.input_tokens))} · 输出 ${esc(fmtTokLocal(totals.output_tokens))}</div></div>
+        <div class="stat-card"><div class="stat-label">非缓存净 Tokens</div><div class="stat-value" style="font-size:20px">${esc(fmtTokLocal(totals.non_cached_tokens))}</div><div class="tok-stat-sub">新输入 ${esc(fmtTokLocal(totals.uncached_input_tokens))} + 写缓存 ${esc(fmtTokLocal(totals.cache_write_tokens))} + 输出</div></div>
+        <div class="stat-card"><div class="stat-label">Prompt 缓存命中率</div><div class="stat-value" style="font-size:20px">${esc(fmtPctLocal(totals.cache_hit_rate))}</div><div class="tok-stat-sub">缓存读取 ${esc(fmtTokLocal(totals.cached_input_tokens))}</div></div>
+        <div class="stat-card"><div class="stat-label">调用轮次 / 总耗时</div><div class="stat-value" style="font-size:20px">${totals.calls || 0} 次</div><div class="tok-stat-sub">累计 ${Number(totals.duration_sec || 0).toFixed(1)}s${Number(totals.reasoning_tokens || 0) > 0 ? ` · 思考 ${esc(fmtTokLocal(totals.reasoning_tokens))}` : ""}</div></div>
+      </div>
+      ${estBanner}
+      ${renderStageBarHtml(usage, false)}
+      <h3 style="margin:12px 0 8px">按环节汇总</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>环节</th><th>轮次</th><th>总 Tokens</th><th>非缓存</th><th>缓存命中</th><th>输出 / 思考</th><th>耗时</th><th>占比</th></tr></thead>
+          <tbody>${stageRows}</tbody>
+        </table>
+      </div>
+      <h3 style="margin:12px 0 8px">逐轮调用明细</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>步骤</th><th>环节</th><th>模型</th><th>总 Tokens</th><th>非缓存</th><th>缓存读取</th><th>输出 / 思考</th><th>耗时</th><th>状态</th></tr></thead>
+          <tbody>${stepRows}</tbody>
+        </table>
+      </div>
     `;
   } else if (state.drawerSub === "logs") {
     const files = (task.log_files || []).slice().reverse();
@@ -1574,67 +1756,165 @@ function openScheduleModal(sched) {
 
 /* ==================== TAB 5: MODELS & SYSTEM ==================== */
 async function renderModels(container) {
-  const [roles, metrics, tierMetrics, overview] = await Promise.all([
+  const daysParam = state.tokenDays || "all";
+  const [roles, tokenData, tierMetrics, overview] = await Promise.all([
     api("/api/roles"),
-    api("/api/metrics/models"),
+    api(`/api/metrics/tokens?days=${encodeURIComponent(daysParam)}`).catch(() => ({
+      days: daysParam,
+      summary: {},
+      by_model: [],
+      by_stage: [],
+      by_project: [],
+      top_tasks: [],
+      has_estimated: false,
+    })),
     api("/api/metrics/tiers").catch(() => ({})),
     api("/api/overview"),
   ]);
 
-  const metricRows = Object.entries(metrics).map(([model, m]) => `
-    <tr>
-      <td><code>${esc(model)}</code></td>
-      <td>${m.starts || 0}</td>
-      <td>${m.completions || 0}</td>
-      <td>${m.capacity_hits || 0}</td>
-      <td>${m.resumes || 0}</td>
-      <td>${m.failovers || 0}</td>
-    </tr>
-  `).join("");
+  const summary = tokenData.summary || {};
+  const view = state.tokenView || "model";
+
+  const renderTokenViewTable = () => {
+    if (view === "model") {
+      const rows = (tokenData.by_model || []).map((m) => `
+        <tr>
+          <td><code>${esc(m.model)}</code></td>
+          <td>${m.cli ? `<span class="badge">${esc(m.cli)}</span>` : `<span class="muted">-</span>`}</td>
+          <td class="mono">${m.calls || 0}</td>
+          <td class="mono">${m.tasks || 0}</td>
+          <td class="mono">${esc(fmtTokens(m.total_tokens))}</td>
+          <td class="mono">${esc(fmtTokens(m.non_cached_tokens))}</td>
+          <td class="mono">${esc(fmtPct(m.cache_hit_rate))}</td>
+          <td class="mono">${esc(fmtTokens(m.output_tokens))}${Number(m.reasoning_tokens || 0) > 0 ? `<span class="tok-sub">思考 ${esc(fmtTokens(m.reasoning_tokens))}</span>` : ""}</td>
+          <td class="mono">${esc(fmtTokens(m.avg_tokens_per_call))}<span class="tok-sub">非缓存 ${esc(fmtTokens(m.avg_non_cached_per_call))}</span></td>
+        </tr>
+      `).join("");
+      return `<div class="table-wrap"><table>
+        <thead><tr><th>模型</th><th>CLI</th><th>调用次数</th><th>涉及任务</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>输出 / 思考</th><th>均耗 / 次</th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="9" class="muted">当前时间范围内暂无调用数据</td></tr>`}</tbody>
+      </table></div>`;
+    }
+    if (view === "stage") {
+      const rows = (tokenData.by_stage || []).map((st) => `
+        <tr>
+          <td><span class="tok-legend-item"><span class="tok-dot" data-stage="${esc(st.stage)}"></span><strong>${esc(stageLabel(st.stage))}</strong></span></td>
+          <td class="mono">${st.calls || 0}</td>
+          <td class="mono">${st.tasks || 0}</td>
+          <td class="mono">${esc(fmtTokens(st.total_tokens))}</td>
+          <td class="mono">${esc(fmtTokens(st.non_cached_tokens))}</td>
+          <td class="mono">${esc(fmtPct(st.cache_hit_rate))}</td>
+          <td class="mono">${Number(st.share_pct || 0).toFixed(1)}%</td>
+          <td class="mono">${Number(st.non_cached_share_pct || 0).toFixed(1)}%</td>
+          <td class="mono">${esc(fmtTokens(st.avg_tokens_per_call))}</td>
+        </tr>
+      `).join("");
+      return `<div class="table-wrap"><table>
+        <thead><tr><th>流水线环节</th><th>调用次数</th><th>涉及任务</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>总吞吐占比</th><th>非缓存占比</th><th>均耗 / 次</th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="9" class="muted">当前时间范围内暂无环节数据</td></tr>`}</tbody>
+      </table></div>`;
+    }
+    if (view === "project") {
+      const rows = (tokenData.by_project || []).map((p) => `
+        <tr>
+          <td><strong>${esc(p.project_id)}</strong></td>
+          <td class="mono">${p.tasks || 0}</td>
+          <td class="mono">${p.calls || 0}</td>
+          <td class="mono">${esc(fmtTokens(p.total_tokens))}</td>
+          <td class="mono">${esc(fmtTokens(p.non_cached_tokens))}</td>
+          <td class="mono">${esc(fmtPct(p.cache_hit_rate))}</td>
+          <td class="mono">${esc(fmtTokens(p.avg_tokens_per_task))} / ${esc(fmtTokens(p.avg_non_cached_per_task))}</td>
+        </tr>
+      `).join("");
+      return `<div class="table-wrap"><table>
+        <thead><tr><th>项目</th><th>任务数</th><th>调用次数</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>任务均耗（总 / 非缓存）</th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="7" class="muted">当前时间范围内暂无项目数据</td></tr>`}</tbody>
+      </table></div>`;
+    }
+    const rows = (tokenData.top_tasks || []).map((t) => {
+      const isSchedule = String(t.task_id || "").startsWith("schedule-");
+      return `
+        <tr ${isSchedule ? "" : `class="clickable" data-top-task-id="${esc(t.task_id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.task_id)} Token 明细"`}>
+          <td><strong>${esc(t.task_id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}">${esc(t.tier)}</span>` : ""}${t.has_estimated ? ` <span class="badge tok-est-badge">估算</span>` : ""}</td>
+          <td>${statusBadge(t.status || "UNKNOWN")}</td>
+          <td>${esc(t.project_id || "-")}</td>
+          <td class="mono">${t.calls || 0}</td>
+          <td class="mono">${esc(fmtTokens(t.total_tokens))}</td>
+          <td class="mono">${esc(fmtTokens(t.non_cached_tokens))}</td>
+          <td class="mono">${esc(fmtPct(t.cache_hit_rate))}</td>
+          <td class="small muted">${esc((t.request_text || (isSchedule ? "定时巡检任务" : "-")).slice(0, 60))}</td>
+        </tr>
+      `;
+    }).join("");
+    return `<div class="table-wrap"><table>
+      <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>轮次</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>需求摘要</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="8" class="muted">当前时间范围内暂无任务消耗记录</td></tr>`}</tbody>
+    </table></div>`;
+  };
 
   const tierRows = ["S", "M", "L"].map((tier) => {
     const t = (tierMetrics && tierMetrics[tier]) || {};
     const avgDur = Number(t.avg_duration_sec || 0).toFixed(1) + "s";
     const avgRework = Number(t.avg_rework || 0).toFixed(2);
     const escRate = (Number(t.escalation_rate || 0) * 100).toFixed(1) + "%";
+    const avgTok = Number(t.avg_tokens || 0) > 0
+      ? `${fmtTokens(t.avg_tokens)} / ${fmtTokens(t.avg_non_cached_tokens || 0)}`
+      : "-";
     return `
       <tr>
         <td><span class="badge tier-badge" data-tier="${esc(tier)}">${esc(tier)}</span></td>
-        <td>${t.tasks || 0}</td>
-        <td>${esc(avgDur)}</td>
-        <td>${esc(avgRework)}</td>
-        <td>${esc(escRate)}</td>
+        <td class="mono">${t.tasks || 0}</td>
+        <td class="mono">${esc(avgDur)}</td>
+        <td class="mono">${esc(avgRework)}</td>
+        <td class="mono">${esc(escRate)}</td>
+        <td class="mono">${esc(avgTok)}</td>
       </tr>
     `;
   }).join("");
 
   const diskFreeGb = overview.disk && overview.disk.free ? (overview.disk.free / 1e9).toFixed(1) + " GB" : "-";
+  const rangeOpts = [["all", "全部"], ["1", "近 24h"], ["7", "近 7 天"], ["30", "近 30 天"]];
+  const viewOpts = [["model", "按模型"], ["stage", "按环节"], ["project", "按项目"], ["tasks", "高消耗任务 Top 10"]];
 
   container.innerHTML = `
     <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "OK 已启用" : " 未启用"}</div></div>
-      <div class="stat-card"><div class="stat-label">代理配置</div><div class="stat-value" style="font-size:18px">${overview.proxy_configured ? "OK 已配置" : " 直连"}</div></div>
+      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "OK 已启用" : "未启用"}</div></div>
+      <div class="stat-card"><div class="stat-label">代理配置</div><div class="stat-value" style="font-size:18px">${overview.proxy_configured ? "OK 已配置" : "直连"}</div></div>
       <div class="stat-card"><div class="stat-label">磁盘剩余</div><div class="stat-value" style="font-size:18px">${esc(diskFreeGb)}</div></div>
       <div class="stat-card">
         <div class="stat-label">活跃 Worktree</div>
         <div class="toolbar-group" style="margin-top:6px;justify-content:space-between">
           <strong style="font-size:20px">${overview.worktree_count || 0}</strong>
-          <button id="btn-clean-wt" class="btn btn-sm"> 清理废弃</button>
+          <button id="btn-clean-wt" class="btn btn-sm">清理废弃</button>
         </div>
       </div>
     </div>
 
-    <h3 style="margin:6px 0 10px">模型与系统</h3>
-    <table style="margin-bottom:20px">
-      <thead><tr><th>模型</th><th>启动次数</th><th>完成次数</th><th>满载次数</th><th>同会话续跑</th><th>切模型次数</th></tr></thead>
-      <tbody>${metricRows || `<tr><td colspan="6" class="muted">暂无统计数据</td></tr>`}</tbody>
-    </table>
+    <div class="tok-panel-head">
+      <h3>Token 消耗与多视角分析</h3>
+      <div class="tok-range-group" role="group" aria-label="统计时间范围">
+        ${rangeOpts.map(([val, label]) => `<button type="button" class="btn btn-sm ${daysParam === val ? "btn-primary" : ""}" data-token-days="${val}">${label}</button>`).join("")}
+      </div>
+    </div>
+    <div class="tok-stats-row">
+      <div class="stat-card"><div class="stat-label">总吞吐 Tokens（含缓存）</div><div class="stat-value" style="font-size:22px">${esc(fmtTokens(summary.total_tokens))}</div><div class="tok-stat-sub">${summary.calls || 0} 次调用 · ${summary.tasks || 0} 个任务</div></div>
+      <div class="stat-card"><div class="stat-label">非缓存净 Tokens</div><div class="stat-value" style="font-size:22px">${esc(fmtTokens(summary.non_cached_tokens))}</div><div class="tok-stat-sub">新输入 + 缓存写入 + 输出</div></div>
+      <div class="stat-card"><div class="stat-label">Prompt 缓存命中率</div><div class="stat-value" style="font-size:22px">${esc(fmtPct(summary.cache_hit_rate))}</div><div class="tok-stat-sub">缓存读取 ${esc(fmtTokens(summary.cached_input_tokens))}</div></div>
+      <div class="stat-card"><div class="stat-label">任务均耗 Tokens</div><div class="stat-value" style="font-size:22px">${esc(fmtTokens(summary.avg_tokens_per_task))}</div><div class="tok-stat-sub">非缓存均耗 ${esc(fmtTokens(summary.avg_non_cached_per_task))} / 任务</div></div>
+    </div>
+    ${tokenData.has_estimated ? `<div class="tok-note">提示：当前窗口包含由历史截断日志估算回填的记录，新产生的调用均为精确采集。</div>` : ""}
+    <div class="subtabs" style="padding:0 0 10px;border:none" role="tablist" aria-label="Token 统计视角">
+      ${viewOpts.map(([val, label]) => `<button type="button" role="tab" aria-selected="${view === val ? "true" : "false"}" data-token-view="${val}" class="${view === val ? "active" : ""}">${label}</button>`).join("")}
+    </div>
+    ${renderTokenViewTable()}
 
     <h3 style="margin:6px 0 10px">需求档位统计</h3>
-    <table style="margin-bottom:20px">
-      <thead><tr><th>档位</th><th>任务数</th><th>平均耗时</th><th>平均返工</th><th>升档率</th></tr></thead>
-      <tbody>${tierRows}</tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>档位</th><th>任务数</th><th>平均耗时</th><th>平均返工</th><th>升档率</th><th>平均 Tokens（总 / 非缓存）</th></tr></thead>
+        <tbody>${tierRows}</tbody>
+      </table>
+    </div>
 
     <h3 style="margin:6px 0 10px">4 角色模型链热配置</h3>
     <div class="grid">
@@ -1656,6 +1936,30 @@ async function renderModels(container) {
       `).join("")}
     </div>
   `;
+
+  $$("[data-token-days]").forEach((btn) => {
+    btn.onclick = () => {
+      state.tokenDays = btn.dataset.tokenDays;
+      localStorage.setItem("devflow-token-days", state.tokenDays);
+      render();
+    };
+  });
+  $$("[data-token-view]").forEach((btn) => {
+    btn.onclick = () => {
+      state.tokenView = btn.dataset.tokenView;
+      localStorage.setItem("devflow-token-view", state.tokenView);
+      render();
+    };
+  });
+  $$("[data-top-task-id]").forEach((row) => {
+    const goTask = () => openTaskDrawer(row.dataset.topTaskId, "tokens", { syncHash: state.tab === "tasks" });
+    row.onclick = goTask;
+    row.onkeydown = (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      goTask();
+    };
+  });
 
   $("#btn-clean-wt").onclick = async () => {
     if (!(await confirmDialog("确定清理所有废弃 worktree？", { danger: true }))) return;
@@ -1775,11 +2079,19 @@ window.addEventListener("keydown", (event) => {
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
-window.addEventListener("hashchange", () => {
-  const route = parseHash(); state.tab = route.tab || "tasks";
-  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) openTaskDrawer(route.taskId, route.sub, { syncHash: false });
-  else { if (state.drawerTaskId || overlayStack.some((entry) => entry.el.id === "drawer")) closeDrawer({ syncUrl: false }); render(); }
-});
+function handleHashChange() {
+  const prevTab = state.tab;
+  const route = parseHash();
+  state.tab = route.tab || "tasks";
+  if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) {
+    if (prevTab !== state.tab) render();
+    openTaskDrawer(route.taskId, route.sub, { syncHash: false });
+  } else {
+    if (state.drawerTaskId || overlayStack.some((entry) => entry.el.id === "drawer")) closeDrawer({ syncUrl: false });
+    render();
+  }
+}
+window.addEventListener("hashchange", handleHashChange);
 applyTheme();
 mountIcons();
 bindGlobalEvents();

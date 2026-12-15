@@ -229,7 +229,7 @@ class _TurnTracker:
 
             if method == "thread/tokenUsage/updated":
                 usage = params.get("tokenUsage") or {}
-                self._write_locked("TOK", json.dumps(usage, ensure_ascii=False)[:300])
+                self._write_locked("TOK", json.dumps(usage, ensure_ascii=False))
                 return
 
             if method == "error":

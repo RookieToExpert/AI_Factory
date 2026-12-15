@@ -514,3 +514,242 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_token_ui_views_and_deep_link_allowlists():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    # 1. Drawer has Token 明细 tab and both deep-link allowlists include "tokens"
+    assert 'data-sub="tokens"' in html
+    assert js.count('["plan", "logs", "diff", "events", "tokens"]') == 2
+    # 2. Old Models & System legacy counter columns are removed from app.js
+    models_slice = js[js.index("async function renderModels"):js.index("/* ==================== BOOTSTRAP")]
+    for old_col in ("启动次数", "满载次数", "同会话续跑", "切模型次数"):
+        assert old_col not in models_slice
+    # 3. New multi-perspective token analytics hooks exist
+    for hook in ("/api/metrics/tokens", "data-token-days", "data-token-view", "data-top-task-id", "非缓存净 Tokens", "Prompt 缓存命中率"):
+        assert hook in models_slice
+
+    # 4. Node execution check for drawer `tokens` subtab and XSS escaping
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+const state = {drawerTaskId: "T1", drawerSub: "tokens", drawerBodyRequest: 0, sse: null};
+const body = {innerHTML: ""};
+const nodes = {"#drawer-body": body};
+const $ = (id) => nodes[id] || null;
+const $$ = () => [];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const stopSSE = () => {};
+const renderMarkdown = (s) => s;
+const fmtTime = String;
+eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
+(async () => {
+  await renderDrawerBody({
+    id: "T1",
+    request_text: "test",
+    token_usage: {
+      has_estimated: true,
+      totals: {
+        calls: 2, input_tokens: 100000, uncached_input_tokens: 15000, cached_input_tokens: 85000,
+        cache_write_tokens: 0, output_tokens: 5000, reasoning_tokens: 1200,
+        total_tokens: 105000, non_cached_tokens: 20000, duration_sec: 32.5, cache_hit_rate: 0.85,
+      },
+      by_stage: [
+        {stage: "plan", calls: 1, total_tokens: 55000, non_cached_tokens: 10000, cache_hit_rate: 0.9, output_tokens: 2000, reasoning_tokens: 500, duration_sec: 12.0, share_pct: 52.4},
+        {stage: "dev", calls: 1, total_tokens: 50000, non_cached_tokens: 10000, cache_hit_rate: 0.8, output_tokens: 3000, reasoning_tokens: 700, duration_sec: 20.5, share_pct: 47.6},
+      ],
+      steps: [
+        {stage: "plan", step_label: "plan", cli: "agy", model: "<script>alert(1)</script>", effort: "high", total_tokens: 55000, non_cached_tokens: 10000, cached_input_tokens: 45000, cache_hit_rate: 0.9, output_tokens: 2000, reasoning_tokens: 500, duration_sec: 12.0, status: "ok", source: "live", estimated: false},
+        {stage: "dev", step_label: "dev-r1", cli: "codex", model: "gpt-6.2-astra", effort: "high", total_tokens: 50000, non_cached_tokens: 10000, cached_input_tokens: 40000, cache_hit_rate: 0.8, output_tokens: 3000, reasoning_tokens: 700, duration_sec: 20.5, status: "ok", source: "backfill_estimated", estimated: true},
+      ],
+    },
+  });
+  assert.ok(body.innerHTML.includes("105.0K"));
+  assert.ok(body.innerHTML.includes("20.0K"));
+  assert.ok(body.innerHTML.includes("估算"));
+  assert.ok(!body.innerHTML.includes("<script>alert(1)</script>"));
+  assert.ok(body.innerHTML.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_models_top_task_drawer_preserves_tab_and_cross_tab_hashchange_renders():
+    """Opening/switching/closing task drawer from Models must keep state.tab/hash intact."""
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+
+let currentUrl = new URL("http://localhost:8787/#/models");
+const hashListeners = [];
+const window = {
+  location: {
+    get href() { return currentUrl.href; },
+    get hash() { return currentUrl.hash; },
+    set hash(v) {
+      const next = v ? (v.startsWith("#") ? v : "#" + v) : "";
+      if (currentUrl.hash === next) return;
+      currentUrl.hash = next;
+      for (const fn of hashListeners) fn();
+    },
+  },
+  history: {
+    replaceState(_state, _title, url) {
+      currentUrl = new URL(url.href || String(url), currentUrl.href);
+    },
+  },
+  addEventListener(name, fn) {
+    if (name === "hashchange") hashListeners.push(fn);
+  },
+};
+const document = { visibilityState: "visible" };
+
+const state = {
+  tab: "models",
+  drawerTaskId: null,
+  drawerSub: "plan",
+  drawerRequest: 0,
+  drawerRenderRequest: 0,
+  drawerPendingPolls: new Set(),
+  drawerDrafts: new Map(),
+  drawerSignature: "",
+  drawerEventId: 0,
+  selectedLogFile: "",
+  sse: null,
+  boardInFlight: false,
+  boardSeq: 0,
+  boardScopeKey: "",
+  boardVersion: "",
+  projectFilter: "",
+  auth: { authenticated: true },
+};
+
+const drawerClasses = new Set(["hidden"]);
+const drawerEl = {
+  id: "drawer",
+  classList: {
+    add(c) { drawerClasses.add(c); },
+    remove(c) { drawerClasses.delete(c); },
+    contains(c) { return drawerClasses.has(c); },
+  },
+};
+const backdropClasses = new Set(["hidden"]);
+const backdropEl = {
+  classList: {
+    add(c) { backdropClasses.add(c); },
+    remove(c) { backdropClasses.delete(c); },
+  },
+};
+const contentEl = { innerHTML: '<div id="models-view">models</div>' };
+const nodes = {
+  "#drawer": drawerEl,
+  "#drawer-backdrop": backdropEl,
+  "#drawer-actions": { dataset: {}, innerHTML: "" },
+  "#drawer-title": { textContent: "", innerHTML: "" },
+  "#drawer-meta": { textContent: "", innerHTML: "" },
+  "#drawer-body": { textContent: "", innerHTML: "", scrollTop: 0 },
+  "#content": contentEl,
+};
+const tabButtons = ["plan", "logs", "diff", "events", "tokens"].map((sub) => {
+  const cls = new Set();
+  return {
+    dataset: { sub },
+    onclick: null,
+    onkeydown: null,
+    attrs: {},
+    classList: { toggle(c, force) { if (force) cls.add(c); else cls.delete(c); } },
+    setAttribute(k, v) { this.attrs[k] = v; },
+  };
+});
+
+const $ = (sel) => nodes[sel] || null;
+const $$ = (sel) => (sel === "#drawer-tabs button" ? tabButtons : []);
+const esc = String;
+const statusBadge = String;
+const fmtTime = String;
+const overlayStack = [];
+const openOverlay = (el) => {
+  if (!overlayStack.some((e) => e.el === el)) overlayStack.push({ el });
+  el.classList.remove("hidden");
+};
+const closeOverlay = (el) => {
+  const idx = overlayStack.findIndex((e) => e.el === el);
+  if (idx >= 0) overlayStack.splice(idx, 1);
+  el.classList.add("hidden");
+};
+const renderDrawerActions = () => {};
+const drawerBodyCalls = [];
+const renderDrawerBody = async (task) => { drawerBodyCalls.push(`${task.id}:${state.drawerSub}`); };
+const scheduleBoardPoll = () => {};
+const renderTabs = [];
+const render = async () => { renderTabs.push(state.tab); };
+const apiCalls = [];
+const api = async (url) => {
+  apiCalls.push(url);
+  if (url.startsWith("/api/tasks/")) {
+    const id = decodeURIComponent(url.slice("/api/tasks/".length));
+    return { id, status: "DONE", updated_at: "2026-12-15T00:00:00Z", rework_count: 0 };
+  }
+  throw new Error("unexpected api call: " + url);
+};
+const toast = () => {};
+
+eval(source.slice(source.indexOf("function parseHash"), source.indexOf("function buildTaskListUrl")));
+eval(source.slice(source.indexOf("function stopSSE"), source.indexOf("async function loadAuthAndChrome")));
+eval(source.slice(source.indexOf("async function refreshTasksBoard"), source.indexOf('document.addEventListener("visibilitychange"')));
+eval(source.slice(source.indexOf("async function openTaskDrawer"), source.indexOf("function renderDrawerActions")));
+const hashStart = source.indexOf("function handleHashChange");
+eval(source.slice(hashStart, source.indexOf("applyTheme();", hashStart)));
+assert.equal(hashListeners.length, 1);
+
+(async () => {
+  // 1. Open drawer from Models tab (e.g. Top 10 task row) -> hash and tab must stay on models.
+  await openTaskDrawer("T-TOP-1", "tokens");
+  assert.equal(state.tab, "models");
+  assert.equal(window.location.hash, "#/models");
+  assert.equal(state.drawerTaskId, "T-TOP-1");
+  assert.equal(state.drawerSub, "tokens");
+  assert.equal(renderTabs.length, 0);
+
+  // 2. Switch drawer subtab while on Models -> must not rewrite hash to #/tasks/... or mutate state.tab.
+  const planBtn = tabButtons.find((b) => b.dataset.sub === "plan");
+  planBtn.onclick();
+  assert.equal(state.tab, "models");
+  assert.equal(state.drawerSub, "plan");
+  assert.equal(window.location.hash, "#/models");
+  assert.equal(drawerBodyCalls.at(-1), "T-TOP-1:plan");
+
+  // 3. Focus/visibility poll while on Models must be a no-op and leave #content intact.
+  await refreshTasksBoard(true);
+  assert.equal(contentEl.innerHTML, '<div id="models-view">models</div>');
+  assert.ok(!apiCalls.some((u) => u.startsWith("/api/board")));
+
+  // 4. Close drawer from Models -> keeps #/models hash and state.tab === "models".
+  closeDrawer();
+  assert.equal(state.drawerTaskId, null);
+  assert.equal(state.tab, "models");
+  assert.equal(window.location.hash, "#/models");
+  await refreshTasksBoard(true);
+  assert.equal(contentEl.innerHTML, '<div id="models-view">models</div>');
+  assert.ok(!apiCalls.some((u) => u.startsWith("/api/board")));
+
+  // 5. Cross-tab hashchange (#/models -> #/tasks/T-DEEP/tokens) must render() tasks tab and open drawer.
+  window.location.hash = "#/tasks/T-DEEP/tokens";
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.tab, "tasks");
+  assert.deepEqual(renderTabs, ["tasks"]);
+  assert.equal(state.drawerTaskId, "T-DEEP");
+  assert.equal(state.drawerSub, "tokens");
+
+  // 6. On Tasks tab, switching drawer subtab updates hash without extra render(), and closing clears hash.
+  const logsBtn = tabButtons.find((b) => b.dataset.sub === "logs");
+  logsBtn.onclick();
+  assert.equal(window.location.hash, "#/tasks/T-DEEP/logs");
+  assert.deepEqual(renderTabs, ["tasks"]);
+  closeDrawer();
+  assert.equal(window.location.hash, "");
+  assert.equal(state.tab, "tasks");
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
