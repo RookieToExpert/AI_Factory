@@ -1048,10 +1048,12 @@ def test_run_agy_respects_read_only_flag(tmp_path, monkeypatch):
     )
 
     ro_argv, rw_argv = captured_argvs
-    assert "--dangerously-skip-permissions" not in ro_argv
-    assert "--mode" in ro_argv and ro_argv[ro_argv.index("--mode") + 1] == "plan"
+    assert "--dangerously-skip-permissions" in ro_argv
+    assert "--disable-slash-commands" in ro_argv
+    assert "--mode" not in ro_argv
 
     assert "--dangerously-skip-permissions" in rw_argv
+    assert "--disable-slash-commands" in rw_argv
     assert "--mode" not in rw_argv
 
 

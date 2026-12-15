@@ -47,6 +47,7 @@ from .prompts import (
     build_plan_revision_prompt,
     build_release_prompt,
 )
+from .readonly_guard import ReadOnlyViolation
 from .runners import (
     CLIRunner,
     CancelledError,
@@ -443,6 +444,27 @@ class Orchestrator:
             )
         return _beat
 
+    def _record_readonly_violation(
+        self,
+        task_id: str,
+        store_stage: str,
+        role_cfg: RoleConfig,
+        result: Any,
+        warnings_sink: list[str],
+    ) -> None:
+        violation: ReadOnlyViolation | None = getattr(result, "readonly_violation", None)
+        if violation is None:
+            return
+        warning = violation.format_warning(role_cfg.display_name)
+        warnings_sink.append(warning)
+        self.store.log_event(
+            task_id,
+            store_stage,
+            "readonly_violation",
+            warning,
+            violation.to_payload(),
+        )
+
     def _pause_for_user(self, task_id: str, stage: str, role: str, question: str) -> None:
         task = self.store.update_task(
             task_id,
@@ -474,6 +496,7 @@ class Orchestrator:
             assert task is not None
             self.registry.clear_cancel(task_id)
             task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
+            plan_ro_warnings: list[str] = []
 
             try:
                 add_dirs: list[Path] = []
@@ -533,20 +556,24 @@ class Orchestrator:
                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"总指挥生成方案出错：{exc}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
+            self._record_readonly_violation(task_id, "PLANNING", role_cfg, res, plan_ro_warnings)
+
             plan = res.data
             status = plan.get("status")
             if status in ("needs_user", "blocked"):
+                ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                 q = plan.get("question") or plan.get("summary") or "总指挥需要你补充需求细节。"
-                self._pause_for_user(task_id, "PLANNING", "supervisor", q)
+                self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
             pid = str(plan.get("project_id", "")).strip()
             if pid not in self.cfg.projects:
+                ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                 self._pause_for_user(
                     task_id,
                     "PLANNING",
                     "supervisor",
-                    f"未能确定目标项目（模型返回 `{pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。",
+                    f"未能确定目标项目（模型返回 `{pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。{ro_suffix}",
                 )
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
@@ -600,6 +627,9 @@ class Orchestrator:
                         self.store.log_event(task_id, "PLANNING", "plan_review_skipped", f"复核失败：{reason[:200]}")
                         review_record = {"status": "skipped", "reason": reason}
                     else:
+                        self._record_readonly_violation(
+                            task_id, "PLANNING", reviewer_cfg, review_res, plan_ro_warnings
+                        )
                         review_data = review_res.data if isinstance(review_res.data, dict) else {}
                         review_status = str(review_data.get("status") or "approve").strip().lower()
                         review_summary = str(review_data.get("summary") or "").strip()
@@ -684,19 +714,24 @@ class Orchestrator:
                                 )
                                 review_record["revise_error"] = reason
                             else:
+                                self._record_readonly_violation(
+                                    task_id, "PLANNING", role_cfg, revise_res, plan_ro_warnings
+                                )
                                 revised_plan = revise_res.data
                                 revised_status = revised_plan.get("status")
                                 if revised_status in ("needs_user", "blocked"):
+                                    ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                                     q = revised_plan.get("question") or revised_plan.get("summary") or "总指挥修订方案时需要你补充需求细节。"
-                                    self._pause_for_user(task_id, "PLANNING", "supervisor", q)
+                                    self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                                     return self.store.get_task(task_id)  # type: ignore[return-value]
                                 new_pid = str(revised_plan.get("project_id", "")).strip()
                                 if new_pid not in self.cfg.projects:
+                                    ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                                     self._pause_for_user(
                                         task_id,
                                         "PLANNING",
                                         "supervisor",
-                                        f"未能确定目标项目（模型返回 `{new_pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。",
+                                        f"未能确定目标项目（模型返回 `{new_pid}`）。请回复具体项目名：`{' / '.join(self.cfg.projects.keys())}`。{ro_suffix}",
                                     )
                                     return self.store.get_task(task_id)  # type: ignore[return-value]
                                 responses = [
@@ -725,14 +760,18 @@ class Orchestrator:
             plan_payload = dict(stored_plan)
             plan_payload["_meta"] = {"cli": res.cli, "model": res.model, "effort": res.effort, "duration_sec": res.duration_sec}
             self.store.log_event(task_id, "PLANNING", "plan_ready", stored_plan.get("title", ""), plan_payload)
-            plan_card_full = self._format_plan_card(task, stored_plan, res.duration_sec, res.model, res.effort)
+            plan_card_full = self._format_plan_card(
+                task, stored_plan, res.duration_sec, res.model, res.effort, readonly_warnings=plan_ro_warnings
+            )
             try:
                 plan_dir = self.cfg.logs_dir / task_id
                 plan_dir.mkdir(parents=True, exist_ok=True)
                 (plan_dir / "plan.md").write_text(plan_card_full, encoding="utf-8")
             except Exception:
                 log.exception("Failed to write plan.md for %s", task_id)
-            plan_card_brief = self._format_plan_card_brief(task, stored_plan, res.duration_sec, res.model, res.effort)
+            plan_card_brief = self._format_plan_card_brief(
+                task, stored_plan, res.duration_sec, res.model, res.effort, readonly_warnings=plan_ro_warnings
+            )
             self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
@@ -1079,6 +1118,7 @@ class Orchestrator:
                 round_num = max(task.dev_round, task.rework_count + 1)
                 task = self.store.update_task(task_id, status="AUDITING", paused_stage=None)
                 audit_role = self.cfg.role_with_preset("audit", task.preset)
+                audit_ro_warnings: list[str] = []
 
                 # If resuming directly into AUDITING after restart, reconstruct diff & test report
                 if not last_diff_text and task.head_sha and base_sha:
@@ -1118,6 +1158,8 @@ class Orchestrator:
                     self._pause_for_user(task_id, "AUDITING", "audit", f"代码审查执行异常：{exc}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
+                self._record_readonly_violation(task_id, "AUDITING", audit_role, audit_res, audit_ro_warnings)
+                ro_suffix = ("\n" + "\n".join(audit_ro_warnings)) if audit_ro_warnings else ""
                 audit_data = audit_res.data
                 self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
                 audit_payload = dict(audit_data)
@@ -1127,7 +1169,7 @@ class Orchestrator:
                 verdict = audit_data.get("status")
                 if verdict in ("needs_user", "blocked"):
                     q = audit_data.get("question") or audit_data.get("summary") or "审查发现需你决策的问题。"
-                    self._pause_for_user(task_id, "AUDITING", "audit", q)
+                    self._pause_for_user(task_id, "AUDITING", "audit", f"{q}{ro_suffix}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
                 # Hard guard: never approve if independent tests failed!
@@ -1144,7 +1186,7 @@ class Orchestrator:
                         parent_message_id=task.root_message_id,
                         text=(
                             f"🔍 审核通过（LGTM · `{audit_res.model}` / `{audit_res.effort}`, {audit_res.duration_sec}s）\n"
-                            f"- 结论：{audit_data.get('summary', '')}{note_str}\n"
+                            f"- 结论：{audit_data.get('summary', '')}{note_str}{ro_suffix}\n"
                             "移交发布 Bot 合并并部署。"
                         ),
                         dedup_key=f"audit-pass-{round_num}-{(task.head_sha or '')[:8]}",
@@ -1162,7 +1204,7 @@ class Orchestrator:
                         "audit",
                         f"🛑 已达最大返工上限（{self.cfg.pipeline.max_rework} 轮），停止自动循环防烧 Token。\n"
                         f"PR：{task.pr_url}\n"
-                        f"本轮审查阻塞项：\n{issues_md}",
+                        f"本轮审查阻塞项：\n{issues_md}{ro_suffix}",
                     )
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
@@ -1174,7 +1216,7 @@ class Orchestrator:
                     text=(
                         f"⚠️ 第 {round_num} 轮审查打回（第 {new_rework}/{self.cfg.pipeline.max_rework} 次返工）\n"
                         f"- 摘要：{audit_data.get('summary', '')}\n"
-                        f"- 阻塞项：\n{issues_md}\n"
+                        f"- 阻塞项：\n{issues_md}{ro_suffix}\n"
                             "退回开发 Bot 修复。"
                     ),
                     dedup_key=f"audit-reject-{round_num}-{(task.head_sha or '')[:8]}",
@@ -1538,7 +1580,14 @@ class Orchestrator:
         return "\n".join(lines)
 
     def _format_plan_card(
-        self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
+        self,
+        task: Task,
+        plan: dict[str, Any],
+        duration: float,
+        model: str,
+        effort: str,
+        *,
+        readonly_warnings: list[str] | None = None,
     ) -> str:
         files = "\n".join(f"  - `{f}`" for f in (plan.get("files_to_change") or [])[:12]) or "  - （由开发按架构定位）"
         steps = "\n".join(f"  {idx}. {s}" for idx, s in enumerate(plan.get("implementation_steps") or [], 1))
@@ -1546,6 +1595,7 @@ class Orchestrator:
         risks = plan.get("risks") or []
         risk_block = ("\n⚠️ **风险点**：\n" + "\n".join(f"  - {r}" for r in risks)) if risks else ""
         review_block = self._format_plan_review_section(plan, brief=False)
+        ro_block = ("\n\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
         footer = (
             "\n\n👉 **请确认**：在本话题回复 `go`（或 `@supervisor go`）开始自动开发→审核→合并发布；"
             "直接回复修改意见可重出 Plan；回复 `cancel` 取消。"
@@ -1559,11 +1609,18 @@ class Orchestrator:
             f"🏗 **架构说明**：{plan.get('architecture_notes', '')}\n\n"
             f"📁 **预计改动文件**：\n{files}\n\n"
             f"📝 **实施步骤**：\n{steps}\n\n"
-            f"🎯 **验收标准**：\n{criteria}{risk_block}{review_block}{footer}"
+            f"🎯 **验收标准**：\n{criteria}{risk_block}{review_block}{ro_block}{footer}"
         )
 
     def _format_plan_card_brief(
-        self, task: Task, plan: dict[str, Any], duration: float, model: str, effort: str
+        self,
+        task: Task,
+        plan: dict[str, Any],
+        duration: float,
+        model: str,
+        effort: str,
+        *,
+        readonly_warnings: list[str] | None = None,
     ) -> str:
         """Safe Feishu overview with a Web Console deep link."""
         title = str(plan.get("title", "")).strip()
@@ -1572,6 +1629,7 @@ class Orchestrator:
         n_criteria = len(plan.get("acceptance_criteria") or [])
         plan_url = task_web_url(self.cfg, task.id, "plan")
         review_block = self._format_plan_review_section(plan, brief=True)
+        ro_block = ("\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
         footer = (
             "👉 回复 `go` 开始自动开发→审核→合并发布；直接回复修改意见可修订方案；回复 `cancel` 取消。"
             if self.cfg.pipeline.require_plan_approval
@@ -1581,7 +1639,7 @@ class Orchestrator:
             f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
             f"**标题**：{title}\n"
             f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准"
-            f"{review_block}\n"
+            f"{review_block}{ro_block}\n"
             f"🔗 **查看完整方案**：[点击在 Web 控制台查看完整 Plan]({plan_url})\n"
             f"本地文件：`logs/{task.id}/plan.md`\n\n"
             f"{footer}"

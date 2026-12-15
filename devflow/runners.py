@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable
 
 from .config import AppConfig, RoleConfig
+from .readonly_guard import ReadOnlyGuard, ReadOnlyViolation
 
 log = logging.getLogger("devflow.runners")
 
@@ -52,6 +53,7 @@ class RunResult:
     model: str
     effort: str
     session_id: str | None = None
+    readonly_violation: ReadOnlyViolation | None = None
 
 
 class ProcessRegistry:
@@ -307,6 +309,16 @@ class CLIRunner:
         on_heartbeat: Callable[[int, str], None] | None = None,
         images: list[Path] | None = None,
     ) -> RunResult:
+        guard: ReadOnlyGuard | None = None
+        if read_only:
+            guard = ReadOnlyGuard.capture(
+                [cwd, *(add_dirs or [])],
+                skip_dirs=[self.cfg.attachments_dir],
+                env=build_subprocess_env(self.cfg),
+            )
+        active_role_cfg = role_cfg
+        final_result: RunResult | None = None
+
         candidates = [role_cfg, *role_cfg.fallback]
         last_cap_err: Exception | None = None
         last_rate_limit_err: ModelRateLimitError | None = None
@@ -326,7 +338,8 @@ class CLIRunner:
             initial_sid: str | None,
             record_session: bool,
         ) -> RunResult | None:
-            nonlocal any_progress, last_cap_err, last_rate_limit_err
+            nonlocal any_progress, last_cap_err, last_rate_limit_err, active_role_cfg
+            active_role_cfg = candidate
             same_model_sid: str | None = initial_sid
             consec_no_progress = 0
             total_resumes = 0
@@ -413,81 +426,106 @@ class CLIRunner:
                         continue
                     raise
 
-        for idx, candidate in enumerate(candidates):
-            if candidate.cli in rate_limited_clis:
-                continue
-            stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
-            res = _run_candidate(
-                idx,
-                candidate,
-                stage_prefix=stage_prefix,
-                initial_sid=resume_session_id if idx == 0 else None,
-                record_session=(idx == 0),
-            )
-            if res is not None:
-                return res
-
-            nxt = next((c for c in candidates[idx + 1 :] if c.cli not in rate_limited_clis), None)
-            if nxt is not None:
-                reason_err = last_rate_limit_err if candidate.cli in rate_limited_clis else last_cap_err
-                log.warning(
-                    "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
-                    candidate.cli, candidate.model, reason_err, nxt.cli, nxt.model, nxt.effort,
+        try:
+            for idx, candidate in enumerate(candidates):
+                if candidate.cli in rate_limited_clis:
+                    continue
+                stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
+                res = _run_candidate(
+                    idx,
+                    candidate,
+                    stage_prefix=stage_prefix,
+                    initial_sid=resume_session_id if idx == 0 else None,
+                    record_session=(idx == 0),
                 )
+                if res is not None:
+                    final_result = res
+                    return res
+
+                nxt = next((c for c in candidates[idx + 1 :] if c.cli not in rate_limited_clis), None)
+                if nxt is not None:
+                    reason_err = last_rate_limit_err if candidate.cli in rate_limited_clis else last_cap_err
+                    log.warning(
+                        "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
+                        candidate.cli, candidate.model, reason_err, nxt.cli, nxt.model, nxt.effort,
+                    )
+                    if on_failover is not None:
+                        try:
+                            on_failover(candidate, nxt, str(reason_err))
+                        except Exception:
+                            log.exception("on_failover callback failed")
+                    continue
+
+            # If all codex candidates hit single-model capacity (NOT 429 rate-limit),
+            # cool down once and give the top preferred model one comeback pass.
+            if (
+                role_cfg.cli == "codex"
+                and role_cfg.cli not in rate_limited_clis
+                and last_cap_err is not None
+                and len(candidates) > 1
+            ):
+                primary = candidates[0]
+                log.warning(
+                    "All %d codex candidates hit capacity; cooling down %ss before one comeback pass on primary %s/%s (%s)",
+                    len(candidates), primary_comeback_cooldown_sec, primary.cli, primary.model, primary.effort,
+                )
+                if self.registry.is_cancelled(task_id):
+                    raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
+                time.sleep(primary_comeback_cooldown_sec)
+                if self.registry.is_cancelled(task_id):
+                    raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
                 if on_failover is not None:
                     try:
-                        on_failover(candidate, nxt, str(reason_err))
+                        on_failover(
+                            candidates[-1],
+                            primary,
+                            f"所有备选模型均遇满载，冷却 {primary_comeback_cooldown_sec}s 后回到首选模型再试一轮",
+                        )
                     except Exception:
                         log.exception("on_failover callback failed")
-                continue
+                res = _run_candidate(
+                    0,
+                    primary,
+                    stage_prefix=f"{stage}-comeback",
+                    initial_sid=None,
+                    record_session=True,
+                )
+                if res is not None:
+                    final_result = res
+                    return res
 
-        # If all codex candidates hit single-model capacity (NOT 429 rate-limit),
-        # cool down once and give the top preferred model one comeback pass.
-        if (
-            role_cfg.cli == "codex"
-            and role_cfg.cli not in rate_limited_clis
-            and last_cap_err is not None
-            and len(candidates) > 1
-        ):
-            primary = candidates[0]
-            log.warning(
-                "All %d codex candidates hit capacity; cooling down %ss before one comeback pass on primary %s/%s (%s)",
-                len(candidates), primary_comeback_cooldown_sec, primary.cli, primary.model, primary.effort,
-            )
-            if self.registry.is_cancelled(task_id):
-                raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
-            time.sleep(primary_comeback_cooldown_sec)
-            if self.registry.is_cancelled(task_id):
-                raise CancelledError(f"Task {task_id} cancelled during primary comeback cooldown")
-            if on_failover is not None:
-                try:
-                    on_failover(
-                        candidates[-1],
-                        primary,
-                        f"所有备选模型均遇满载，冷却 {primary_comeback_cooldown_sec}s 后回到首选模型再试一轮",
+            if last_rate_limit_err is not None:
+                last_rate_limit_err.had_progress = any_progress
+                raise last_rate_limit_err
+
+            assert last_cap_err is not None
+            if isinstance(last_cap_err, ModelCapacityError):
+                # A later no-progress retry or fallback must not erase evidence that an
+                # earlier attempt made real progress during this run_structured call.
+                last_cap_err.had_progress = any_progress
+            raise last_cap_err
+        finally:
+            if guard is not None:
+                violation = guard.verify_and_revert(
+                    role=active_role_cfg.role,
+                    cli=active_role_cfg.cli,
+                    model=active_role_cfg.model,
+                    stage=stage,
+                )
+                if violation is not None:
+                    log.warning(
+                        "Read-only violation reverted for task=%s stage=%s role=%s cli=%s model=%s dirs=%s paths=%s fully_reverted=%s",
+                        task_id,
+                        stage,
+                        violation.role,
+                        violation.cli,
+                        violation.model,
+                        violation.directories,
+                        violation.paths,
+                        violation.fully_reverted,
                     )
-                except Exception:
-                    log.exception("on_failover callback failed")
-            res = _run_candidate(
-                0,
-                primary,
-                stage_prefix=f"{stage}-comeback",
-                initial_sid=None,
-                record_session=True,
-            )
-            if res is not None:
-                return res
-
-        if last_rate_limit_err is not None:
-            last_rate_limit_err.had_progress = any_progress
-            raise last_rate_limit_err
-
-        assert last_cap_err is not None
-        if isinstance(last_cap_err, ModelCapacityError):
-            # A later no-progress retry or fallback must not erase evidence that an
-            # earlier attempt made real progress during this run_structured call.
-            last_cap_err.had_progress = any_progress
-        raise last_cap_err
+                    if final_result is not None:
+                        final_result.readonly_violation = violation
 
     def _run_once(
         self,
@@ -856,17 +894,21 @@ class CLIRunner:
         on_heartbeat: Callable[[int, str], None] | None = None,
     ) -> tuple[str, dict[str, Any], str | None]:
         resolved_model, effort_flag = _resolve_agy_model(role_cfg.model, role_cfg.effort)
+        # agy CLI has no reliable read-only mode:
+        # - `--mode plan` is a no-op with `--disable-slash-commands`, and still writes files
+        #   under `--json-schema` even without `--disable-slash-commands`;
+        # - omitting `--dangerously-skip-permissions` still allows built-in write tools / python3;
+        # - `--sandbox` terminates the turn without structured output on blocked redirects.
+        # Keep `--dangerously-skip-permissions` + `--disable-slash-commands` and enforce
+        # read-only invariants at the orchestrator layer via ReadOnlyGuard in run_structured().
         argv = [
             "agy",
             "--model", resolved_model,
             "--output-format", "stream-json",
             "--json-schema", str(schema_file),
+            "--dangerously-skip-permissions",
             "--disable-slash-commands",
         ]
-        if read_only:
-            argv.extend(["--mode", "plan"])
-        else:
-            argv.append("--dangerously-skip-permissions")
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
         if effort_flag:
