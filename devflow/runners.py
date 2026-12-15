@@ -861,9 +861,12 @@ class CLIRunner:
             "--model", resolved_model,
             "--output-format", "stream-json",
             "--json-schema", str(schema_file),
-            "--dangerously-skip-permissions",
             "--disable-slash-commands",
         ]
+        if read_only:
+            argv.extend(["--mode", "plan"])
+        else:
+            argv.append("--dangerously-skip-permissions")
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
         if effort_flag:

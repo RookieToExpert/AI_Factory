@@ -1011,3 +1011,47 @@ def test_task_store_connect_closes_sqlite_connections(tmp_path):
         conn.execute("SELECT 1")
 
 
+def test_run_agy_respects_read_only_flag(tmp_path, monkeypatch):
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    role = RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60, 30, 30)
+    captured_argvs: list[list[str]] = []
+
+    def fake_exec(*, argv, **kwargs):
+        captured_argvs.append(list(argv))
+        return 0, '{"event":"result","result":{"status":"OK","structured_output":{"status":"ok"}}}\n', ""
+
+    monkeypatch.setattr(runner, "_exec", fake_exec)
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text("{}", encoding="utf-8")
+
+    runner._run_agy(
+        task_id="T-RO",
+        role_cfg=role,
+        prompt="inspect only",
+        schema_file=schema_file,
+        cwd=tmp_path,
+        add_dirs=[],
+        read_only=True,
+        env={},
+        live_log=tmp_path / "ro.log",
+    )
+    runner._run_agy(
+        task_id="T-RW",
+        role_cfg=role,
+        prompt="write allowed",
+        schema_file=schema_file,
+        cwd=tmp_path,
+        add_dirs=[],
+        read_only=False,
+        env={},
+        live_log=tmp_path / "rw.log",
+    )
+
+    ro_argv, rw_argv = captured_argvs
+    assert "--dangerously-skip-permissions" not in ro_argv
+    assert "--mode" in ro_argv and ro_argv[ro_argv.index("--mode") + 1] == "plan"
+
+    assert "--dangerously-skip-permissions" in rw_argv
+    assert "--mode" not in rw_argv
+
+
