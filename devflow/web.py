@@ -166,13 +166,59 @@ def _json_default(value):
     return str(value)
 
 
-def _task_dict(t, cfg):
+_EMPTY_TOKEN_SUMMARY = {
+    "calls": 0,
+    "input_tokens": 0,
+    "uncached_input_tokens": 0,
+    "cached_input_tokens": 0,
+    "cache_write_tokens": 0,
+    "output_tokens": 0,
+    "reasoning_tokens": 0,
+    "total_tokens": 0,
+    "non_cached_tokens": 0,
+    "duration_sec": 0.0,
+    "cache_hit_rate": 0.0,
+    "has_estimated": False,
+}
+
+
+def _ensure_token_backfill(orch, cfg) -> None:
+    store = getattr(orch, "store", None)
+    if store is None or not hasattr(store, "backfill_token_usage_from_logs"):
+        return
+    if getattr(store, "_token_backfill_checked", False):
+        return
+    try:
+        store.backfill_token_usage_from_logs(cfg.logs_dir)
+        setattr(store, "_token_backfill_checked", True)
+    except Exception:
+        pass
+
+
+def _configured_model_list(cfg) -> list[str]:
+    models: list[str] = []
+    seen: set[str] = set()
+    for role_cfg in cfg.roles.values():
+        for m in (role_cfg.model, *(fb.model for fb in role_cfg.fallback)):
+            if m and m not in seen:
+                seen.add(m)
+                models.append(m)
+    return models
+
+
+def _task_dict(t, cfg, *, token_totals=None):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
     d["tier_source"] = t.tier_source
     d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
     logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
     d["latest_log_file"] = logs[-1].name if logs else None
+    summary = dict(_EMPTY_TOKEN_SUMMARY)
+    if isinstance(token_totals, dict):
+        summary.update(token_totals)
+    d["total_tokens"] = int(summary["total_tokens"])
+    d["non_cached_tokens"] = int(summary["non_cached_tokens"])
+    d["token_summary"] = summary
     return d
 
 def _bot_dict(bot_id, v, has_binding=False):
@@ -183,16 +229,19 @@ def _workflow_dict(w):
 
 
 def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
+    _ensure_token_backfill(orch, cfg)
     counts = orch.store.task_status_counts()
     active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
     projects = [{"id": p.id, "label": p.label} for p in orch.cfg.projects.values()]
     tasks = orch.store.list_tasks(limit, project_id=project_id)
-    task_data = [_task_dict(t, cfg) for t in tasks]
+    tok_map = orch.store.get_tasks_token_totals([t.id for t in tasks]) if hasattr(orch.store, "get_tasks_token_totals") else {}
+    task_data = [_task_dict(t, cfg, token_totals=tok_map.get(t.id)) for t in tasks]
     active_tasks = sum(counts.get(s, 0) for s in active_statuses)
     task_summary = [{k: d.get(k) for k in (
         "id", "status", "project_id", "updated_at", "request_text", "pr_number",
         "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
         "rework_count", "tier", "tier_reason", "tier_source",
+        "total_tokens", "non_cached_tokens", "token_summary",
     )} for d in task_data]
     summary = {
         "counts": counts,
@@ -313,11 +362,15 @@ def _model_metrics(orch, cfg) -> dict:
 
 def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
     """Aggregate terminal tier_outcome events by tier (S/M/L) for threshold calibration."""
+    if hasattr(orch, "cfg"):
+        _ensure_token_backfill(orch, orch.cfg)
     buckets: dict[str, dict[str, float | int]] = {
-        t: {"tasks": 0, "duration_sum": 0.0, "rework_sum": 0, "escalated_count": 0}
+        t: {"tasks": 0, "duration_sum": 0.0, "rework_sum": 0, "escalated_count": 0, "token_sum": 0, "non_cached_sum": 0}
         for t in ("S", "M", "L")
     }
     events = orch.store.list_recent_events(5000)
+    outcome_events: list[tuple[dict, dict]] = []
+    outcome_task_ids: list[str] = []
     for event in events:
         if event.get("kind") != "tier_outcome":
             continue
@@ -327,6 +380,16 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
             continue
         if not isinstance(payload, dict):
             continue
+        outcome_events.append((event, payload))
+        if event.get("task_id"):
+            outcome_task_ids.append(str(event["task_id"]))
+
+    tok_map = (
+        orch.store.get_tasks_token_totals(outcome_task_ids)
+        if (outcome_task_ids and hasattr(orch.store, "get_tasks_token_totals"))
+        else {}
+    )
+    for event, payload in outcome_events:
         tier = str(payload.get("tier") or "M").strip().upper()
         if tier not in buckets:
             tier = "M"
@@ -343,6 +406,15 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
         b["rework_sum"] = int(b["rework_sum"]) + int(payload.get("rework_count") or 0)
         if payload.get("escalated"):
             b["escalated_count"] = int(b["escalated_count"]) + 1
+        tid = str(event.get("task_id") or "")
+        tok_row = tok_map.get(tid)
+        if tok_row and int(tok_row.get("total_tokens") or 0) > 0:
+            b["token_sum"] = int(b["token_sum"]) + int(tok_row.get("total_tokens") or 0)
+            b["non_cached_sum"] = int(b["non_cached_sum"]) + int(tok_row.get("non_cached_tokens") or 0)
+        elif isinstance(payload.get("tokens"), dict):
+            tmeta = payload["tokens"]
+            b["token_sum"] = int(b["token_sum"]) + int(tmeta.get("total_tokens") or 0)
+            b["non_cached_sum"] = int(b["non_cached_sum"]) + int(tmeta.get("non_cached_tokens") or 0)
 
     result: dict[str, dict[str, int | float]] = {}
     for tier in ("S", "M", "L"):
@@ -355,6 +427,8 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
             "avg_rework": round(int(b["rework_sum"]) / count, 2) if count else 0.0,
             "escalated_count": esc_count,
             "escalation_rate": round(esc_count / count, 4) if count else 0.0,
+            "avg_tokens": round(int(b["token_sum"]) / count) if count else 0,
+            "avg_non_cached_tokens": round(int(b["non_cached_sum"]) / count) if count else 0,
         }
     return result
 
@@ -515,8 +589,10 @@ def make_handler(orch, scheduler):
                 terminal = ["DONE", "FAILED", "CANCELLED"]
                 if scope == "active": statuses = [x for x in (statuses or active) if x in active] or ["__NO_MATCH__"]
                 if scope == "terminal": statuses = [x for x in (statuses or terminal) if x in terminal] or ["__NO_MATCH__"]
+                _ensure_token_backfill(orch, cfg)
                 tasks, total = orch.store.query_tasks(project_id=qs.get("project_id", [None])[0], statuses=statuses, q=qs.get("q", [None])[0], limit=limit, offset=offset)
-                payload = [_task_dict(t,cfg) for t in tasks]
+                tok_map = orch.store.get_tasks_token_totals([t.id for t in tasks]) if hasattr(orch.store, "get_tasks_token_totals") else {}
+                payload = [_task_dict(t, cfg, token_totals=tok_map.get(t.id)) for t in tasks]
                 headers = {"X-Total-Count": str(total)}
                 if qs.get("paged", ["0"])[0] == "1":
                     return self._send(200, {"items": payload, "total": total, "limit": limit, "offset": offset}, headers=headers)
@@ -525,6 +601,7 @@ def make_handler(orch, scheduler):
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
                     return self._send(400, {"error": "invalid task id"})
+                _ensure_token_backfill(orch, cfg)
                 t=orch.store.get_task(m.group(1))
                 if not t:
                     return self._send(404,{"error":"not found"})
@@ -534,7 +611,8 @@ def make_handler(orch, scheduler):
                 plan_md = plan_file.read_text(encoding="utf-8", errors="replace") if plan_file.is_file() else ""
                 events = orch.store.list_events(t.id)
                 latest_event_id = int(events[-1]["id"]) if events else 0
-                return self._send(200,{**_task_dict(t,cfg),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md})
+                token_usage = orch.store.get_task_token_usage(t.id) if hasattr(orch.store, "get_task_token_usage") else {"totals": dict(_EMPTY_TOKEN_SUMMARY), "by_stage": [], "steps": [], "has_estimated": False}
+                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals")),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
             m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -633,6 +711,16 @@ def make_handler(orch, scheduler):
             if path == "/api/bots": return self._send(200, [_bot_dict(r, v, r in orch.cfg.feishu.bots) for r, v in orch.cfg.roles.items()])
             if path == "/api/workflows": return self._send(200, [_workflow_dict(w) for w in orch.cfg.workflows.values()])
             if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
+            if path == "/api/metrics/tokens":
+                _ensure_token_backfill(orch, cfg)
+                raw_days = str(qs.get("days", ["all"])[0] or "all").strip().lower()
+                if raw_days == "all":
+                    days_val = None
+                elif raw_days in {"1", "7", "30"}:
+                    days_val = int(raw_days)
+                else:
+                    return self._send(400, {"error": "invalid days"})
+                return self._send(200, orch.store.query_token_analytics(days=days_val, configured_models=_configured_model_list(orch.cfg)))
             if path == "/api/metrics/tiers": return self._send(200,_tier_metrics(orch))
             return self._send(404,{"error":"not found"})
         def do_POST(self):

@@ -514,3 +514,62 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_token_ui_views_and_deep_link_allowlists():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    # 1. Drawer has Token 明细 tab and both deep-link allowlists include "tokens"
+    assert 'data-sub="tokens"' in html
+    assert js.count('["plan", "logs", "diff", "events", "tokens"]') == 2
+    # 2. Old Models & System legacy counter columns are removed from app.js
+    models_slice = js[js.index("async function renderModels"):js.index("/* ==================== BOOTSTRAP")]
+    for old_col in ("启动次数", "满载次数", "同会话续跑", "切模型次数"):
+        assert old_col not in models_slice
+    # 3. New multi-perspective token analytics hooks exist
+    for hook in ("/api/metrics/tokens", "data-token-days", "data-token-view", "data-top-task-id", "非缓存净 Tokens", "Prompt 缓存命中率"):
+        assert hook in models_slice
+
+    # 4. Node execution check for drawer `tokens` subtab and XSS escaping
+    script = r'''
+const assert = require("node:assert/strict");
+const source = require("fs").readFileSync(process.argv[1], "utf8");
+const state = {drawerTaskId: "T1", drawerSub: "tokens", drawerBodyRequest: 0, sse: null};
+const body = {innerHTML: ""};
+const nodes = {"#drawer-body": body};
+const $ = (id) => nodes[id] || null;
+const $$ = () => [];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const stopSSE = () => {};
+const renderMarkdown = (s) => s;
+const fmtTime = String;
+eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
+(async () => {
+  await renderDrawerBody({
+    id: "T1",
+    request_text: "test",
+    token_usage: {
+      has_estimated: true,
+      totals: {
+        calls: 2, input_tokens: 100000, uncached_input_tokens: 15000, cached_input_tokens: 85000,
+        cache_write_tokens: 0, output_tokens: 5000, reasoning_tokens: 1200,
+        total_tokens: 105000, non_cached_tokens: 20000, duration_sec: 32.5, cache_hit_rate: 0.85,
+      },
+      by_stage: [
+        {stage: "plan", calls: 1, total_tokens: 55000, non_cached_tokens: 10000, cache_hit_rate: 0.9, output_tokens: 2000, reasoning_tokens: 500, duration_sec: 12.0, share_pct: 52.4},
+        {stage: "dev", calls: 1, total_tokens: 50000, non_cached_tokens: 10000, cache_hit_rate: 0.8, output_tokens: 3000, reasoning_tokens: 700, duration_sec: 20.5, share_pct: 47.6},
+      ],
+      steps: [
+        {stage: "plan", step_label: "plan", cli: "agy", model: "<script>alert(1)</script>", effort: "high", total_tokens: 55000, non_cached_tokens: 10000, cached_input_tokens: 45000, cache_hit_rate: 0.9, output_tokens: 2000, reasoning_tokens: 500, duration_sec: 12.0, status: "ok", source: "live", estimated: false},
+        {stage: "dev", step_label: "dev-r1", cli: "codex", model: "gpt-6.2-astra", effort: "high", total_tokens: 50000, non_cached_tokens: 10000, cached_input_tokens: 40000, cache_hit_rate: 0.8, output_tokens: 3000, reasoning_tokens: 700, duration_sec: 20.5, status: "ok", source: "backfill_estimated", estimated: true},
+      ],
+    },
+  });
+  assert.ok(body.innerHTML.includes("105.0K"));
+  assert.ok(body.innerHTML.includes("20.0K"));
+  assert.ok(body.innerHTML.includes("估算"));
+  assert.ok(!body.innerHTML.includes("<script>alert(1)</script>"));
+  assert.ok(body.innerHTML.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+})();
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)

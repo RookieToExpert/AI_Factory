@@ -269,6 +269,9 @@ def test_web_console_crud_hot_reload_and_sse(tmp_path: Path):
         assert code == 200 and sched["name"] == "每日巡检"
         code, metrics, _ = _http_json(f"{base}/api/metrics/models")
         assert code == 200 and "gpt-6.2-astra" in metrics
+        code, tok_metrics, _ = _http_json(f"{base}/api/metrics/tokens?days=all")
+        assert code == 200 and set(tok_metrics.keys()) >= {"summary", "by_model", "by_stage", "by_project", "top_tasks"}
+        assert "token_usage" in detail and "totals" in detail["token_usage"]
         code, cleaned, _ = _http_json(f"{base}/api/system/cleanup-worktrees", method="POST", body={})
         assert code == 200 and "cleaned_task_ids" in cleaned
     finally:

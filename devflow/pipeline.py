@@ -197,6 +197,23 @@ def _count_review_responses(responses: list[str]) -> tuple[int, int]:
     return adopted, rejected
 
 
+def _result_meta(res: Any) -> dict[str, Any]:
+    """Build event `_meta` dictionary from a RunResult (never stored into plan_json/last_review_json)."""
+    meta: dict[str, Any] = {
+        "cli": res.cli,
+        "model": res.model,
+        "effort": res.effort,
+        "duration_sec": res.duration_sec,
+    }
+    usage = getattr(res, "usage", None)
+    if usage is not None and getattr(usage, "total_tokens", 0) > 0:
+        if hasattr(usage, "to_dict"):
+            meta["tokens"] = usage.to_dict()
+        elif isinstance(usage, dict):
+            meta["tokens"] = dict(usage)
+    return meta
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -210,7 +227,12 @@ class Orchestrator:
         self.store = store
         self.notifier = notifier
         self.registry = registry or ProcessRegistry()
-        self.runner = runner or CLIRunner(cfg, self.registry)
+        if runner is None:
+            self.runner = CLIRunner(cfg, self.registry, usage_recorder=self._record_token_usage)
+        else:
+            self.runner = runner
+            if hasattr(self.runner, "usage_recorder") and getattr(self.runner, "usage_recorder", None) is None:
+                self.runner.usage_recorder = self._record_token_usage
         self.memory = MemoryStore(cfg.memory_dir, cfg.repos_dir)
         # Per-project merge queue lock (serializes RELEASING merge + deploy only; dev & audit run in parallel!)
         self._project_locks: dict[str, threading.Lock] = {
@@ -222,6 +244,55 @@ class Orchestrator:
         }
         self._task_locks_guard = threading.Lock()
         self._task_locks: dict[str, threading.Lock] = {}
+
+    def _record_token_usage(
+        self,
+        *,
+        task_id: str,
+        stage: str,
+        step_label: str,
+        cli: str,
+        model: str,
+        effort: str | None,
+        usage: Any,
+        duration_sec: float,
+        status: str,
+        log_file: str,
+        source: str = "live",
+    ) -> None:
+        """Persist token usage reported by CLIRunner with automatic task/schedule project attribution."""
+        if usage is None or getattr(usage, "total_tokens", 0) <= 0:
+            return
+        project_id: str | None = None
+        task = self.store.get_task(task_id)
+        if task is not None:
+            project_id = task.project_id
+        elif str(task_id).startswith("schedule-"):
+            sched = self.store.get_schedule(str(task_id).removeprefix("schedule-"))
+            if sched:
+                project_id = sched.get("project_id")
+        self.store.record_token_usage(
+            task_id=task_id,
+            project_id=project_id,
+            stage=stage,
+            step_label=step_label,
+            cli=cli,
+            model=model,
+            effort=effort,
+            input_tokens=usage.input_tokens,
+            uncached_input_tokens=usage.uncached_input_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            output_tokens=usage.output_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+            total_tokens=usage.total_tokens,
+            non_cached_tokens=usage.non_cached_tokens,
+            duration_sec=duration_sec,
+            status=status,
+            log_file=log_file,
+            source=source,
+            upsert=True,
+        )
 
     def _task_lock(self, task_id: str) -> threading.Lock:
         with self._task_locks_guard:
@@ -764,12 +835,7 @@ class Orchestrator:
                         base_reason = str(data.get("reason") or "").strip() or f"模型分诊判定 {base_tier}"
                         risk_flags = [str(x).strip() for x in (data.get("risk_flags") or []) if str(x).strip()]
                         base_source = "model"
-                        meta = {
-                            "cli": triage_res.cli,
-                            "model": triage_res.model,
-                            "effort": triage_res.effort,
-                            "duration_sec": triage_res.duration_sec,
-                        }
+                        meta = _result_meta(triage_res)
             else:
                 base_tier = "M"
                 base_reason = _DEFAULT_TIER_REASON
@@ -917,12 +983,7 @@ class Orchestrator:
         review_summary = str(review_data.get("summary") or "").strip()
         review_issues = [item for item in (review_data.get("issues") or []) if isinstance(item, dict)]
         review_event_payload = dict(review_data)
-        review_event_payload["_meta"] = {
-            "cli": review_res.cli,
-            "model": review_res.model,
-            "effort": review_res.effort,
-            "duration_sec": review_res.duration_sec,
-        }
+        review_event_payload["_meta"] = _result_meta(review_res)
         self.store.log_event(
             task.id,
             store_stage,
@@ -1160,6 +1221,35 @@ class Orchestrator:
                 models.append(model)
 
         total_duration_sec = round(sum(stage_durations.values()), 3)
+        tok_totals = self.store.get_tasks_token_totals([task_id]).get(task_id)
+        if tok_totals is not None:
+            tokens_summary = {
+                "total_tokens": int(tok_totals.get("total_tokens", 0)),
+                "non_cached_tokens": int(tok_totals.get("non_cached_tokens", 0)),
+                "input_tokens": int(tok_totals.get("input_tokens", 0)),
+                "cached_input_tokens": int(tok_totals.get("cached_input_tokens", 0)),
+                "output_tokens": int(tok_totals.get("output_tokens", 0)),
+            }
+        else:
+            ev_total = 0
+            ev_non_cached = 0
+            for ev in events:
+                raw_p = ev.get("payload_json")
+                if not raw_p:
+                    continue
+                try:
+                    parsed = json.loads(raw_p)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                meta = parsed.get("_meta") if isinstance(parsed, dict) else None
+                tmeta = meta.get("tokens") if isinstance(meta, dict) else None
+                if isinstance(tmeta, dict):
+                    ev_total += int(tmeta.get("total_tokens") or 0)
+                    ev_non_cached += int(tmeta.get("non_cached_tokens") or 0)
+            tokens_summary = {
+                "total_tokens": ev_total,
+                "non_cached_tokens": ev_non_cached,
+            }
         payload = {
             "tier": tier,
             "initial_tier": initial_tier,
@@ -1169,6 +1259,7 @@ class Orchestrator:
             "stage_durations": stage_durations,
             "total_duration_sec": total_duration_sec,
             "models": models,
+            "tokens": tokens_summary,
         }
         self.store.log_event(
             task_id,
@@ -1520,7 +1611,7 @@ class Orchestrator:
                 last_question=None,
             )
             plan_payload = dict(stored_plan)
-            plan_payload["_meta"] = {"cli": res.cli, "model": res.model, "effort": res.effort, "duration_sec": res.duration_sec}
+            plan_payload["_meta"] = _result_meta(res)
             self.store.log_event(task_id, "PLANNING", "plan_ready", stored_plan.get("title", ""), plan_payload)
             plan_card_full = self._format_plan_card(
                 task, stored_plan, res.duration_sec, res.model, res.effort, readonly_warnings=plan_ro_warnings
@@ -1794,7 +1885,7 @@ class Orchestrator:
                         "DEVELOPING",
                         "test_failed",
                         f"r{round_num} sha={head_sha[:8]} {test_report.summary}",
-                        {"dev": last_dev_result, "tests": test_report.summary, "_meta": {"cli": dev_res.cli, "model": dev_res.model, "effort": dev_res.effort, "duration_sec": dev_res.duration_sec}},
+                        {"dev": last_dev_result, "tests": test_report.summary, "_meta": _result_meta(dev_res)},
                     )
                     if task.rework_count >= self.cfg.pipeline.max_rework:
                         self._pause_for_user(
@@ -1854,7 +1945,7 @@ class Orchestrator:
                     "DEVELOPING",
                     "dev_done",
                     f"r{round_num} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
-                    {"dev": last_dev_result, "tests": test_report.summary, "_meta": {"cli": dev_res.cli, "model": dev_res.model, "effort": dev_res.effort, "duration_sec": dev_res.duration_sec}},
+                    {"dev": last_dev_result, "tests": test_report.summary, "_meta": _result_meta(dev_res)},
                 )
                 done_header = (
                     f"✅ 合并冲突已解决并通过测试（第 {round_num} 轮 · `{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）"
@@ -1942,7 +2033,7 @@ class Orchestrator:
                 audit_data = audit_res.data
                 self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
                 audit_payload = dict(audit_data)
-                audit_payload["_meta"] = {"cli": audit_res.cli, "model": audit_res.model, "effort": audit_res.effort, "duration_sec": audit_res.duration_sec}
+                audit_payload["_meta"] = _result_meta(audit_res)
                 self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_payload)
 
                 verdict = audit_data.get("status")
@@ -2177,12 +2268,7 @@ class Orchestrator:
                             last_review_json=json.dumps(acceptance_feedback, ensure_ascii=False),
                         )
                         rel_reject_payload = dict(rel_res.data)
-                        rel_reject_payload["_meta"] = {
-                            "cli": rel_res.cli,
-                            "model": rel_res.model,
-                            "effort": rel_res.effort,
-                            "duration_sec": rel_res.duration_sec,
-                        }
+                        rel_reject_payload["_meta"] = _result_meta(rel_res)
                         self.store.log_event(
                             task_id,
                             "RELEASING",
@@ -2236,7 +2322,7 @@ class Orchestrator:
                         remove_worktree(self.cfg, project, wt_path)
                     task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
                     release_payload = dict(rel_res.data)
-                    release_payload["_meta"] = {"cli": rel_res.cli, "model": rel_res.model, "effort": rel_res.effort, "duration_sec": rel_res.duration_sec}
+                    release_payload["_meta"] = _result_meta(rel_res)
                     self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
                     self._log_tier_outcome(task_id, "DONE")
                     checks_line = (

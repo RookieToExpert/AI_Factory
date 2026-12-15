@@ -1,7 +1,7 @@
 """Unified, killable subprocess runners for agy, codex, and claude CLIs."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -45,6 +45,365 @@ class ModelRateLimitError(RuntimeError):
 
 
 @dataclass
+class TokenUsage:
+    input_tokens: int = 0
+    uncached_input_tokens: int = 0
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+
+    @property
+    def non_cached_tokens(self) -> int:
+        return max(0, int(self.uncached_input_tokens) + int(self.cache_write_tokens) + int(self.output_tokens))
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        if not isinstance(other, TokenUsage):
+            return NotImplemented
+        return _make_token_usage(
+            uncached_input=self.uncached_input_tokens + other.uncached_input_tokens,
+            cached_input=self.cached_input_tokens + other.cached_input_tokens,
+            cache_write=self.cache_write_tokens + other.cache_write_tokens,
+            output=self.output_tokens + other.output_tokens,
+            reasoning=self.reasoning_tokens + other.reasoning_tokens,
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "input_tokens": int(self.input_tokens),
+            "uncached_input_tokens": int(self.uncached_input_tokens),
+            "cached_input_tokens": int(self.cached_input_tokens),
+            "cache_write_tokens": int(self.cache_write_tokens),
+            "output_tokens": int(self.output_tokens),
+            "reasoning_tokens": int(self.reasoning_tokens),
+            "total_tokens": int(self.total_tokens),
+            "non_cached_tokens": self.non_cached_tokens,
+        }
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _make_token_usage(
+    *,
+    uncached_input: int = 0,
+    cached_input: int = 0,
+    cache_write: int = 0,
+    output: int = 0,
+    reasoning: int = 0,
+) -> TokenUsage:
+    u_in = _safe_int(uncached_input)
+    c_in = _safe_int(cached_input)
+    c_wr = _safe_int(cache_write)
+    out = _safe_int(output)
+    reas = _safe_int(reasoning)
+    total_in = u_in + c_in + c_wr
+    return TokenUsage(
+        input_tokens=total_in,
+        uncached_input_tokens=u_in,
+        cached_input_tokens=c_in,
+        cache_write_tokens=c_wr,
+        output_tokens=out,
+        reasoning_tokens=reas,
+        total_tokens=total_in + out,
+    )
+
+
+_LOG_PREFIX_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\s+([A-Z]+)\]\s?(.*)$")
+_APP_SERVER_THREAD_RE = re.compile(r"app-server\s+thread=(\S+)")
+_TOK_TOTAL_RE = re.compile(r'"total"\s*:\s*(\{[^{}]+\})')
+_OTEL_EVENT_COMPLETED_RE = re.compile(r'\bevent\.kind="?response\.completed"?(?:\s|$)')
+_OTEL_TS_RE = re.compile(r'\bevent\.timestamp="?([^\s"]+)"?')
+_OTEL_INT_FIELDS = {
+    "input": re.compile(r'\binput_token_count="?(\d+)"?'),
+    "output": re.compile(r'\boutput_token_count="?(\d+)"?'),
+    "cached": re.compile(r'\bcached_token_count="?(\d+)"?'),
+    "cache_write": re.compile(r'\bcache_write_token_count="?(\d+)"?'),
+    "reasoning": re.compile(r'\breasoning_token_count="?(\d+)"?'),
+}
+_CODEX_TOK_KEYS = (
+    "inputTokens",
+    "cachedInputTokens",
+    "cacheWriteInputTokens",
+    "outputTokens",
+    "reasoningOutputTokens",
+)
+
+
+def _extract_codex_tok_map(obj: dict[str, Any]) -> dict[str, int]:
+    return {k: _safe_int(obj.get(k)) for k in _CODEX_TOK_KEYS}
+
+
+def _codex_delta_to_usage(delta: dict[str, int]) -> TokenUsage:
+    cached = _safe_int(delta.get("cachedInputTokens"))
+    cache_write = _safe_int(delta.get("cacheWriteInputTokens"))
+    raw_in = _safe_int(delta.get("inputTokens"))
+    uncached = max(0, raw_in - cached - cache_write)
+    return _make_token_usage(
+        uncached_input=uncached,
+        cached_input=cached,
+        cache_write=cache_write,
+        output=_safe_int(delta.get("outputTokens")),
+        reasoning=_safe_int(delta.get("reasoningOutputTokens")),
+    )
+
+
+def _usage_from_agy_or_claude(usage_obj: dict[str, Any]) -> TokenUsage:
+    if not isinstance(usage_obj, dict):
+        return TokenUsage()
+    uncached = _safe_int(usage_obj.get("input_tokens"))
+    cached = _safe_int(
+        usage_obj.get("cache_read_tokens")
+        if usage_obj.get("cache_read_tokens") is not None
+        else usage_obj.get("cache_read_input_tokens")
+    )
+    cache_write = _safe_int(
+        usage_obj.get("cache_write_tokens")
+        if usage_obj.get("cache_write_tokens") is not None
+        else usage_obj.get("cache_creation_input_tokens")
+    )
+    output = _safe_int(usage_obj.get("output_tokens"))
+    reasoning = _safe_int(
+        usage_obj.get("thinking_tokens")
+        if usage_obj.get("thinking_tokens") is not None
+        else usage_obj.get("reasoning_tokens")
+    )
+    return _make_token_usage(
+        uncached_input=uncached,
+        cached_input=cached,
+        cache_write=cache_write,
+        output=output,
+        reasoning=reasoning,
+    )
+
+
+def parse_live_log_usage(
+    live_log: Path,
+    cli: str,
+    *,
+    thread_baselines: dict[str, dict[str, int]] | None = None,
+) -> tuple[TokenUsage, str]:
+    """Parse native CLI token usage from a `.live.log` file with zero extra LLM calls.
+
+    Returns `(usage, source)` where `source` is `"live"` for exact measurements or
+    `"backfill_estimated"` when falling back to truncated legacy `[TOK]` lines.
+    """
+    if not live_log or not live_log.is_file():
+        return TokenUsage(), "live"
+    try:
+        lines = live_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return TokenUsage(), "live"
+
+    cli_norm = str(cli or "").strip().lower()
+    if cli_norm == "codex":
+        thread_id: str | None = None
+        tok_payloads: list[str] = []
+        for line in lines:
+            m_pref = _LOG_PREFIX_RE.match(line)
+            if m_pref:
+                tag = m_pref.group(2)
+                payload = m_pref.group(3)
+                if tag == "SYS" and thread_id is None:
+                    m_thr = _APP_SERVER_THREAD_RE.search(payload)
+                    if m_thr:
+                        thread_id = m_thr.group(1)
+                elif tag == "TOK":
+                    tok_payloads.append(payload)
+
+        if tok_payloads:
+            first_total: dict[str, int] | None = None
+            first_last: dict[str, int] | None = None
+            latest_total: dict[str, int] | None = None
+            for raw_tok in tok_payloads:
+                parsed: dict[str, Any] | None = None
+                try:
+                    obj = json.loads(raw_tok)
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except json.JSONDecodeError:
+                    parsed = None
+
+                cur_total: dict[str, int] | None = None
+                cur_last: dict[str, int] | None = None
+                if parsed is not None:
+                    if isinstance(parsed.get("total"), dict):
+                        cur_total = _extract_codex_tok_map(parsed["total"])
+                    if isinstance(parsed.get("last"), dict):
+                        cur_last = _extract_codex_tok_map(parsed["last"])
+                else:
+                    m_tot = _TOK_TOTAL_RE.search(raw_tok)
+                    if m_tot:
+                        try:
+                            tot_obj = json.loads(m_tot.group(1))
+                            if isinstance(tot_obj, dict):
+                                cur_total = _extract_codex_tok_map(tot_obj)
+                        except json.JSONDecodeError:
+                            cur_total = None
+
+                if cur_total is None:
+                    continue
+                if first_total is None:
+                    first_total = cur_total
+                    first_last = cur_last
+                if latest_total is None:
+                    latest_total = dict(cur_total)
+                else:
+                    for k in _CODEX_TOK_KEYS:
+                        latest_total[k] = max(latest_total[k], cur_total[k])
+
+            if latest_total is None:
+                return TokenUsage(), "live"
+
+            if first_total is not None and first_last is not None:
+                baseline = {k: max(0, first_total[k] - first_last[k]) for k in _CODEX_TOK_KEYS}
+                delta = {k: max(0, latest_total[k] - baseline[k]) for k in _CODEX_TOK_KEYS}
+                if thread_baselines is not None and thread_id:
+                    thread_baselines[thread_id] = dict(latest_total)
+                return _codex_delta_to_usage(delta), "live"
+
+            # Legacy truncated `[TOK]` line fallback (missing complete `last` object)
+            prev = (
+                thread_baselines.get(thread_id)
+                if (thread_baselines is not None and thread_id)
+                else None
+            )
+            if prev is not None:
+                delta = {k: max(0, latest_total[k] - _safe_int(prev.get(k))) for k in _CODEX_TOK_KEYS}
+            else:
+                delta = dict(latest_total)
+            if thread_baselines is not None and thread_id:
+                thread_baselines[thread_id] = dict(latest_total)
+            return _codex_delta_to_usage(delta), "backfill_estimated"
+
+        # `codex exec` via `codex_otel.trace_safe`
+        seen_events: set[tuple[str, int, int]] = set()
+        acc = TokenUsage()
+        for line in lines:
+            if "codex_otel.trace_safe" not in line or "codex_otel.log_only" in line:
+                continue
+            if "error.message=" in line:
+                continue
+            if not _OTEL_EVENT_COMPLETED_RE.search(line):
+                continue
+            m_in = _OTEL_INT_FIELDS["input"].search(line)
+            m_out = _OTEL_INT_FIELDS["output"].search(line)
+            if not m_in or not m_out:
+                continue
+            inp = _safe_int(m_in.group(1))
+            out = _safe_int(m_out.group(1))
+            # Skip startup websocket warmup events (e.g. input_token_count=2, output_token_count=0)
+            if out == 0:
+                continue
+            m_ts = _OTEL_TS_RE.search(line)
+            if m_ts:
+                ts_key = m_ts.group(1)
+            else:
+                m_pref = _LOG_PREFIX_RE.match(line)
+                ts_key = m_pref.group(1) if m_pref else ""
+            dedup_key = (ts_key, inp, out)
+            if dedup_key in seen_events:
+                continue
+            seen_events.add(dedup_key)
+            m_cached = _OTEL_INT_FIELDS["cached"].search(line)
+            m_cw = _OTEL_INT_FIELDS["cache_write"].search(line)
+            m_reas = _OTEL_INT_FIELDS["reasoning"].search(line)
+            cached = _safe_int(m_cached.group(1)) if m_cached else 0
+            cache_write = _safe_int(m_cw.group(1)) if m_cw else 0
+            reasoning = _safe_int(m_reas.group(1)) if m_reas else 0
+            uncached = max(0, inp - cached - cache_write)
+            acc = acc + _make_token_usage(
+                uncached_input=uncached,
+                cached_input=cached,
+                cache_write=cache_write,
+                output=out,
+                reasoning=reasoning,
+            )
+        return acc, "live"
+
+    if cli_norm == "agy":
+        last_usage: TokenUsage | None = None
+        for line in lines:
+            m_pref = _LOG_PREFIX_RE.match(line)
+            if m_pref:
+                if m_pref.group(2) != "OUT":
+                    continue
+                payload = m_pref.group(3).strip()
+            else:
+                payload = line.strip()
+            if not payload.startswith("{") or '"usage"' not in payload:
+                continue
+            try:
+                ev = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            usage_obj = None
+            if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                usage_obj = ev["result"].get("usage")
+            elif isinstance(ev.get("usage"), dict):
+                usage_obj = ev.get("usage")
+            if isinstance(usage_obj, dict):
+                parsed_u = _usage_from_agy_or_claude(usage_obj)
+                if parsed_u.total_tokens > 0:
+                    last_usage = parsed_u
+        return (last_usage or TokenUsage()), "live"
+
+    if cli_norm == "claude":
+        out_lines: list[str] = []
+        last_usage = None
+        for line in lines:
+            m_pref = _LOG_PREFIX_RE.match(line)
+            if m_pref:
+                if m_pref.group(2) != "OUT":
+                    continue
+                payload = m_pref.group(3)
+            else:
+                payload = line
+            out_lines.append(payload)
+            stripped = payload.strip()
+            if stripped.startswith("{") and '"usage"' in stripped:
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                    parsed_u = _usage_from_agy_or_claude(obj["usage"])
+                    if parsed_u.total_tokens > 0:
+                        last_usage = parsed_u
+        if last_usage is not None:
+            return last_usage, "live"
+        joined = "\n".join(out_lines).strip()
+        if joined and '"usage"' in joined:
+            try:
+                obj = _extract_json_object(joined)
+                if isinstance(obj.get("usage"), dict):
+                    return _usage_from_agy_or_claude(obj["usage"]), "live"
+            except (ValueError, json.JSONDecodeError):
+                pass
+        return TokenUsage(), "live"
+
+    return TokenUsage(), "live"
+
+
+def _allocate_live_log(task_log_dir: Path, stamp: str, stage: str, cli: str) -> Path:
+    """Allocate a unique `.live.log` path even when retries occur within the same second."""
+    base = f"{stamp}-{stage}-{cli}"
+    candidate = task_log_dir / f"{base}.live.log"
+    seq = 1
+    while candidate.exists():
+        seq += 1
+        candidate = task_log_dir / f"{base}-{seq}.live.log"
+    return candidate
+
+
+@dataclass
 class RunResult:
     data: dict[str, Any]
     raw_output: str
@@ -54,6 +413,7 @@ class RunResult:
     effort: str
     session_id: str | None = None
     readonly_violation: ReadOnlyViolation | None = None
+    usage: TokenUsage = field(default_factory=TokenUsage)
 
 
 class ProcessRegistry:
@@ -271,11 +631,14 @@ class CLIRunner:
         registry: ProcessRegistry,
         *,
         codex_app_server: Any = None,
+        usage_recorder: Callable[..., None] | None = None,
     ) -> None:
         self.cfg = cfg
         self.registry = registry
         self._app_server_lock = threading.Lock()
         self._codex_app_server = codex_app_server
+        self.usage_recorder = usage_recorder
+        self._attempt_usage_tls = threading.local()
 
     def _resolve_codex_backend(self) -> str:
         env_override = os.environ.get("DEVFLOW_CODEX_BACKEND", "").strip().lower()
@@ -426,6 +789,9 @@ class CLIRunner:
                         continue
                     raise
 
+        prev_usage_sink = getattr(self._attempt_usage_tls, "sink", None)
+        attempt_usages: list[TokenUsage] = []
+        self._attempt_usage_tls.sink = attempt_usages
         try:
             for idx, candidate in enumerate(candidates):
                 if candidate.cli in rate_limited_clis:
@@ -439,6 +805,11 @@ class CLIRunner:
                     record_session=(idx == 0),
                 )
                 if res is not None:
+                    if attempt_usages:
+                        total_usage = TokenUsage()
+                        for u in attempt_usages:
+                            total_usage = total_usage + u
+                        res.usage = total_usage
                     final_result = res
                     return res
 
@@ -491,6 +862,11 @@ class CLIRunner:
                     record_session=True,
                 )
                 if res is not None:
+                    if attempt_usages:
+                        total_usage = TokenUsage()
+                        for u in attempt_usages:
+                            total_usage = total_usage + u
+                        res.usage = total_usage
                     final_result = res
                     return res
 
@@ -505,6 +881,7 @@ class CLIRunner:
                 last_cap_err.had_progress = any_progress
             raise last_cap_err
         finally:
+            self._attempt_usage_tls.sink = prev_usage_sink
             if guard is not None:
                 violation = guard.verify_and_revert(
                     role=active_role_cfg.role,
@@ -552,7 +929,7 @@ class CLIRunner:
         task_log_dir = self.cfg.logs_dir / task_id
         task_log_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%H%M%S")
-        live_log = task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.live.log"
+        live_log = _allocate_live_log(task_log_dir, stamp, stage, role_cfg.cli)
         log.info(
             "Starting %s stage=%s cli=%s model=%s effort=%s idle=%ss max=%ss resume=%s log=%s",
             task_id, stage, role_cfg.cli, role_cfg.model, role_cfg.effort,
@@ -560,89 +937,126 @@ class CLIRunner:
         )
 
         session_id: str | None = resume_session_id
-        with tempfile.TemporaryDirectory(prefix=f"devflow-{task_id}-{stage}-") as tmp:
-            tmp_dir = Path(tmp)
-            schema_file = tmp_dir / "schema.json"
-            schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
-            out_file = tmp_dir / "last_message.json"
+        attempt_status = "error"
+        attempt_usage = TokenUsage()
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"devflow-{task_id}-{stage}-") as tmp:
+                tmp_dir = Path(tmp)
+                schema_file = tmp_dir / "schema.json"
+                schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+                out_file = tmp_dir / "last_message.json"
 
-            artifact_dir = None
-            effective_add_dirs = list(add_dirs or [])
-            if isolate_release:
-                if role_cfg.cli not in {"codex", "agy"}:
-                    raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 或 agy 后端")
-                artifact_dir = tmp_dir.resolve() / "artifacts"
-                artifact_dir.mkdir()
-                prompt += f"\n本次验收专用临时产物目录：{artifact_dir}"
+                artifact_dir = None
+                effective_add_dirs = list(add_dirs or [])
+                if isolate_release:
+                    if role_cfg.cli not in {"codex", "agy"}:
+                        raise RuntimeError("发布验收需要支持目录写入隔离的 Codex 或 agy 后端")
+                    artifact_dir = tmp_dir.resolve() / "artifacts"
+                    artifact_dir.mkdir()
+                    prompt += f"\n本次验收专用临时产物目录：{artifact_dir}"
+                    if role_cfg.cli == "agy":
+                        effective_add_dirs.append(artifact_dir)
                 if role_cfg.cli == "agy":
-                    effective_add_dirs.append(artifact_dir)
-            if role_cfg.cli == "agy":
-                raw, data, session_id = self._run_agy(
-                    task_id=task_id,
-                    role_cfg=role_cfg,
-                    prompt=prompt,
-                    schema_file=schema_file,
-                    cwd=cwd,
-                    add_dirs=effective_add_dirs,
-                    read_only=read_only,
-                    env=env,
-                    live_log=live_log,
-                    resume_session_id=resume_session_id,
-                    on_session_id=on_session_id,
-                    on_heartbeat=on_heartbeat,
-                )
-            elif role_cfg.cli == "codex":
-                if self._resolve_codex_backend() == "app_server":
-                    raw, data, session_id = self._get_codex_app_server().run_turn(
-                        task_id=task_id,
-                        role_cfg=role_cfg,
-                        prompt=prompt,
-                        schema=schema,
-                        cwd=cwd,
-                        read_only=read_only,
-                        live_log=live_log,
-                        resume_session_id=resume_session_id,
-                        on_session_id=on_session_id,
-                        on_heartbeat=on_heartbeat,
-                        images=images,
-                        artifact_dir=artifact_dir,
-                    )
-                else:
-                    raw, data, session_id = self._run_codex(
+                    raw, data, session_id = self._run_agy(
                         task_id=task_id,
                         role_cfg=role_cfg,
                         prompt=prompt,
                         schema_file=schema_file,
-                        out_file=out_file,
                         cwd=cwd,
+                        add_dirs=effective_add_dirs,
                         read_only=read_only,
                         env=env,
                         live_log=live_log,
                         resume_session_id=resume_session_id,
                         on_session_id=on_session_id,
                         on_heartbeat=on_heartbeat,
-                        images=images,
-                        artifact_dir=artifact_dir,
                     )
-            elif role_cfg.cli == "claude":
-                raw, data = self._run_claude(
-                    task_id=task_id,
-                    role_cfg=role_cfg,
-                    prompt=prompt,
-                    schema_file=schema_file,
-                    cwd=cwd,
-                    add_dirs=add_dirs or [],
-                    read_only=read_only,
-                    env=env,
-                    live_log=live_log,
-                    on_heartbeat=on_heartbeat,
-                )
-            else:
-                raise ValueError(f"Unsupported CLI backend: {role_cfg.cli}")
+                elif role_cfg.cli == "codex":
+                    if self._resolve_codex_backend() == "app_server":
+                        raw, data, session_id = self._get_codex_app_server().run_turn(
+                            task_id=task_id,
+                            role_cfg=role_cfg,
+                            prompt=prompt,
+                            schema=schema,
+                            cwd=cwd,
+                            read_only=read_only,
+                            live_log=live_log,
+                            resume_session_id=resume_session_id,
+                            on_session_id=on_session_id,
+                            on_heartbeat=on_heartbeat,
+                            images=images,
+                            artifact_dir=artifact_dir,
+                        )
+                    else:
+                        raw, data, session_id = self._run_codex(
+                            task_id=task_id,
+                            role_cfg=role_cfg,
+                            prompt=prompt,
+                            schema_file=schema_file,
+                            out_file=out_file,
+                            cwd=cwd,
+                            read_only=read_only,
+                            env=env,
+                            live_log=live_log,
+                            resume_session_id=resume_session_id,
+                            on_session_id=on_session_id,
+                            on_heartbeat=on_heartbeat,
+                            images=images,
+                            artifact_dir=artifact_dir,
+                        )
+                elif role_cfg.cli == "claude":
+                    raw, data = self._run_claude(
+                        task_id=task_id,
+                        role_cfg=role_cfg,
+                        prompt=prompt,
+                        schema_file=schema_file,
+                        cwd=cwd,
+                        add_dirs=add_dirs or [],
+                        read_only=read_only,
+                        env=env,
+                        live_log=live_log,
+                        on_heartbeat=on_heartbeat,
+                    )
+                else:
+                    raise ValueError(f"Unsupported CLI backend: {role_cfg.cli}")
+            attempt_status = "ok"
+        except CancelledError:
+            attempt_status = "cancelled"
+            raise
+        except TimeoutError:
+            attempt_status = "timeout"
+            raise
+        except (ModelCapacityError, ModelRateLimitError):
+            attempt_status = "capacity"
+            raise
+        finally:
+            duration_now = round(time.monotonic() - started, 1)
+            attempt_usage, attempt_source = parse_live_log_usage(live_log, role_cfg.cli)
+            sink = getattr(self._attempt_usage_tls, "sink", None)
+            if isinstance(sink, list) and attempt_usage.total_tokens > 0:
+                sink.append(attempt_usage)
+            if attempt_usage.total_tokens > 0 and self.usage_recorder is not None:
+                try:
+                    self.usage_recorder(
+                        task_id=task_id,
+                        stage=stage,
+                        step_label=stage,
+                        cli=role_cfg.cli,
+                        model=role_cfg.model,
+                        effort=role_cfg.effort,
+                        usage=attempt_usage,
+                        duration_sec=duration_now,
+                        status=attempt_status,
+                        log_file=live_log.name,
+                        source=attempt_source,
+                    )
+                except Exception:
+                    log.exception("usage_recorder callback failed for %s stage=%s", task_id, stage)
 
         duration = round(time.monotonic() - started, 1)
         log.info("Finished %s stage=%s cli=%s model=%s effort=%s in %.1fs", task_id, stage, role_cfg.cli, role_cfg.model, role_cfg.effort, duration)
-        (task_log_dir / f"{stamp}-{stage}-{role_cfg.cli}.json").write_text(
+        transcript_json = live_log.with_name(live_log.name.removesuffix(".live.log") + ".json")
+        transcript_json.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -654,6 +1068,7 @@ class CLIRunner:
             model=role_cfg.model,
             effort=role_cfg.effort,
             session_id=session_id,
+            usage=attempt_usage,
         )
 
     def _exec(

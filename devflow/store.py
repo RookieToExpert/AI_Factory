@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Any, Iterator
@@ -58,6 +59,49 @@ def extract_tier_source(tier_history: str | list[dict[str, Any]] | None) -> str 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+STAGE_ORDER: tuple[str, ...] = (
+    "triage",
+    "plan",
+    "plan_review",
+    "dev",
+    "audit",
+    "release",
+    "inspect",
+    "other",
+)
+
+_STAGE_SUFFIX_RE = re.compile(r"(?:-(?:fb\d+|r\d+|comeback))+$")
+
+
+def canonical_stage(raw_stage: str | None) -> str:
+    """Normalize step labels like `dev-r2-fb1` or `plan-review` to canonical pipeline stages."""
+    text = str(raw_stage or "").strip().lower()
+    if not text:
+        return "other"
+    if text in {"plan_review", "plan-review"} or text.startswith(("plan-review-", "plan_review_")):
+        return "plan_review"
+    if text.startswith("triage"):
+        return "triage"
+    if text in {"plan", "planning", "plan-revise"} or text.startswith(("plan-", "plan_")):
+        return "plan"
+    if text in {"dev", "developing"} or text.startswith(("dev-", "dev_")):
+        return "dev"
+    if text in {"audit", "auditing"} or text.startswith(("audit-", "audit_")):
+        return "audit"
+    if text in {"release", "releasing"} or text.startswith(("release-", "release_")):
+        return "release"
+    if text in {"inspect", "schedule"} or text.startswith(("inspect-", "inspect_", "schedule-")):
+        return "inspect"
+    stripped = _STAGE_SUFFIX_RE.sub("", text)
+    if stripped in {"triage", "plan", "plan_review", "dev", "audit", "release", "inspect"}:
+        return stripped
+    return "other"
+
+
+def _cache_hit_rate(cached_input: int, total_input: int) -> float:
+    return round(cached_input / total_input, 4) if total_input > 0 else 0.0
 
 
 @dataclass
@@ -207,6 +251,41 @@ class TaskStore:
                     started_at TEXT NOT NULL, finished_at TEXT,
                     FOREIGN KEY(schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS kv_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS token_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    project_id TEXT,
+                    stage TEXT NOT NULL,
+                    step_label TEXT NOT NULL,
+                    cli TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    effort TEXT,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    non_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    log_file TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'live',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(task_id, log_file)
+                );
+                CREATE INDEX IF NOT EXISTS idx_token_usage_task ON token_usage(task_id);
+                CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
+                CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at);
+                CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
+                CREATE INDEX IF NOT EXISTS idx_token_usage_stage ON token_usage(stage);
                 """
             )
             # Idempotent schema migration for existing state.db
@@ -345,6 +424,11 @@ class TaskStore:
         vals = list(fields.values()) + [task_id]
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", vals)
+            if fields.get("project_id"):
+                conn.execute(
+                    "UPDATE token_usage SET project_id = ? WHERE task_id = ? AND (project_id IS NULL OR project_id = '')",
+                    (fields["project_id"], task_id),
+                )
         t = self.get_task(task_id)
         assert t is not None
         return t
@@ -446,3 +530,810 @@ class TaskStore:
             else:
                 rows = conn.execute("SELECT * FROM schedule_runs ORDER BY id DESC LIMIT ?", (max(1, limit),)).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Metadata & Token Usage Persistence / Analytics
+    # ------------------------------------------------------------------
+    def get_meta(self, key: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_meta WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO kv_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def record_token_usage(
+        self,
+        *,
+        task_id: str,
+        project_id: str | None,
+        stage: str,
+        step_label: str,
+        cli: str,
+        model: str,
+        effort: str | None = None,
+        input_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        total_tokens: int = 0,
+        non_cached_tokens: int | None = None,
+        duration_sec: float = 0.0,
+        status: str = "ok",
+        log_file: str,
+        source: str = "live",
+        created_at: str | None = None,
+        upsert: bool = True,
+    ) -> bool:
+        """Persist a single CLI attempt's token usage idempotently by `(task_id, log_file)`."""
+        lf = str(log_file or "").strip()
+        if not lf:
+            raise ValueError("log_file must be non-empty for idempotent token_usage recording")
+        u_in = max(0, int(uncached_input_tokens or 0))
+        c_in = max(0, int(cached_input_tokens or 0))
+        c_wr = max(0, int(cache_write_tokens or 0))
+        out = max(0, int(output_tokens or 0))
+        reas = max(0, int(reasoning_tokens or 0))
+        tot_in = max(max(0, int(input_tokens or 0)), u_in + c_in + c_wr)
+        tot = max(max(0, int(total_tokens or 0)), tot_in + out)
+        if tot <= 0:
+            return False
+        nc = max(0, int(non_cached_tokens)) if non_cached_tokens is not None else (u_in + c_wr + out)
+        canon_stage = canonical_stage(stage or step_label)
+        step = str(step_label or stage or canon_stage).strip()
+        ts = created_at or _utc_now()
+        params = (
+            str(task_id),
+            str(project_id) if project_id else None,
+            canon_stage,
+            step,
+            str(cli or "unknown"),
+            str(model or "unknown"),
+            str(effort) if effort else None,
+            tot_in,
+            u_in,
+            c_in,
+            c_wr,
+            out,
+            reas,
+            tot,
+            nc,
+            float(duration_sec or 0.0),
+            str(status or "ok"),
+            lf,
+            str(source or "live"),
+            ts,
+        )
+        if upsert:
+            sql = """
+                INSERT INTO token_usage (
+                    task_id, project_id, stage, step_label, cli, model, effort,
+                    input_tokens, uncached_input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, non_cached_tokens,
+                    duration_sec, status, log_file, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, log_file) DO UPDATE SET
+                    project_id = COALESCE(excluded.project_id, token_usage.project_id),
+                    stage = excluded.stage,
+                    step_label = excluded.step_label,
+                    cli = excluded.cli,
+                    model = excluded.model,
+                    effort = COALESCE(excluded.effort, token_usage.effort),
+                    input_tokens = excluded.input_tokens,
+                    uncached_input_tokens = excluded.uncached_input_tokens,
+                    cached_input_tokens = excluded.cached_input_tokens,
+                    cache_write_tokens = excluded.cache_write_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_tokens = excluded.reasoning_tokens,
+                    total_tokens = excluded.total_tokens,
+                    non_cached_tokens = excluded.non_cached_tokens,
+                    duration_sec = excluded.duration_sec,
+                    status = excluded.status,
+                    source = excluded.source
+            """
+        else:
+            sql = """
+                INSERT OR IGNORE INTO token_usage (
+                    task_id, project_id, stage, step_label, cli, model, effort,
+                    input_tokens, uncached_input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, non_cached_tokens,
+                    duration_sec, status, log_file, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(sql, params)
+            return cur.rowcount > 0
+
+    def get_tasks_token_totals(self, task_ids: list[str] | tuple[str, ...]) -> dict[str, dict[str, Any]]:
+        """Batch-aggregate token totals for a list of task_ids in a single SQL query."""
+        ids = [str(tid) for tid in task_ids if tid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        sql = f"""
+            SELECT
+                task_id,
+                COUNT(*) AS calls,
+                SUM(input_tokens) AS input_tokens,
+                SUM(uncached_input_tokens) AS uncached_input_tokens,
+                SUM(cached_input_tokens) AS cached_input_tokens,
+                SUM(cache_write_tokens) AS cache_write_tokens,
+                SUM(output_tokens) AS output_tokens,
+                SUM(reasoning_tokens) AS reasoning_tokens,
+                SUM(total_tokens) AS total_tokens,
+                SUM(non_cached_tokens) AS non_cached_tokens,
+                SUM(duration_sec) AS duration_sec,
+                MAX(CASE WHEN source = 'backfill_estimated' THEN 1 ELSE 0 END) AS has_estimated
+            FROM token_usage
+            WHERE task_id IN ({placeholders})
+            GROUP BY task_id
+        """
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock, self._connect() as conn:
+            for row in conn.execute(sql, ids).fetchall():
+                inp = int(row["input_tokens"] or 0)
+                cached = int(row["cached_input_tokens"] or 0)
+                out[str(row["task_id"])] = {
+                    "calls": int(row["calls"] or 0),
+                    "input_tokens": inp,
+                    "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
+                    "cached_input_tokens": cached,
+                    "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                    "output_tokens": int(row["output_tokens"] or 0),
+                    "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+                    "total_tokens": int(row["total_tokens"] or 0),
+                    "non_cached_tokens": int(row["non_cached_tokens"] or 0),
+                    "duration_sec": round(float(row["duration_sec"] or 0.0), 1),
+                    "cache_hit_rate": _cache_hit_rate(cached, inp),
+                    "has_estimated": bool(row["has_estimated"]),
+                }
+        return out
+
+    def get_task_token_usage(self, task_id: str) -> dict[str, Any]:
+        """Return full token breakdown (`totals`, `by_stage`, `steps`) for a single task."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM token_usage WHERE task_id = ? ORDER BY created_at ASC, id ASC",
+                (task_id,),
+            ).fetchall()
+
+        steps: list[dict[str, Any]] = []
+        stage_buckets: dict[str, dict[str, Any]] = {}
+        totals = {
+            "calls": 0,
+            "input_tokens": 0,
+            "uncached_input_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "non_cached_tokens": 0,
+            "duration_sec": 0.0,
+            "cache_hit_rate": 0.0,
+            "has_estimated": False,
+        }
+        for row in rows:
+            inp = int(row["input_tokens"] or 0)
+            u_in = int(row["uncached_input_tokens"] or 0)
+            c_in = int(row["cached_input_tokens"] or 0)
+            c_wr = int(row["cache_write_tokens"] or 0)
+            out = int(row["output_tokens"] or 0)
+            reas = int(row["reasoning_tokens"] or 0)
+            tot = int(row["total_tokens"] or 0)
+            nc = int(row["non_cached_tokens"] or 0)
+            dur = round(float(row["duration_sec"] or 0.0), 1)
+            src = str(row["source"] or "live")
+            est = src == "backfill_estimated"
+            st = canonical_stage(row["stage"])
+
+            steps.append({
+                "id": int(row["id"]),
+                "stage": st,
+                "step_label": str(row["step_label"] or st),
+                "cli": str(row["cli"] or ""),
+                "model": str(row["model"] or ""),
+                "effort": row["effort"] or "",
+                "input_tokens": inp,
+                "uncached_input_tokens": u_in,
+                "cached_input_tokens": c_in,
+                "cache_write_tokens": c_wr,
+                "output_tokens": out,
+                "reasoning_tokens": reas,
+                "total_tokens": tot,
+                "non_cached_tokens": nc,
+                "cache_hit_rate": _cache_hit_rate(c_in, inp),
+                "duration_sec": dur,
+                "status": str(row["status"] or "ok"),
+                "log_file": str(row["log_file"] or ""),
+                "source": src,
+                "estimated": est,
+                "created_at": str(row["created_at"] or ""),
+            })
+
+            totals["calls"] += 1
+            totals["input_tokens"] += inp
+            totals["uncached_input_tokens"] += u_in
+            totals["cached_input_tokens"] += c_in
+            totals["cache_write_tokens"] += c_wr
+            totals["output_tokens"] += out
+            totals["reasoning_tokens"] += reas
+            totals["total_tokens"] += tot
+            totals["non_cached_tokens"] += nc
+            totals["duration_sec"] = round(float(totals["duration_sec"]) + dur, 1)
+            if est:
+                totals["has_estimated"] = True
+
+            b = stage_buckets.setdefault(
+                st,
+                {
+                    "stage": st,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "uncached_input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "total_tokens": 0,
+                    "non_cached_tokens": 0,
+                    "duration_sec": 0.0,
+                    "has_estimated": False,
+                },
+            )
+            b["calls"] += 1
+            b["input_tokens"] += inp
+            b["uncached_input_tokens"] += u_in
+            b["cached_input_tokens"] += c_in
+            b["cache_write_tokens"] += c_wr
+            b["output_tokens"] += out
+            b["reasoning_tokens"] += reas
+            b["total_tokens"] += tot
+            b["non_cached_tokens"] += nc
+            b["duration_sec"] = round(float(b["duration_sec"]) + dur, 1)
+            if est:
+                b["has_estimated"] = True
+
+        totals["cache_hit_rate"] = _cache_hit_rate(totals["cached_input_tokens"], totals["input_tokens"])
+        stage_rank = {name: idx for idx, name in enumerate(STAGE_ORDER)}
+        by_stage: list[dict[str, Any]] = []
+        for st, b in sorted(stage_buckets.items(), key=lambda kv: (stage_rank.get(kv[0], 99), kv[0])):
+            b["cache_hit_rate"] = _cache_hit_rate(b["cached_input_tokens"], b["input_tokens"])
+            b["share_pct"] = round(b["total_tokens"] * 100.0 / totals["total_tokens"], 1) if totals["total_tokens"] > 0 else 0.0
+            b["non_cached_share_pct"] = round(b["non_cached_tokens"] * 100.0 / totals["non_cached_tokens"], 1) if totals["non_cached_tokens"] > 0 else 0.0
+            by_stage.append(b)
+
+        return {
+            "totals": totals,
+            "by_stage": by_stage,
+            "steps": steps,
+            "has_estimated": bool(totals["has_estimated"]),
+        }
+
+    def query_token_analytics(
+        self,
+        *,
+        days: int | None = None,
+        configured_models: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate multi-perspective token analytics (`by_model`, `by_stage`, `by_project`, `top_tasks`)."""
+        where = ""
+        params: list[Any] = []
+        if days is not None and int(days) > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            where = " WHERE tu.created_at >= ?"
+            params.append(cutoff)
+
+        with self._lock, self._connect() as conn:
+            sum_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS calls,
+                    COUNT(DISTINCT tu.task_id) AS tasks,
+                    COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(tu.uncached_input_tokens), 0) AS uncached_input_tokens,
+                    COALESCE(SUM(tu.cached_input_tokens), 0) AS cached_input_tokens,
+                    COALESCE(SUM(tu.cache_write_tokens), 0) AS cache_write_tokens,
+                    COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(tu.reasoning_tokens), 0) AS reasoning_tokens,
+                    COALESCE(SUM(tu.total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(tu.non_cached_tokens), 0) AS non_cached_tokens,
+                    COALESCE(SUM(tu.duration_sec), 0) AS duration_sec,
+                    COALESCE(MAX(CASE WHEN tu.source = 'backfill_estimated' THEN 1 ELSE 0 END), 0) AS has_estimated
+                FROM token_usage tu
+                {where}
+                """,
+                params,
+            ).fetchone()
+
+            model_rows = conn.execute(
+                f"""
+                SELECT
+                    tu.model AS model,
+                    MIN(tu.cli) AS cli,
+                    COUNT(*) AS calls,
+                    COUNT(DISTINCT tu.task_id) AS tasks,
+                    SUM(tu.input_tokens) AS input_tokens,
+                    SUM(tu.uncached_input_tokens) AS uncached_input_tokens,
+                    SUM(tu.cached_input_tokens) AS cached_input_tokens,
+                    SUM(tu.cache_write_tokens) AS cache_write_tokens,
+                    SUM(tu.output_tokens) AS output_tokens,
+                    SUM(tu.reasoning_tokens) AS reasoning_tokens,
+                    SUM(tu.total_tokens) AS total_tokens,
+                    SUM(tu.non_cached_tokens) AS non_cached_tokens,
+                    SUM(tu.duration_sec) AS duration_sec,
+                    MAX(CASE WHEN tu.source = 'backfill_estimated' THEN 1 ELSE 0 END) AS has_estimated
+                FROM token_usage tu
+                {where}
+                GROUP BY tu.model
+                ORDER BY total_tokens DESC, tu.model ASC
+                """,
+                params,
+            ).fetchall()
+
+            stage_rows = conn.execute(
+                f"""
+                SELECT
+                    tu.stage AS stage,
+                    COUNT(*) AS calls,
+                    COUNT(DISTINCT tu.task_id) AS tasks,
+                    SUM(tu.input_tokens) AS input_tokens,
+                    SUM(tu.uncached_input_tokens) AS uncached_input_tokens,
+                    SUM(tu.cached_input_tokens) AS cached_input_tokens,
+                    SUM(tu.cache_write_tokens) AS cache_write_tokens,
+                    SUM(tu.output_tokens) AS output_tokens,
+                    SUM(tu.reasoning_tokens) AS reasoning_tokens,
+                    SUM(tu.total_tokens) AS total_tokens,
+                    SUM(tu.non_cached_tokens) AS non_cached_tokens,
+                    SUM(tu.duration_sec) AS duration_sec,
+                    MAX(CASE WHEN tu.source = 'backfill_estimated' THEN 1 ELSE 0 END) AS has_estimated
+                FROM token_usage tu
+                {where}
+                GROUP BY tu.stage
+                ORDER BY total_tokens DESC, tu.stage ASC
+                """,
+                params,
+            ).fetchall()
+
+            project_rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(tu.project_id, ''), NULLIF(t.project_id, ''), '未归属') AS project_id,
+                    COUNT(*) AS calls,
+                    COUNT(DISTINCT tu.task_id) AS tasks,
+                    SUM(tu.input_tokens) AS input_tokens,
+                    SUM(tu.uncached_input_tokens) AS uncached_input_tokens,
+                    SUM(tu.cached_input_tokens) AS cached_input_tokens,
+                    SUM(tu.cache_write_tokens) AS cache_write_tokens,
+                    SUM(tu.output_tokens) AS output_tokens,
+                    SUM(tu.reasoning_tokens) AS reasoning_tokens,
+                    SUM(tu.total_tokens) AS total_tokens,
+                    SUM(tu.non_cached_tokens) AS non_cached_tokens,
+                    SUM(tu.duration_sec) AS duration_sec,
+                    MAX(CASE WHEN tu.source = 'backfill_estimated' THEN 1 ELSE 0 END) AS has_estimated
+                FROM token_usage tu
+                LEFT JOIN tasks t ON t.id = tu.task_id
+                {where}
+                GROUP BY COALESCE(NULLIF(tu.project_id, ''), NULLIF(t.project_id, ''), '未归属')
+                ORDER BY total_tokens DESC, project_id ASC
+                """,
+                params,
+            ).fetchall()
+
+            top_task_rows = conn.execute(
+                f"""
+                SELECT
+                    tu.task_id AS task_id,
+                    COALESCE(NULLIF(t.project_id, ''), NULLIF(MAX(tu.project_id), ''), '') AS project_id,
+                    t.status AS status,
+                    t.tier AS tier,
+                    t.request_text AS request_text,
+                    t.pr_number AS pr_number,
+                    t.updated_at AS updated_at,
+                    COUNT(*) AS calls,
+                    SUM(tu.input_tokens) AS input_tokens,
+                    SUM(tu.uncached_input_tokens) AS uncached_input_tokens,
+                    SUM(tu.cached_input_tokens) AS cached_input_tokens,
+                    SUM(tu.cache_write_tokens) AS cache_write_tokens,
+                    SUM(tu.output_tokens) AS output_tokens,
+                    SUM(tu.reasoning_tokens) AS reasoning_tokens,
+                    SUM(tu.total_tokens) AS total_tokens,
+                    SUM(tu.non_cached_tokens) AS non_cached_tokens,
+                    SUM(tu.duration_sec) AS duration_sec,
+                    MAX(CASE WHEN tu.source = 'backfill_estimated' THEN 1 ELSE 0 END) AS has_estimated
+                FROM token_usage tu
+                LEFT JOIN tasks t ON t.id = tu.task_id
+                {where}
+                GROUP BY tu.task_id
+                ORDER BY total_tokens DESC, tu.task_id DESC
+                LIMIT 10
+                """,
+                params,
+            ).fetchall()
+
+        total_tasks = int(sum_row["tasks"] or 0)
+        total_tokens = int(sum_row["total_tokens"] or 0)
+        total_non_cached = int(sum_row["non_cached_tokens"] or 0)
+        total_inp = int(sum_row["input_tokens"] or 0)
+        total_cached = int(sum_row["cached_input_tokens"] or 0)
+        summary = {
+            "calls": int(sum_row["calls"] or 0),
+            "tasks": total_tasks,
+            "input_tokens": total_inp,
+            "uncached_input_tokens": int(sum_row["uncached_input_tokens"] or 0),
+            "cached_input_tokens": total_cached,
+            "cache_write_tokens": int(sum_row["cache_write_tokens"] or 0),
+            "output_tokens": int(sum_row["output_tokens"] or 0),
+            "reasoning_tokens": int(sum_row["reasoning_tokens"] or 0),
+            "total_tokens": total_tokens,
+            "non_cached_tokens": total_non_cached,
+            "duration_sec": round(float(sum_row["duration_sec"] or 0.0), 1),
+            "avg_tokens_per_task": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
+            "avg_non_cached_per_task": round(total_non_cached / total_tasks) if total_tasks > 0 else 0,
+            "cache_hit_rate": _cache_hit_rate(total_cached, total_inp),
+            "has_estimated": bool(sum_row["has_estimated"]),
+        }
+
+        by_model: list[dict[str, Any]] = []
+        seen_models: set[str] = set()
+        for row in model_rows:
+            calls = int(row["calls"] or 0)
+            inp = int(row["input_tokens"] or 0)
+            cached = int(row["cached_input_tokens"] or 0)
+            tot = int(row["total_tokens"] or 0)
+            nc = int(row["non_cached_tokens"] or 0)
+            model_name = str(row["model"] or "")
+            seen_models.add(model_name)
+            by_model.append({
+                "model": model_name,
+                "cli": str(row["cli"] or ""),
+                "calls": calls,
+                "tasks": int(row["tasks"] or 0),
+                "input_tokens": inp,
+                "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
+                "cached_input_tokens": cached,
+                "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                "output_tokens": int(row["output_tokens"] or 0),
+                "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+                "total_tokens": tot,
+                "non_cached_tokens": nc,
+                "avg_tokens_per_call": round(tot / calls) if calls > 0 else 0,
+                "avg_non_cached_per_call": round(nc / calls) if calls > 0 else 0,
+                "duration_sec": round(float(row["duration_sec"] or 0.0), 1),
+                "cache_hit_rate": _cache_hit_rate(cached, inp),
+                "has_estimated": bool(row["has_estimated"]),
+            })
+        for model_name in configured_models or ():
+            m = str(model_name or "").strip()
+            if m and m not in seen_models:
+                seen_models.add(m)
+                by_model.append({
+                    "model": m,
+                    "cli": "",
+                    "calls": 0,
+                    "tasks": 0,
+                    "input_tokens": 0,
+                    "uncached_input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "total_tokens": 0,
+                    "non_cached_tokens": 0,
+                    "avg_tokens_per_call": 0,
+                    "avg_non_cached_per_call": 0,
+                    "duration_sec": 0.0,
+                    "cache_hit_rate": 0.0,
+                    "has_estimated": False,
+                })
+
+        by_stage: list[dict[str, Any]] = []
+        for row in stage_rows:
+            calls = int(row["calls"] or 0)
+            inp = int(row["input_tokens"] or 0)
+            cached = int(row["cached_input_tokens"] or 0)
+            tot = int(row["total_tokens"] or 0)
+            nc = int(row["non_cached_tokens"] or 0)
+            by_stage.append({
+                "stage": canonical_stage(row["stage"]),
+                "calls": calls,
+                "tasks": int(row["tasks"] or 0),
+                "input_tokens": inp,
+                "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
+                "cached_input_tokens": cached,
+                "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                "output_tokens": int(row["output_tokens"] or 0),
+                "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+                "total_tokens": tot,
+                "non_cached_tokens": nc,
+                "avg_tokens_per_call": round(tot / calls) if calls > 0 else 0,
+                "avg_non_cached_per_call": round(nc / calls) if calls > 0 else 0,
+                "duration_sec": round(float(row["duration_sec"] or 0.0), 1),
+                "cache_hit_rate": _cache_hit_rate(cached, inp),
+                "share_pct": round(tot * 100.0 / total_tokens, 1) if total_tokens > 0 else 0.0,
+                "non_cached_share_pct": round(nc * 100.0 / total_non_cached, 1) if total_non_cached > 0 else 0.0,
+                "has_estimated": bool(row["has_estimated"]),
+            })
+
+        by_project: list[dict[str, Any]] = []
+        for row in project_rows:
+            tasks_cnt = int(row["tasks"] or 0)
+            inp = int(row["input_tokens"] or 0)
+            cached = int(row["cached_input_tokens"] or 0)
+            tot = int(row["total_tokens"] or 0)
+            nc = int(row["non_cached_tokens"] or 0)
+            by_project.append({
+                "project_id": str(row["project_id"] or "未归属"),
+                "calls": int(row["calls"] or 0),
+                "tasks": tasks_cnt,
+                "input_tokens": inp,
+                "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
+                "cached_input_tokens": cached,
+                "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                "output_tokens": int(row["output_tokens"] or 0),
+                "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+                "total_tokens": tot,
+                "non_cached_tokens": nc,
+                "avg_tokens_per_task": round(tot / tasks_cnt) if tasks_cnt > 0 else 0,
+                "avg_non_cached_per_task": round(nc / tasks_cnt) if tasks_cnt > 0 else 0,
+                "duration_sec": round(float(row["duration_sec"] or 0.0), 1),
+                "cache_hit_rate": _cache_hit_rate(cached, inp),
+                "has_estimated": bool(row["has_estimated"]),
+            })
+
+        top_tasks: list[dict[str, Any]] = []
+        for row in top_task_rows:
+            inp = int(row["input_tokens"] or 0)
+            cached = int(row["cached_input_tokens"] or 0)
+            top_tasks.append({
+                "task_id": str(row["task_id"]),
+                "project_id": str(row["project_id"] or ""),
+                "status": row["status"] or ("SCHEDULE" if str(row["task_id"]).startswith("schedule-") else "UNKNOWN"),
+                "tier": row["tier"],
+                "request_text": str(row["request_text"] or ""),
+                "pr_number": row["pr_number"],
+                "updated_at": row["updated_at"],
+                "calls": int(row["calls"] or 0),
+                "input_tokens": inp,
+                "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
+                "cached_input_tokens": cached,
+                "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                "output_tokens": int(row["output_tokens"] or 0),
+                "reasoning_tokens": int(row["reasoning_tokens"] or 0),
+                "total_tokens": int(row["total_tokens"] or 0),
+                "non_cached_tokens": int(row["non_cached_tokens"] or 0),
+                "duration_sec": round(float(row["duration_sec"] or 0.0), 1),
+                "cache_hit_rate": _cache_hit_rate(cached, inp),
+                "has_estimated": bool(row["has_estimated"]),
+            })
+
+        return {
+            "days": int(days) if days is not None and int(days) > 0 else "all",
+            "summary": summary,
+            "by_model": by_model,
+            "by_stage": by_stage,
+            "by_project": by_project,
+            "top_tasks": top_tasks,
+            "has_estimated": bool(summary["has_estimated"]),
+        }
+
+    def backfill_token_usage_from_logs(
+        self,
+        logs_dir: Path,
+        *,
+        force: bool = False,
+    ) -> dict[str, int]:
+        """One-time read-only scan of historical `.live.log` files into `token_usage`."""
+        meta_key = "token_backfill_v1"
+        if not force and self.get_meta(meta_key):
+            return {"scanned": 0, "inserted": 0, "estimated": 0, "skipped": 0, "already_done": 1}
+
+        from .runners import parse_live_log_usage
+
+        logs_root = Path(logs_dir)
+        if not logs_root.is_dir():
+            self.set_meta(meta_key, _utc_now())
+            return {"scanned": 0, "inserted": 0, "estimated": 0, "skipped": 0, "already_done": 0}
+
+        # Index model/effort/duration hints from devflow.log if present
+        log_by_file: dict[str, dict[str, Any]] = {}
+        log_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        main_log = logs_root / "devflow.log"
+        if main_log.is_file():
+            try:
+                for line in main_log.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m_start = re.search(
+                        r"Starting (\S+) stage=(\S+) cli=(\S+) model=(\S+)(?: effort=(\S+))?.*?log=(\S+)",
+                        line,
+                    )
+                    if m_start:
+                        tid, stg, cli, mdl, eff, lpath = m_start.groups()
+                        info = {"model": mdl, "effort": eff or "", "duration_sec": 0.0}
+                        log_by_file[Path(lpath).name] = info
+                        log_by_key[(tid, stg, cli)] = info
+                        continue
+                    m_fin = re.search(
+                        r"Finished (\S+) stage=(\S+) cli=(\S+)(?: model=(\S+))?(?: effort=(\S+))? in ([0-9.]+)s",
+                        line,
+                    )
+                    if m_fin:
+                        tid, stg, cli, mdl, eff, dur = m_fin.groups()
+                        entry = log_by_key.get((tid, stg, cli))
+                        if entry is not None:
+                            entry["duration_sec"] = float(dur)
+                            if mdl and not entry.get("model"):
+                                entry["model"] = mdl
+                            if eff and not entry.get("effort"):
+                                entry["effort"] = eff
+            except OSError:
+                pass
+
+        fname_re = re.compile(r"^(\d{6})-(.+)-(agy|codex|claude)(?:-\d+)?\.live\.log$")
+        sys_meta_re = re.compile(r"app-server\s+thread=\S+\s+model=(\S+)(?:\s+effort=(\S+))?")
+
+        scanned = 0
+        inserted = 0
+        estimated = 0
+        skipped = 0
+        thread_baselines: dict[str, dict[str, int]] = {}
+
+        # Gather all task dirs and process live logs chronologically
+        candidates: list[tuple[float, str, str, Path]] = []
+        for entry in sorted(logs_root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            tid = entry.name
+            for lf in entry.glob("*.live.log"):
+                if not lf.is_file():
+                    continue
+                try:
+                    mtime = lf.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, tid, lf.name, lf))
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        # Cache task/schedule project_id lookups and event model hints
+        project_cache: dict[str, str | None] = {}
+        event_model_cache: dict[str, dict[str, tuple[str, str]]] = {}
+
+        def _resolve_project(tid: str) -> str | None:
+            if tid in project_cache:
+                return project_cache[tid]
+            task = self.get_task(tid)
+            pid = task.project_id if task else None
+            if not pid and tid.startswith("schedule-"):
+                sched = self.get_schedule(tid.removeprefix("schedule-"))
+                if sched:
+                    pid = sched.get("project_id")
+            project_cache[tid] = pid
+            return pid
+
+        def _resolve_event_model(tid: str, canon_stage: str) -> tuple[str, str]:
+            if tid not in event_model_cache:
+                mapping: dict[str, tuple[str, str]] = {}
+                for ev in self.list_events(tid, limit=500):
+                    raw_p = ev.get("payload_json")
+                    if not raw_p:
+                        continue
+                    try:
+                        parsed = json.loads(raw_p)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    meta = parsed.get("_meta")
+                    if not isinstance(meta, dict) or not meta.get("model"):
+                        continue
+                    ev_kind = str(ev.get("kind") or "")
+                    ev_stage = "plan_review" if ev_kind == "plan_review" else (
+                        "triage" if ev_kind == "triaged" else canonical_stage(ev.get("stage"))
+                    )
+                    mapping[ev_stage] = (str(meta.get("model") or ""), str(meta.get("effort") or ""))
+                event_model_cache[tid] = mapping
+            return event_model_cache[tid].get(canon_stage, ("", ""))
+
+        for mtime, tid, fname, lf in candidates:
+            scanned += 1
+            m_fn = fname_re.fullmatch(fname)
+            if m_fn:
+                _stamp, step_label, cli = m_fn.groups()
+            else:
+                # Best-effort inference
+                stem = fname.removesuffix(".live.log")
+                parts = stem.rsplit("-", 1)
+                if len(parts) == 2 and parts[1] in {"agy", "codex", "claude"}:
+                    step_label, cli = parts[0], parts[1]
+                else:
+                    skipped += 1
+                    continue
+
+            usage, parse_source = parse_live_log_usage(lf, cli, thread_baselines=thread_baselines)
+            if usage.total_tokens <= 0:
+                skipped += 1
+                continue
+
+            model = ""
+            effort = ""
+            duration_sec = 0.0
+            try:
+                with lf.open("r", encoding="utf-8", errors="replace") as fp:
+                    for _ in range(10):
+                        head_line = fp.readline()
+                        if not head_line:
+                            break
+                        m_sys = sys_meta_re.search(head_line)
+                        if m_sys:
+                            model = m_sys.group(1)
+                            effort = m_sys.group(2) or ""
+                            break
+            except OSError:
+                pass
+
+            hint = log_by_file.get(fname) or log_by_key.get((tid, step_label, cli))
+            if hint:
+                if not model and hint.get("model"):
+                    model = str(hint["model"])
+                if not effort and hint.get("effort"):
+                    effort = str(hint["effort"])
+                if hint.get("duration_sec"):
+                    duration_sec = float(hint["duration_sec"])
+
+            canon_stage = canonical_stage(step_label)
+            if not model:
+                ev_m, ev_e = _resolve_event_model(tid, canon_stage)
+                model = ev_m or f"{cli}/unknown"
+                if not effort:
+                    effort = ev_e
+
+            source = "backfill_estimated" if parse_source == "backfill_estimated" else "backfill"
+            created_at = (
+                datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if mtime > 0
+                else _utc_now()
+            )
+            ok = self.record_token_usage(
+                task_id=tid,
+                project_id=_resolve_project(tid),
+                stage=canon_stage,
+                step_label=step_label,
+                cli=cli,
+                model=model,
+                effort=effort or None,
+                input_tokens=usage.input_tokens,
+                uncached_input_tokens=usage.uncached_input_tokens,
+                cached_input_tokens=usage.cached_input_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                output_tokens=usage.output_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                total_tokens=usage.total_tokens,
+                non_cached_tokens=usage.non_cached_tokens,
+                duration_sec=duration_sec,
+                status="ok",
+                log_file=fname,
+                source=source,
+                created_at=created_at,
+                upsert=False,
+            )
+            if ok:
+                inserted += 1
+                if source == "backfill_estimated":
+                    estimated += 1
+            else:
+                skipped += 1
+
+        self.set_meta(meta_key, _utc_now())
+        return {
+            "scanned": scanned,
+            "inserted": inserted,
+            "estimated": estimated,
+            "skipped": skipped,
+            "already_done": 0,
+        }
