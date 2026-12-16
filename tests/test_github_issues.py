@@ -12,9 +12,14 @@ from devflow.config import GitHubIssuesConfig, ProjectConfig, load_config
 from devflow.feishu import Notifier
 from devflow.git_ops import DiffStats, TestReport
 from devflow.github_issues import (
+    IssueResyncConflictError,
+    IssueResyncRejectedError,
     IssueSyncRunner,
     build_issue_task_payload,
     evaluate_issue_candidate,
+    format_issue_lifecycle_comment,
+    post_issue_comment,
+    sanitize_issue_comment_text,
     strip_issue_title_prefix,
 )
 from devflow.pipeline import Orchestrator
@@ -395,7 +400,15 @@ def test_pipeline_issue_approval_gate_and_pr_auto_close(tmp_path: Path):
                 effort=role_cfg.effort,
             )
 
-    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_StageRunner(), registry=ProcessRegistry())
+    lifecycle_comments: list[tuple[str, int, str]] = []
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_StageRunner(),
+        registry=ProcessRegistry(),
+        issue_commenter=lambda _c, p, n, body: (lifecycle_comments.append((p.repository, n, body)) or True),
+    )
     task = store.create_issue_task(
         chat_id="oc_test",
         root_message_id="gh-rayctl-99-xyz",
@@ -411,6 +424,13 @@ def test_pipeline_issue_approval_gate_and_pr_auto_close(tmp_path: Path):
     with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
         after_plan = orch.run_plan_stage(task.id)
     assert after_plan.status == "AWAITING_GO"
+    assert len(lifecycle_comments) == 1
+    assert "AWAITING_GO" in lifecycle_comments[0][2]
+
+    # Re-entering AWAITING_GO on the same task does NOT duplicate the awaiting_go comment
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+        orch.run_plan_stage(task.id)
+    assert len(lifecycle_comments) == 1
 
     captured_pr_bodies: list[str] = []
 
@@ -440,6 +460,9 @@ def test_pipeline_issue_approval_gate_and_pr_auto_close(tmp_path: Path):
     assert len(captured_pr_bodies) == 1
     assert "Closes #99" in captured_pr_bodies[0]
     assert "https://github.com/RookieToExpert/rayctl/issues/99" in captured_pr_bodies[0]
+    assert len(lifecycle_comments) == 2
+    assert "DONE" in lifecycle_comments[1][2]
+    assert "https://github.com/RookieToExpert/rayctl/pull/123" in lifecycle_comments[1][2]
 
 
 def test_notifier_degrades_safely_for_synthetic_gh_root(tmp_path: Path, capsys):
@@ -454,3 +477,327 @@ def test_notifier_degrades_safely_for_synthetic_gh_root(tmp_path: Path, capsys):
     )
     out = capsys.readouterr().out
     assert "Plan ready" in out
+
+
+def test_resync_after_cancel_and_fail_preserves_history_and_blocks_active_or_done(tmp_path: Path):
+    cfg_path, cfg = _write_temp_config(tmp_path)
+    save_project(
+        cfg_path,
+        "rayctl",
+        {
+            "label": "rayctl",
+            "repository": "RookieToExpert/rayctl",
+            "default_branch": "main",
+            "aliases": ["rayctl"],
+            "test_commands": [["go", "test", "./..."]],
+            "deploy": {"type": "none"},
+            "github_issues": {
+                "enabled": True,
+                "labels": ["devflow"],
+                "title_prefix": "[devflow]",
+                "comment_on_issue": True,
+            },
+        },
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.projects["rayctl"].github_issues.comment_on_issue is True
+    store = TaskStore(cfg.db_path)
+
+    class _PlanRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            return RunResult(
+                data={
+                    "status": "ok",
+                    "project_id": "rayctl",
+                    "title": f"Plan for {task_id}",
+                    "summary": "Plan summary",
+                    "architecture_notes": "",
+                    "files_to_change": ["main.go"],
+                    "implementation_steps": ["edit"],
+                    "acceptance_criteria": ["tests pass"],
+                    "risks": [],
+                    "question": "",
+                },
+                raw_output="{}",
+                duration_sec=0.1,
+                cli=role_cfg.cli,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+            )
+
+    comments: list[tuple[str, int, str]] = []
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_PlanRunner(),
+        registry=ProcessRegistry(),
+        issue_commenter=lambda _cfg, proj, num, body: (comments.append((proj.repository, num, body)) or True),
+    )
+
+    issue_v1 = _issue(number=50, title="[devflow] Initial title", body="v1 body", labels=["devflow"], author="RookieToExpert")
+    issue_v2 = _issue(number=50, title="[devflow] Updated title v2", body="v2 body", labels=["devflow"], author="RookieToExpert")
+    current_issue = {"data": issue_v1}
+    syncer = IssueSyncRunner(
+        orch,
+        fetcher=lambda _cfg, _proj: [current_issue["data"]],
+        issue_fetcher=lambda _cfg, _proj, _num: dict(current_issue["data"]),
+    )
+
+    try:
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            res1 = syncer.sync_project("rayctl", async_plan=False)
+        assert res1["created"] == 1
+        t1_id = res1["created_tasks"][0]["task_id"]
+        t1 = store.get_task(t1_id)
+        assert t1 is not None and t1.status == "AWAITING_GO"
+
+        # Active/awaiting task blocks resync with IssueResyncConflictError
+        with pytest.raises(IssueResyncConflictError):
+            syncer.resync_issue("rayctl", 50, async_plan=False)
+
+        # Cancel t1 -> becomes resyncable, but background tick() must NOT auto-resync it!
+        orch.cancel_task(t1_id, reason="user cancelled")
+        assert store.can_resync_issue("rayctl", 50) is True
+        resync_ids, resync_counts = store.resyncable_issue_snapshot()
+        assert resync_ids == {t1_id}
+        assert resync_counts == {"rayctl": 1}
+
+        current_issue["data"] = issue_v2
+        tick_res = syncer.tick(now_mono=1000.0, async_plan=False)
+        assert tick_res["rayctl"]["created"] == 0
+        assert tick_res["rayctl"]["skipped_existing"] == 1
+
+        # Explicit single resync succeeds with updated Issue content and preserves t1 history
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            resync_res = syncer.resync_issue("rayctl", 50, async_plan=False)
+        t2_id = resync_res["task_id"]
+        assert t2_id != t1_id
+        assert resync_res["previous_task_ids"] == [t1_id]
+        t2 = store.get_task(t2_id)
+        assert t2 is not None and "Updated title v2" in t2.request_text
+        # Old task and its events are preserved
+        assert store.get_task(t1_id) is not None
+        assert len(store.list_events(t1_id)) >= 2
+        assert any(ev["kind"] == "issue_resynced" for ev in store.list_events(t2_id))
+        # While t2 is AWAITING_GO, neither t1 nor t2 is resyncable
+        resync_ids2, resync_counts2 = store.resyncable_issue_snapshot()
+        assert resync_ids2 == set() and resync_counts2 == {}
+
+        # Fail t2 -> only latest task (t2) is marked resyncable, NOT older t1
+        orch.fail_task(t2_id, reason="boom")
+        resync_ids3, resync_counts3 = store.resyncable_issue_snapshot()
+        assert resync_ids3 == {t2_id}
+        assert t1_id not in resync_ids3
+        assert resync_counts3 == {"rayctl": 1}
+
+        # Batch resync via sync_project(..., resync_terminated=True) creates t3
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            batch_res = syncer.sync_project("rayctl", async_plan=False, resync_terminated=True)
+        assert batch_res["created"] == 1
+        assert batch_res["resynced"] == 1
+        t3_id = batch_res["created_tasks"][0]["task_id"]
+        assert t3_id not in {t1_id, t2_id}
+
+        # Marking t3 DONE permanently blocks further resync
+        store.update_task(t3_id, status="DONE")
+        assert store.can_resync_issue("rayctl", 50) is False
+        with pytest.raises(IssueResyncConflictError):
+            syncer.resync_issue("rayctl", 50, async_plan=False)
+    finally:
+        syncer.stop()
+
+
+def test_resync_rejects_closed_or_ignored_issue_and_handles_feishu_dedup_key(tmp_path: Path):
+    cfg_path, _ = _write_temp_config(tmp_path)
+    save_project(
+        cfg_path,
+        "rayctl",
+        {
+            "label": "rayctl",
+            "repository": "RookieToExpert/rayctl",
+            "default_branch": "main",
+            "aliases": ["rayctl"],
+            "test_commands": [["go", "test", "./..."]],
+            "deploy": {"type": "none"},
+            "github_issues": {"enabled": True, "labels": ["devflow"], "ignore_labels": ["hold"]},
+        },
+    )
+    cfg = load_config(cfg_path)
+    store = TaskStore(cfg.db_path)
+
+    sent_dedup_keys: list[str] = []
+
+    class _FakeFeishuNotifier:
+        enabled = True
+
+        def send_chat(self, chat_id: str, text: str, dedup_key: str) -> str:
+            sent_dedup_keys.append(dedup_key)
+            # Simulate worst-case Feishu returning the exact same message_id on resync
+            return "om_same_root_id"
+
+        def post(self, *args, **kwargs):
+            return None
+
+    class _NoopPlanRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            return RunResult(
+                data={"status": "ok", "project_id": "rayctl", "title": "T", "summary": "S", "architecture_notes": "", "files_to_change": [], "implementation_steps": [], "acceptance_criteria": [], "risks": [], "question": ""},
+                raw_output="{}",
+                duration_sec=0.1,
+                cli=role_cfg.cli,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, _FakeFeishuNotifier(), runner=_NoopPlanRunner(), registry=ProcessRegistry())
+    state_holder = {"issue": _issue(number=61, title="Open", labels=["devflow"])}
+    syncer = IssueSyncRunner(
+        orch,
+        fetcher=lambda _c, _p: [state_holder["issue"]],
+        issue_fetcher=lambda _c, _p, _n: dict(state_holder["issue"]),
+    )
+    try:
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            r1 = syncer.sync_project("rayctl", async_plan=False)
+        t1_id = r1["created_tasks"][0]["task_id"]
+        orch.cancel_task(t1_id, reason="stop")
+
+        # Closed issue rejected
+        state_holder["issue"] = _issue(number=61, title="Closed", labels=["devflow"], state="CLOSED")
+        with pytest.raises(IssueResyncRejectedError, match="已关闭"):
+            syncer.resync_issue("rayctl", 61, async_plan=False)
+
+        # Ignored label rejected
+        state_holder["issue"] = _issue(number=61, title="On hold", labels=["devflow", "hold"], state="OPEN")
+        with pytest.raises(IssueResyncRejectedError, match="排除标签"):
+            syncer.resync_issue("rayctl", 61, async_plan=False)
+
+        # Reopened valid issue succeeds even when Feishu returns colliding root_message_id; dedup_key is distinct
+        state_holder["issue"] = _issue(number=61, title="Reopened", labels=["devflow"], state="OPEN")
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            r2 = syncer.resync_issue("rayctl", 61, async_plan=False)
+        assert r2["task_id"] != t1_id
+        assert len(sent_dedup_keys) == 2
+        assert sent_dedup_keys[0] != sent_dedup_keys[1]
+        assert "resync" in sent_dedup_keys[1]
+        t2 = store.get_task(r2["task_id"])
+        assert t2 is not None and t2.root_message_id.startswith("gh-rayctl-61-")
+    finally:
+        syncer.stop()
+
+
+def test_issue_lifecycle_comments_sanitization_and_non_blocking_failures(tmp_path: Path):
+    cfg_path, _ = _write_temp_config(tmp_path)
+    save_project(
+        cfg_path,
+        "rayctl",
+        {
+            "label": "rayctl",
+            "repository": "RookieToExpert/rayctl",
+            "default_branch": "main",
+            "aliases": ["rayctl"],
+            "test_commands": [["go", "test", "./..."]],
+            "deploy": {"type": "none"},
+            "github_issues": {"enabled": True, "labels": ["devflow"], "comment_on_issue": True},
+        },
+    )
+    cfg = load_config(cfg_path)
+    store = TaskStore(cfg.db_path)
+
+    # 1. Sanitization scrubs data_dir, /Users/..., LAN IPs, and tokens
+    dirty = (
+        f"Failed at {cfg.data_dir}/worktrees/DF-1 and /Users/alice/secret/repo.py "
+        "on http://192.168.1.55:8787/?task=DF-1 with token=ghp_SuperSecret123456 and 10.0.0.8"
+    )
+    cleaned = sanitize_issue_comment_text(cfg, dirty)
+    assert str(cfg.data_dir) not in cleaned
+    assert "/Users/alice" not in cleaned
+    assert "192.168.1.55" not in cleaned
+    assert "10.0.0.8" not in cleaned
+    assert "ghp_SuperSecret123456" not in cleaned
+
+    # 2. Without web.public_url, no console link / LAN IP is emitted; with public_url, link is included
+    task = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-88-abc",
+        thread_id="gh-rayctl-88-abc",
+        project_id="rayctl",
+        request_text="Fix #88",
+        preset=None,
+        issue_number=88,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/88",
+        title="Fix #88",
+    )
+    assert task is not None
+    proj = cfg.projects["rayctl"]
+    c_no_pub = format_issue_lifecycle_comment(cfg, proj, task, "created", matched_by="label")
+    assert "DevFlow 已接单" in c_no_pub
+    assert "192.168." not in c_no_pub and "127.0.0.1" not in c_no_pub and "控制台：" not in c_no_pub
+
+    cfg_pub = replace(cfg, web=replace(cfg.web, public_url="https://devflow.example.com"))
+    c_pub = format_issue_lifecycle_comment(cfg_pub, proj, task, "awaiting_go", detail="Summary text")
+    assert f"https://devflow.example.com/?task={task.id}&sub=plan" in c_pub
+
+    # 3. Failing gh issue comment never blocks state transitions
+    def _boom(_cfg, _proj, _num, _body):
+        raise RuntimeError("gh timeout")
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=None,
+        registry=ProcessRegistry(),
+        issue_commenter=_boom,
+    )
+    orch._pause_for_user(task.id, "DEVELOPING", "dev", "Need input at /Users/bob/app.py")
+    assert store.get_task(task.id).status == "NEEDS_USER"
+    orch.fail_task(task.id, reason="Failed with token=abc123")
+    assert store.get_task(task.id).status == "FAILED"
+    orch.cancel_task(task.id, reason="Cancelled manually")
+    assert store.get_task(task.id).status == "CANCELLED"
+
+    # 4. comment_on_issue=False disables commenting completely
+    proj_quiet = replace(proj, github_issues=replace(proj.github_issues, comment_on_issue=False))
+    called: list[str] = []
+    with patch("devflow.github_issues._exec_gh_issue_comment", side_effect=lambda *a, **kw: called.append("yes")):
+        assert post_issue_comment(cfg, proj_quiet, 88, "hello") is False
+    assert called == []
+
+    # 5. _run_plan_safe catches escaped exceptions and transitions task to FAILED instead of hanging in PLANNING
+    captured: list[str] = []
+
+    class _ExplodingRunner:
+        def run_structured(self, **kwargs):
+            raise RuntimeError("unexpected crash")
+
+    orch2 = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_ExplodingRunner(),
+        registry=ProcessRegistry(),
+        issue_commenter=lambda _c, _p, _n, body: (captured.append(body) or True),
+    )
+    t_plan = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-89-abc",
+        thread_id="gh-rayctl-89-abc",
+        project_id="rayctl",
+        request_text="Fix #89",
+        preset=None,
+        issue_number=89,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/89",
+        title="Fix #89",
+    )
+    assert t_plan is not None
+    syncer = IssueSyncRunner(orch2)
+    try:
+        with patch.object(orch2, "run_plan_stage", side_effect=RuntimeError("boom in plan")):
+            syncer._run_plan_safe(t_plan.id, None)
+        t_after = store.get_task(t_plan.id)
+        assert t_after is not None and t_after.status == "FAILED"
+        assert any("FAILED" in c for c in captured)
+    finally:
+        syncer.stop()

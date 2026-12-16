@@ -70,6 +70,7 @@ class GitHubIssuesConfig:
     poll_interval_sec: int = 300
     require_approval: bool = True
     auto_close: bool = True
+    comment_on_issue: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +82,7 @@ class GitHubIssuesConfig:
             "poll_interval_sec": self.poll_interval_sec,
             "require_approval": self.require_approval,
             "auto_close": self.auto_close,
+            "comment_on_issue": self.comment_on_issue,
         }
 
 
@@ -340,6 +342,7 @@ def _parse_github_issues_config(pid: str, raw_gi: Any) -> GitHubIssuesConfig:
         poll_interval_sec=poll_interval_sec,
         require_approval=bool(raw_gi.get("require_approval", True)),
         auto_close=bool(raw_gi.get("auto_close", True)),
+        comment_on_issue=bool(raw_gi.get("comment_on_issue", True)),
     )
 
 

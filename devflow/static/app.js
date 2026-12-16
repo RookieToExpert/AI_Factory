@@ -834,6 +834,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
         ${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono small" onclick="event.stopPropagation()">#${Number(t.pr_number)}</a>` : ""}
         <span class="muted small mono">${esc(fmtTime(doneTime))}</span>
         <span class="recent-actions">
+          ${t.can_resync_issue ? `<button type="button" class="btn btn-sm btn-primary" data-resync-task="${esc(t.id)}" data-resync-issue="${Number(t.issue_number || 0)}" title="拉取最新 Issue #${Number(t.issue_number || 0)} 并重新建单">重新同步</button>` : ""}
           <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
           <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
         </span>
@@ -881,6 +882,14 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
 }
 
 function bindTaskCards() {
+  $$(`[data-resync-task]`).forEach((btn) => {
+    btn.onclick = (event) => {
+      event.stopPropagation();
+      const tid = btn.dataset.resyncTask;
+      const issueNum = Number(btn.dataset.resyncIssue || 0);
+      withBusy(btn, () => resyncTaskIssue(tid, issueNum));
+    };
+  });
   $$(`[data-open-task]`).forEach((btn) => {
     btn.onclick = (event) => {
       event.stopPropagation();
@@ -1115,6 +1124,7 @@ async function renderHistory(container) {
               <td class="muted small mono">${esc(fmtTime(doneTime))}</td>
               <td>
                 <div class="agent-actions">
+                  ${t.can_resync_issue ? `<button type="button" class="btn btn-sm btn-primary" data-resync-task="${esc(t.id)}" data-resync-issue="${Number(t.issue_number || 0)}" title="拉取最新 Issue #${Number(t.issue_number || 0)} 并重新建单">重新同步</button>` : ""}
                   <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
                   <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
                 </div>
@@ -1197,6 +1207,14 @@ async function renderHistory(container) {
   const nextBtn = $("#history-next");
   if (nextBtn) nextBtn.onclick = () => { if (state.historyPage < totalPages) { state.historyPage += 1; render(); } };
 
+  $$("[data-resync-task]").forEach((btn) => {
+    btn.onclick = (event) => {
+      event.stopPropagation();
+      const tid = btn.dataset.resyncTask;
+      const issueNum = Number(btn.dataset.resyncIssue || 0);
+      withBusy(btn, () => resyncTaskIssue(tid, issueNum));
+    };
+  });
   $$("[data-open-task]").forEach((btn) => {
     btn.onclick = (event) => {
       event.stopPropagation();
@@ -1393,7 +1411,7 @@ async function refreshDrawer({ silent = false } = {}) {
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
-  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
+  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
     const actions = $("#drawer-actions");
     actions.dataset.taskId = taskId;
@@ -1484,7 +1502,39 @@ function renderDrawerActions(task) {
     `;
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
   } else {
-    box.innerHTML = `<div class="muted small">任务已进入终态（${esc(task.status)}）${task.error_message ? `：${esc(task.error_message)}` : ""}</div>`;
+    const issueNum = Number(task.issue_number || 0);
+    const resyncBtn = task.can_resync_issue
+      ? `<button id="act-resync-issue" class="btn btn-primary btn-sm" data-resync-task="${esc(task.id)}" data-resync-issue="${issueNum}">重新同步${issueNum > 0 ? ` Issue #${issueNum}` : ""}</button>`
+      : "";
+    box.innerHTML = `
+      <div class="drawer-terminal-bar">
+        <div class="muted small">任务已进入终态（${esc(task.status)}）${task.error_message ? `：${esc(task.error_message)}` : ""}</div>
+        ${resyncBtn}
+      </div>
+    `;
+    const btn = $("#act-resync-issue");
+    if (btn) {
+      btn.onclick = () => withBusy(btn, () => resyncTaskIssue(task.id, issueNum));
+    }
+  }
+}
+
+async function resyncTaskIssue(taskId, issueNumber) {
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/resync-issue`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    const num = Number(res.issue_number || issueNumber || 0);
+    toast(`已重新同步${num > 0 ? ` Issue #${num}` : ""}，新建任务 ${res.task_id}`);
+    state.boardVersion = "";
+    if (state.tab === "tasks") refreshTasksBoard(true);
+    else render();
+    if (res.task_id) {
+      openTaskDrawer(res.task_id, "plan", { syncHash: state.tab === "tasks" });
+    }
+  } catch (err) {
+    toast("重新同步失败：" + err.message, "error");
   }
 }
 
@@ -1763,12 +1813,15 @@ async function renderProjects(container) {
               const lastHint = lastSync?.error
                 ? ` · 上次失败: ${lastSync.error}`
                 : (lastSync?.synced_at ? ` · 最近同步: ${fmtTime(lastSync.synced_at)}` : "");
-              return `<div class="small issue-sync-summary"><strong>Issues 同步：</strong><span class="badge badge-ok">已开启</span> <code>${esc(triggers.join(" / ") || "-")}</code> · 已同步 ${Number(p.synced_issue_count || 0)} 条${esc(lastHint)}</div>`;
+              const resyncCount = Number(p.resyncable_issue_count || 0);
+              const resyncHint = resyncCount > 0 ? ` · <span class="badge badge-warn">可重同步 ${resyncCount} 条</span>` : "";
+              return `<div class="small issue-sync-summary"><strong>Issues 同步：</strong><span class="badge badge-ok">已开启</span> <code>${esc(triggers.join(" / ") || "-")}</code> · 已同步 ${Number(p.synced_issue_count || 0)} 条${resyncHint}${esc(lastHint)}</div>`;
             })()}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-sync="${esc(p.id)}">同步镜像</button>
             ${p.github_issues?.enabled ? `<button class="btn btn-sm" data-sync-issues="${esc(p.id)}">同步 Issues</button>` : ""}
+            ${p.github_issues?.enabled && Number(p.resyncable_issue_count || 0) > 0 ? `<button class="btn btn-sm btn-primary" data-resync-issues="${esc(p.id)}" data-resync-count="${Number(p.resyncable_issue_count || 0)}">重新同步失败/取消 (${Number(p.resyncable_issue_count || 0)})</button>` : ""}
             <button class="btn btn-sm" data-test-check="${esc(p.id)}">预检测试</button>
             <button class="btn btn-sm" data-edit="${esc(p.id)}">编辑</button>
             <button class="btn btn-sm btn-danger" data-del="${esc(p.id)}">删除</button>
@@ -1801,6 +1854,25 @@ async function renderProjects(container) {
         toast("Issues 同步失败：" + err.message, "error");
       }
     });
+  });
+  $$("[data-resync-issues]").forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.dataset.resyncIssues;
+      const count = Number(btn.dataset.resyncCount || 0);
+      if (!(await confirmDialog(`确定为项目 ${pid} 重新同步已取消/失败的 Open Issues（当前可重同步 ${count} 条）？`))) return;
+      return withBusy(btn, async () => {
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(pid)}/sync-issues`, {
+            method: "POST",
+            body: JSON.stringify({ resync_terminated: true }),
+          });
+          toast(`Issues 重同步完成（${pid}）：新建 ${Number(res.created || 0)} 个任务（含重同步 ${Number(res.resynced || 0)} 条）`);
+          render();
+        } catch (err) {
+          toast("Issues 重同步失败：" + err.message, "error");
+        }
+      });
+    };
   });
   $$("[data-test-check]").forEach((btn) => {
     btn.onclick = () => withBusy(btn, async () => {
@@ -1851,6 +1923,7 @@ function openProjectModal(proj) {
     poll_interval_sec: 300,
     require_approval: true,
     auto_close: true,
+    comment_on_issue: true,
   };
   openModal(isEdit ? `编辑项目：${p.id}` : "添加新项目（支持自动探测）", `
     <form id="proj-form">
@@ -1893,6 +1966,7 @@ function openProjectModal(proj) {
           <label class="checkbox-row"><input type="checkbox" name="gi_require_approval" ${gi.require_approval !== false ? "checked" : ""}><span>同步任务强制等待人工确认（AWAITING_GO）</span></label>
           <label class="checkbox-row"><input type="checkbox" name="gi_auto_close" ${gi.auto_close !== false ? "checked" : ""}><span>PR 合并后自动关闭关联 Issue（Closes #N）</span></label>
         </div>
+        <label class="checkbox-row"><input type="checkbox" name="gi_comment_on_issue" ${gi.comment_on_issue !== false ? "checked" : ""}><span>在 GitHub Issue 下自动回帖同步任务进展（不泄露局域网 IP 与本地路径）</span></label>
       </div>
       <div class="toolbar-group" style="justify-content:flex-end">
         <button type="button" class="btn" id="proj-cancel">取消</button>
@@ -1966,6 +2040,7 @@ function openProjectModal(proj) {
               poll_interval_sec: giPollInterval,
               require_approval: Boolean(form.gi_require_approval?.checked),
               auto_close: Boolean(form.gi_auto_close?.checked),
+              comment_on_issue: Boolean(form.gi_comment_on_issue?.checked),
             },
           };
           if (isEdit) {

@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from .feishu import IncomingMessage
-from .github_issues import IssueSyncRunner
+from .github_issues import IssueResyncConflictError, IssueResyncRejectedError, IssueSyncRunner
 from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
 from .workflows import save_workflow, delete_workflow
 from .scheduler import ScheduleRunner, validate_cron
@@ -239,7 +239,7 @@ def _first_line(text: str | None, max_chars: int = 140) -> str | None:
     return None
 
 
-def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None):
+def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None, can_resync_issue=False):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
     d["tier_source"] = t.tier_source
@@ -332,6 +332,7 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     d["live_started_at"] = live_started_at
     d["needs_intervention"] = t.status in {"AWAITING_GO", "NEEDS_USER"}
     d["intervention_reason"] = _classify_intervention_reason(t)
+    d["can_resync_issue"] = bool(can_resync_issue)
     return d
 
 def _bot_dict(bot_id, v, has_binding=False):
@@ -344,7 +345,7 @@ def _workflow_dict(w):
 _BOARD_TASK_KEYS = (
     "id", "title", "display_title", "status", "paused_stage", "project_id",
     "created_at", "updated_at", "finished_at", "request_text", "pr_number",
-    "pr_url", "issue_number", "issue_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
+    "pr_url", "issue_number", "issue_url", "can_resync_issue", "has_plan_md", "latest_log_file", "last_question", "error_message",
     "rework_count", "tier", "tier_reason", "tier_source",
     "total_tokens", "non_cached_tokens", "token_summary",
     "current_stage", "current_step_label", "current_model", "current_cli", "current_effort",
@@ -394,6 +395,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     tok_map = orch.store.get_tasks_token_totals(all_ids) if hasattr(orch.store, "get_tasks_token_totals") else {}
     hints_map = orch.store.get_tasks_latest_runtime_hints(all_ids) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
     live_map = orch.registry.snapshot_activities() if hasattr(orch, "registry") and hasattr(orch.registry, "snapshot_activities") else {}
+    resyncable_ids, _ = orch.store.resyncable_issue_snapshot(project_id=project_id) if hasattr(orch.store, "resyncable_issue_snapshot") else (set(), {})
 
     def _project(task_obj) -> dict:
         full = _task_dict(
@@ -402,6 +404,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
             token_totals=tok_map.get(task_obj.id),
             runtime_hint=hints_map.get(task_obj.id),
             live_activity=live_map.get(task_obj.id),
+            can_resync_issue=(task_obj.id in resyncable_ids),
         )
         return {k: full.get(k) for k in _BOARD_TASK_KEYS}
 
@@ -806,6 +809,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 tok_map = orch.store.get_tasks_token_totals(t_ids) if hasattr(orch.store, "get_tasks_token_totals") else {}
                 hints_map = orch.store.get_tasks_latest_runtime_hints(t_ids) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
                 live_map = orch.registry.snapshot_activities() if hasattr(orch, "registry") and hasattr(orch.registry, "snapshot_activities") else {}
+                resyncable_ids, _ = orch.store.resyncable_issue_snapshot(project_id=qs.get("project_id", [None])[0]) if hasattr(orch.store, "resyncable_issue_snapshot") else (set(), {})
                 payload = [
                     _task_dict(
                         t,
@@ -813,6 +817,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         token_totals=tok_map.get(t.id),
                         runtime_hint=hints_map.get(t.id),
                         live_activity=live_map.get(t.id),
+                        can_resync_issue=(t.id in resyncable_ids),
                     )
                     for t in tasks
                 ]
@@ -837,7 +842,11 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 token_usage = orch.store.get_task_token_usage(t.id) if hasattr(orch.store, "get_task_token_usage") else {"totals": dict(_EMPTY_TOKEN_SUMMARY), "by_stage": [], "steps": [], "has_estimated": False}
                 hints = orch.store.get_tasks_latest_runtime_hints([t.id]) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
                 live_act = orch.registry.get_activity(t.id) if hasattr(orch, "registry") and hasattr(orch.registry, "get_activity") else None
-                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals"),runtime_hint=hints.get(t.id),live_activity=live_act),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
+                can_resync = False
+                if t.project_id and t.issue_number is not None and hasattr(orch.store, "resyncable_issue_snapshot"):
+                    resyncable_ids, _ = orch.store.resyncable_issue_snapshot(project_id=t.project_id)
+                    can_resync = t.id in resyncable_ids
+                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals"),runtime_hint=hints.get(t.id),live_activity=live_act,can_resync_issue=can_resync),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
             m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -920,6 +929,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/projects":
                 result = []
                 synced_counts = orch.store.count_synced_issues_by_project() if hasattr(orch.store, "count_synced_issues_by_project") else {}
+                _, resyncable_counts = orch.store.resyncable_issue_snapshot() if hasattr(orch.store, "resyncable_issue_snapshot") else (set(), {})
                 sync_statuses = issue_syncer.snapshot_status() if issue_syncer else {}
                 for p in orch.cfg.projects.values():
                     mirror = cfg.repos_dir / p.id
@@ -929,7 +939,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -1010,18 +1020,58 @@ def make_handler(orch, scheduler, issue_syncer=None):
                     return self._send(200, {"id": pid, "passed": report.passed, "summary": report.summary, "output": report.output[-12000:]})
                 except Exception as exc:
                     return self._send(400, {"error": str(exc)})
+            m = re.fullmatch(r"/api/tasks/([^/]+)/resync-issue", path)
+            if m:
+                if not _SAFE.fullmatch(m.group(1)):
+                    return self._send(400, {"error": "invalid task id"})
+                t = orch.store.get_task(m.group(1))
+                if not t:
+                    return self._send(404, {"error": "not found"})
+                if not t.project_id or t.issue_number is None:
+                    return self._send(400, {"error": "该任务未关联 GitHub Issue"})
+                try:
+                    return self._send(200, issue_syncer.resync_issue(t.project_id, int(t.issue_number), async_plan=True))
+                except IssueResyncConflictError as exc:
+                    return self._send(409, {"error": str(exc)})
+                except KeyError:
+                    return self._send(404, {"error": "project not found"})
+                except (IssueResyncRejectedError, ValueError) as exc:
+                    return self._send(400, {"error": str(exc)})
+                except Exception as exc:
+                    return self._send(400, {"error": str(exc)})
+            m = re.fullmatch(r"/api/projects/([^/]+)/issues/([^/]+)/resync", path)
+            if m:
+                pid, raw_num = m.group(1), m.group(2)
+                if pid not in orch.cfg.projects:
+                    return self._send(404, {"error": "project not found"})
+                try:
+                    issue_num = int(raw_num)
+                except ValueError:
+                    return self._send(400, {"error": "invalid issue number"})
+                if issue_num <= 0:
+                    return self._send(400, {"error": "invalid issue number"})
+                try:
+                    return self._send(200, issue_syncer.resync_issue(pid, issue_num, async_plan=True))
+                except IssueResyncConflictError as exc:
+                    return self._send(409, {"error": str(exc)})
+                except (IssueResyncRejectedError, ValueError) as exc:
+                    return self._send(400, {"error": str(exc)})
+                except Exception as exc:
+                    return self._send(400, {"error": str(exc)})
             m = re.fullmatch(r"/api/projects/([^/]+)/sync-issues", path)
             if m:
                 pid = m.group(1)
                 if pid not in orch.cfg.projects:
                     return self._send(404, {"error": "project not found"})
+                resync_terminated = bool(body.get("resync_terminated", False))
                 try:
-                    return self._send(200, issue_syncer.sync_project(pid, async_plan=True))
+                    return self._send(200, issue_syncer.sync_project(pid, async_plan=True, resync_terminated=resync_terminated))
                 except Exception as exc:
                     return self._send(400, {"error": str(exc)})
             if path == "/api/issues/sync":
+                resync_terminated = bool(body.get("resync_terminated", False))
                 try:
-                    return self._send(200, issue_syncer.sync_all(async_plan=True))
+                    return self._send(200, issue_syncer.sync_all(async_plan=True, resync_terminated=resync_terminated))
                 except Exception as exc:
                     return self._send(400, {"error": str(exc)})
             m = re.fullmatch(r"/api/projects/([^/]+)/sync", path)

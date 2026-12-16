@@ -195,6 +195,7 @@ projects:
     #   poll_interval_sec: 300
     #   require_approval: true
     #   auto_close: true
+    #   comment_on_issue: true  # 任务关键生命周期自动向 GitHub Issue 回帖同步进展（仅在配置 web.public_url 时附深链，不泄露局域网 IP）
     deploy:
       type: none
       # Optional post-deploy live verification (supported on all deploy types):

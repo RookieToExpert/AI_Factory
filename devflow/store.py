@@ -14,6 +14,7 @@ from typing import Any, Iterator
 
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED"})
 ACTIVE_STATES = frozenset({"PLANNING", "DEVELOPING", "AUDITING", "RELEASING"})
+RESYNCABLE_TERMINAL_STATES = frozenset({"CANCELLED", "FAILED"})
 
 TIER_SOURCE_LABELS: dict[str, str] = {
     "manual_tag": "手动指定",
@@ -464,6 +465,74 @@ class TaskStore:
             ).fetchone()
             return row2 is not None
 
+    def get_issue_tasks(self, project_id: str, issue_number: int) -> list[Task]:
+        """Return all tasks associated with `(project_id, issue_number)`, newest first."""
+        num = int(issue_number)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND issue_number = ? "
+                "ORDER BY created_at DESC, id DESC",
+                (project_id, num),
+            ).fetchall()
+            return [Task(**dict(r)) for r in rows]
+
+    def can_resync_issue(self, project_id: str, issue_number: int) -> bool:
+        """Return True iff `(project_id, issue_number)` has no active/paused/DONE tasks and was previously synced."""
+        num = int(issue_number)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status FROM tasks WHERE project_id = ? AND issue_number = ?",
+                (project_id, num),
+            ).fetchall()
+            if rows:
+                return all(str(r["status"]) in RESYNCABLE_TERMINAL_STATES for r in rows)
+            synced = conn.execute(
+                "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                (project_id, num),
+            ).fetchone()
+            return synced is not None
+
+    def resyncable_issue_snapshot(self, project_id: str | None = None) -> tuple[set[str], dict[str, int]]:
+        """Batch-compute resyncable latest task IDs and per-project resyncable issue counts in one SQL query.
+
+        Returns `(resyncable_task_ids, resyncable_counts_by_project)`.
+        Only the latest task of an issue whose tasks are ALL in `CANCELLED`/`FAILED` is marked resyncable.
+        """
+        with self._lock, self._connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    "SELECT id, project_id, issue_number, status FROM tasks "
+                    "WHERE project_id = ? AND issue_number IS NOT NULL "
+                    "ORDER BY created_at DESC, id DESC",
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, project_id, issue_number, status FROM tasks "
+                    "WHERE project_id IS NOT NULL AND issue_number IS NOT NULL "
+                    "ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+        latest_by_issue: dict[tuple[str, int], str] = {}
+        blocked_issues: set[tuple[str, int]] = set()
+        for row in rows:
+            pid = str(row["project_id"])
+            num = int(row["issue_number"])
+            key = (pid, num)
+            if key not in latest_by_issue:
+                latest_by_issue[key] = str(row["id"])
+            if str(row["status"]) not in RESYNCABLE_TERMINAL_STATES:
+                blocked_issues.add(key)
+
+        resyncable_task_ids: set[str] = set()
+        resyncable_counts: dict[str, int] = {}
+        for key, latest_task_id in latest_by_issue.items():
+            if key in blocked_issues:
+                continue
+            resyncable_task_ids.add(latest_task_id)
+            pid = key[0]
+            resyncable_counts[pid] = resyncable_counts.get(pid, 0) + 1
+        return resyncable_task_ids, resyncable_counts
+
     def create_issue_task(
         self,
         *,
@@ -477,36 +546,49 @@ class TaskStore:
         issue_url: str | None,
         issue_title: str | None = None,
         title: str | None = None,
+        allow_resync: bool = False,
     ) -> Task | None:
-        """Atomically claim (project_id, issue_number) and insert both tasks and synced_issues rows.
+        """Atomically claim (project_id, issue_number) and insert/update both tasks and synced_issues rows.
 
-        Returns the created Task, or None if this issue was already claimed/synced.
+        When `allow_resync=False` (default for background polling), returns None if this issue was ever synced.
+        When `allow_resync=True` (explicit user resync), succeeds if all existing tasks for this issue are in
+        `CANCELLED`/`FAILED` (no active, paused, awaiting, or `DONE` tasks), creating a new task while preserving
+        prior task records and events.
         """
         num = int(issue_number)
         now = _utc_now()
         clean_title = (str(title or "").strip()[:80]) or None
         clean_issue_title = str(issue_title or title or "").strip()[:200] or None
         with self._lock, self._connect() as conn:
-            exists_sync = conn.execute(
-                "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
-                (project_id, num),
-            ).fetchone()
-            if exists_sync is not None:
-                return None
-            exists_task = conn.execute(
-                "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1",
-                (project_id, num),
-            ).fetchone()
-            if exists_task is not None:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO synced_issues(project_id, issue_number, issue_url, issue_title, task_id, synced_at)
-                    SELECT project_id, issue_number, COALESCE(issue_url, ?), ?, id, ?
-                    FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1
-                    """,
-                    (issue_url, clean_issue_title, now, project_id, num),
-                )
-                return None
+            if not allow_resync:
+                exists_sync = conn.execute(
+                    "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                    (project_id, num),
+                ).fetchone()
+                if exists_sync is not None:
+                    return None
+                exists_task = conn.execute(
+                    "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                    (project_id, num),
+                ).fetchone()
+                if exists_task is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO synced_issues(project_id, issue_number, issue_url, issue_title, task_id, synced_at)
+                        SELECT project_id, issue_number, COALESCE(issue_url, ?), ?, id, ?
+                        FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1
+                        """,
+                        (issue_url, clean_issue_title, now, project_id, num),
+                    )
+                    return None
+            else:
+                blocking = conn.execute(
+                    "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? "
+                    "AND status NOT IN ('CANCELLED', 'FAILED') LIMIT 1",
+                    (project_id, num),
+                ).fetchone()
+                if blocking is not None:
+                    return None
             task_id = self._next_task_id_in_conn(conn)
             conn.execute(
                 """
@@ -536,6 +618,11 @@ class TaskStore:
                 INSERT INTO synced_issues (
                     project_id, issue_number, issue_url, issue_title, task_id, synced_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, issue_number) DO UPDATE SET
+                    issue_url = COALESCE(excluded.issue_url, synced_issues.issue_url),
+                    issue_title = COALESCE(excluded.issue_title, synced_issues.issue_title),
+                    task_id = excluded.task_id,
+                    synced_at = excluded.synced_at
                 """,
                 (project_id, num, issue_url, clean_issue_title, task_id, now),
             )

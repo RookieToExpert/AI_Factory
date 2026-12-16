@@ -770,3 +770,143 @@ def test_web_github_issues_config_and_manual_sync(tmp_path: Path):
     finally:
         syncer.stop()
         handle.stop()
+
+
+def test_web_github_issues_resync_api_and_flags(tmp_path: Path):
+    from devflow.github_issues import IssueSyncRunner
+
+    cfg_path, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    issue_state = {
+        77: {
+            "number": 77,
+            "title": "[devflow] Resyncable bug",
+            "body": "Initial body",
+            "state": "OPEN",
+            "labels": [{"name": "devflow"}],
+            "author": {"login": "RookieToExpert"},
+            "url": "https://github.com/RookieToExpert/rayctl/issues/77",
+        }
+    }
+    syncer = IssueSyncRunner(
+        orch,
+        fetcher=lambda _c, _p: list(issue_state.values()),
+        issue_fetcher=lambda _c, _p, num: dict(issue_state[num]),
+    )
+    syncer._run_plan_safe = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0, issue_syncer=syncer)
+    base = handle.url
+    try:
+        # Enable github_issues with comment_on_issue=True
+        code, updated, _ = _http_json(
+            f"{base}/api/projects/rayctl",
+            method="PUT",
+            body={
+                "label": "rayctl",
+                "repository": "RookieToExpert/rayctl",
+                "default_branch": "main",
+                "aliases": ["rayctl"],
+                "test_commands": [["go", "test", "./..."]],
+                "deploy": {"type": "none"},
+                "github_issues": {
+                    "enabled": True,
+                    "labels": ["devflow"],
+                    "title_prefix": "[devflow]",
+                    "comment_on_issue": True,
+                },
+            },
+        )
+        assert code == 200
+        assert updated["github_issues"]["comment_on_issue"] is True
+
+        # Initial sync creates t1 (PLANNING)
+        code, sync1, _ = _http_json(f"{base}/api/projects/rayctl/sync-issues", method="POST", body={})
+        assert code == 200 and sync1["created"] == 1
+        t1_id = sync1["created_tasks"][0]["task_id"]
+
+        # While active: can_resync_issue=False, resyncable_issue_count=0, resync APIs return 409
+        code, detail1, _ = _http_json(f"{base}/api/tasks/{t1_id}")
+        assert code == 200 and detail1["can_resync_issue"] is False
+        code, projects, _ = _http_json(f"{base}/api/projects")
+        assert code == 200
+        ray = next(p for p in projects if p["id"] == "rayctl")
+        assert ray["resyncable_issue_count"] == 0
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t1_id}/resync-issue", method="POST", body={})
+        assert code == 409
+        code, _, _ = _http_json(f"{base}/api/projects/rayctl/issues/77/resync", method="POST", body={})
+        assert code == 409
+
+        # Non-issue task returns 400
+        non_issue = store.create_task(
+            chat_id="oc_test",
+            root_message_id="web-plain-1",
+            thread_id="web-plain-1",
+            project_id="rayctl",
+            request_text="manual task",
+            preset=None,
+        )
+        code, _, _ = _http_json(f"{base}/api/tasks/{non_issue.id}/resync-issue", method="POST", body={})
+        assert code == 400
+
+        # Cancel t1 -> can_resync_issue=True across /api/board, /api/tasks, /api/tasks/<id> and /api/projects count=1
+        orch.cancel_task(t1_id, reason="cancel test")
+        code, board, _ = _http_json(f"{base}/api/board")
+        assert code == 200
+        b_t1 = next(x for x in board["recent_terminal"] if x["id"] == t1_id)
+        assert b_t1["can_resync_issue"] is True
+
+        code, tlist, _ = _http_json(f"{base}/api/tasks?scope=terminal&paged=1")
+        assert code == 200
+        l_t1 = next(x for x in tlist["items"] if x["id"] == t1_id)
+        assert l_t1["can_resync_issue"] is True
+
+        code, detail1_after, _ = _http_json(f"{base}/api/tasks/{t1_id}")
+        assert code == 200 and detail1_after["can_resync_issue"] is True
+
+        code, projects2, _ = _http_json(f"{base}/api/projects")
+        ray2 = next(p for p in projects2 if p["id"] == "rayctl")
+        assert ray2["resyncable_issue_count"] == 1
+
+        # Closed issue returns 400
+        issue_state[77]["state"] = "CLOSED"
+        code, _, _ = _http_json(f"{base}/api/tasks/{t1_id}/resync-issue", method="POST", body={})
+        assert code == 400
+
+        # Reopen and resync via /api/tasks/<id>/resync-issue -> 200 and new task t2
+        issue_state[77]["state"] = "OPEN"
+        issue_state[77]["title"] = "[devflow] Resyncable bug v2"
+        code, resynced, _ = _http_json(f"{base}/api/tasks/{t1_id}/resync-issue", method="POST", body={})
+        assert code == 200
+        t2_id = resynced["task_id"]
+        assert t2_id != t1_id
+        assert resynced["issue_number"] == 77
+
+        # Fail t2 -> t1 must remain can_resync_issue=False while latest t2 is True
+        orch.fail_task(t2_id, reason="failed test")
+        code, d1, _ = _http_json(f"{base}/api/tasks/{t1_id}")
+        code2, d2, _ = _http_json(f"{base}/api/tasks/{t2_id}")
+        assert code == 200 and d1["can_resync_issue"] is False
+        assert code2 == 200 and d2["can_resync_issue"] is True
+
+        # Batch resync via /api/projects/<pid>/sync-issues with resync_terminated=True
+        code, batch, _ = _http_json(
+            f"{base}/api/projects/rayctl/sync-issues",
+            method="POST",
+            body={"resync_terminated": True},
+        )
+        assert code == 200
+        assert batch["created"] == 1
+        assert batch["resynced"] == 1
+        t3_id = batch["created_tasks"][0]["task_id"]
+        assert t3_id not in {t1_id, t2_id}
+
+        # Mark t3 DONE -> resync returns 409
+        store.update_task(t3_id, status="DONE")
+        code, _, _ = _http_json(f"{base}/api/projects/rayctl/issues/77/resync", method="POST", body={})
+        assert code == 409
+    finally:
+        syncer.stop()
+        handle.stop()
