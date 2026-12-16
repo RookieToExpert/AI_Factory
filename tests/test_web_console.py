@@ -510,3 +510,158 @@ def test_web_csrf_origin_content_type_and_host_protection(tmp_path: Path):
             assert status == 200, f"expected 200 for Host={good_host}, got {status}"
     finally:
         handle.stop()
+
+
+def test_history_query_filters_sorting_worktree_cleanup_and_live_telemetry(tmp_path: Path):
+    from datetime import timedelta, timezone
+    import time
+    from urllib.parse import quote
+
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=False)
+    store = TaskStore(cfg.db_path)
+    registry = ProcessRegistry()
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=registry)
+
+    now = datetime.now(timezone.utc)
+    ts_old = (now - timedelta(days=45)).strftime("%Y-%m-%dT10:00:00Z")
+    ts_mid = (now - timedelta(days=5)).strftime("%Y-%m-%dT10:00:00Z")
+    ts_new = (now - timedelta(hours=3)).strftime("%Y-%m-%dT10:00:00Z")
+
+    # Seed 6 terminal tasks (to verify recent_terminal <= 5) + 2 attention + 1 running
+    term_ids = []
+    for idx, (status, title, fin_ts) in enumerate([
+        ("DONE", "历史归档旧任务", ts_old),
+        ("FAILED", "修复鉴权超时异常", ts_mid),
+        ("CANCELLED", "取消实验性分支", ts_mid),
+        ("DONE", "优化构建缓存策略", ts_new),
+        ("DONE", "新增定时巡检告警", ts_new),
+        ("DONE", "重构任务历史检索页", ts_new),
+    ]):
+        t = store.create_task(
+            chat_id="c", root_message_id=f"hist-m-{idx}", thread_id=None,
+            project_id="rayctl", request_text=f"raw request {idx}", preset=None,
+        )
+        store.update_task(t.id, status=status, title=title, finished_at=fin_ts, pr_number=100 + idx, pr_url=f"https://github.com/x/y/pull/{100 + idx}")
+        term_ids.append(t.id)
+
+    # Create a worktree directory for the oldest terminal task and verify cleanup preserves finished_at
+    wt_dir = cfg.worktrees_dir / term_ids[0]
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    store.update_task(term_ids[0], worktree_path=str(wt_dir), touch_updated_at=False)
+    before_cleanup = store.get_task(term_ids[0])
+    assert before_cleanup is not None
+
+    t_await = store.create_task(
+        chat_id="c", root_message_id="att-go", thread_id=None,
+        project_id="rayctl", request_text="rayctl: 新增缓存开关", preset=None,
+    )
+    store.update_task(t_await.id, status="AWAITING_GO", title="新增缓存开关")
+
+    t_need = store.create_task(
+        chat_id="c", root_message_id="att-need", thread_id=None,
+        project_id="rayctl", request_text="rayctl: 解决冲突", preset=None,
+    )
+    store.update_task(
+        t_need.id,
+        status="NEEDS_USER",
+        paused_stage="DEVELOPING",
+        title="解决主干合并冲突",
+        last_question="合并队列自动 rebase 冲突，请确认",
+    )
+
+    t_run = store.create_task(
+        chat_id="c", root_message_id="run-live", thread_id=None,
+        project_id="rayctl", request_text="rayctl: 实现实时遥测", preset=None,
+    )
+    store.update_task(t_run.id, status="DEVELOPING", title="实现实时遥测看板")
+    store.record_token_usage(
+        task_id=t_run.id, project_id="rayctl", stage="plan", step_label="plan",
+        cli="agy", model="claude-opus-5-5-high", effort="high",
+        uncached_input_tokens=1000, cached_input_tokens=2000, output_tokens=500,
+        duration_sec=12.0, log_file="100000-plan-agy.live.log",
+    )
+    registry.set_activity(
+        t_run.id,
+        stage="dev",
+        step_label="dev-r1",
+        cli="codex",
+        model="gpt-6.2-astra",
+        effort="high",
+        activity="调用工具 read_file",
+    )
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+
+        # 1. Cleanup terminal worktrees must NOT alter historical finished_at or updated_at
+        code, cleaned, _ = _http_json(f"{base}/api/system/cleanup-worktrees", method="POST", body={})
+        assert code == 200 and term_ids[0] in cleaned["cleaned_task_ids"]
+        after_cleanup = store.get_task(term_ids[0])
+        assert after_cleanup is not None
+        assert after_cleanup.finished_at == before_cleanup.finished_at == ts_old
+        assert after_cleanup.updated_at == before_cleanup.updated_at
+
+        # 2. /api/board returns 4-section data, live telemetry, intervention reasons, recent_terminal <= 5, and stable version
+        code, board1, _ = _http_json(f"{base}/api/board")
+        assert code == 200
+        assert board1["attention_tasks"] == 2
+        assert board1["active_tasks"] == 1
+        assert board1["terminal_total"] == 6
+        assert len(board1["recent_terminal"]) == 5
+        assert board1["recent_terminal"][-1]["id"] != term_ids[0]  # oldest excluded from top 5
+
+        active_by_id = {item["id"]: item for item in board1["active_items"]}
+        assert active_by_id[t_await.id]["needs_intervention"] is True
+        assert active_by_id[t_await.id]["intervention_reason"] == "待确认方案"
+        assert active_by_id[t_need.id]["needs_intervention"] is True
+        assert active_by_id[t_need.id]["intervention_reason"] == "合并冲突待处理"
+
+        run_item = active_by_id[t_run.id]
+        assert run_item["display_title"] == "实现实时遥测看板"
+        assert run_item["current_stage"] == "dev"
+        assert run_item["current_step_label"] == "dev-r1"
+        assert run_item["current_model"] == "gpt-6.2-astra"
+        assert run_item["current_activity"] == "调用工具 read_file"
+        assert run_item["live_started_at"] is not None
+        assert run_item["base_elapsed_sec"] == 12.0
+        assert run_item["elapsed_sec"] >= 12.0
+        assert run_item["total_tokens"] == 3500
+
+        # Wait briefly so elapsed_sec ticks forward; ?since= must STILL return unchanged=True!
+        time.sleep(0.15)
+        code, unchanged, _ = _http_json(f"{base}/api/board?since={board1['version']}")
+        assert code == 200 and unchanged["unchanged"] is True and unchanged["version"] == board1["version"]
+
+        # Updating live activity label immediately invalidates version
+        registry.update_activity(t_run.id, "执行命令 pytest")
+        code, board2, _ = _http_json(f"{base}/api/board?since={board1['version']}")
+        assert code == 200 and board2["unchanged"] is False and board2["version"] != board1["version"]
+        assert next(x for x in board2["active_items"] if x["id"] == t_run.id)["current_activity"] == "执行命令 pytest"
+
+        # 3. /api/tasks search by task title AND by task ID
+        code, by_title, _ = _http_json(f"{base}/api/tasks?scope=terminal&paged=1&q={quote('鉴权超时')}")
+        assert code == 200 and by_title["total"] == 1 and by_title["items"][0]["id"] == term_ids[1]
+
+        code, by_id, _ = _http_json(f"{base}/api/tasks?scope=terminal&paged=1&q={quote(term_ids[5])}")
+        assert code == 200 and by_id["total"] == 1 and by_id["items"][0]["id"] == term_ids[5]
+
+        # 4. /api/tasks time range filter (days & date_from/date_to) and finished_at sorting asc/desc
+        code, recent_7d, _ = _http_json(f"{base}/api/tasks?scope=terminal&paged=1&days=7&sort=finished_at&order=asc")
+        assert code == 200 and recent_7d["total"] == 5
+        assert term_ids[0] not in {x["id"] for x in recent_7d["items"]}
+        # Ascending by finished_at puts ts_mid before ts_new
+        assert recent_7d["items"][0]["finished_at"] <= recent_7d["items"][-1]["finished_at"]
+
+        old_day = ts_old[:10]
+        code, only_old, _ = _http_json(
+            f"{base}/api/tasks?scope=terminal&paged=1&date_from={old_day}&date_to={old_day}&sort=finished_at&order=desc"
+        )
+        assert code == 200 and only_old["total"] == 1 and only_old["items"][0]["id"] == term_ids[0]
+
+        # 5. Invalid query parameters return HTTP 400
+        for bad_qs in ("days=0", "days=abc", "date_from=2026-99-99", "date_to=bad", "sort=evil", "order=sideways"):
+            code, _, _ = _http_json(f"{base}/api/tasks?{bad_qs}")
+            assert code == 400, f"expected 400 for {bad_qs}, got {code}"
+    finally:
+        handle.stop()

@@ -1,15 +1,18 @@
 const state = {
   tab: localStorage.getItem("devflow-tab") || "tasks",
-  viewMode: localStorage.getItem("devflow-view") === "list" ? "list" : "kanban",
   theme: localStorage.getItem("devflow-theme") || document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"),
   projectFilter: "",
-  statusFilter: "all",
-  taskSearch: "",
-  listPage: 1,
-  listPageSize: 20,
-  kanbanTerminalLimit: 5,
-  kanbanTerminalCollapsed: localStorage.getItem("devflow-kanban-terminal-collapsed") === "1",
   taskRequest: 0,
+  historyProject: "",
+  historyStatus: "terminal",
+  historyDays: "",
+  historyDateFrom: "",
+  historyDateTo: "",
+  historyQuery: "",
+  historyOrder: "desc",
+  historyPage: 1,
+  historyPageSize: 20,
+  historyRequest: 0,
   memSub: "global",
   memKey: "",
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
@@ -25,6 +28,7 @@ const state = {
   agentsMdRaw: false,
   boardVersion: "",
   boardTimer: null,
+  liveTickTimer: null,
   boardInFlight: false,
   boardSeq: 0,
   boardScopeKey: "",
@@ -42,6 +46,8 @@ const state = {
 };
 
 const ICONS = {
+  workbench: '<rect x="3" y="4" width="18" height="5" rx="1"/><rect x="3" y="12" width="8" height="8" rx="1"/><rect x="13" y="12" width="8" height="8" rx="1"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
   kanban: '<path d="M3 4h5v16H3zm10 0h5v10h-5zm10 0h-5v16h5z"/>',
   folder: '<path d="M3 6h7l2 2h9v12H3z"/>',
   bot: '<rect x="4" y="6" width="16" height="13" rx="2"/><path d="M8 3v3m8-3v3M8 11h.01M16 11h.01M9 15h6"/>',
@@ -52,6 +58,10 @@ const ICONS = {
   refresh: '<path d="M20 11a8 8 0 0 0-14-4L4 9m0-4v4h4M4 13a8 8 0 0 0 14 4l2-2m0 4v-4h-4"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  terminal: '<path d="m4 17 6-5-6-5M12 19h8"/>',
+  arrowRight: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  sortAsc: '<path d="M12 19V5m-5 5 5-5 5 5"/>',
+  sortDesc: '<path d="M12 5v14m-5-5 5 5 5-5"/>',
 };
 function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`; }
 const STATUS_META = {
@@ -68,12 +78,17 @@ function parseHash(value = window.location.hash) {
   return { tab: parts[0] || "tasks" };
 }
 function setHash(route) { window.location.hash = `/${String(route).replace(/^\//, "")}`; }
-function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query } = {}) {
+function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query, days, dateFrom, dateTo, sort, order } = {}) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset), paged: String(paged) });
   if (scope) params.set("scope", scope);
   if (status || statuses) params.set("status", status || statuses);
   if (projectId) params.set("project_id", projectId);
   if (q || query) params.set("q", q || query);
+  if (days) params.set("days", String(days));
+  if (dateFrom) params.set("date_from", dateFrom);
+  if (dateTo) params.set("date_to", dateTo);
+  if (sort) params.set("sort", sort);
+  if (order) params.set("order", order);
   return `/api/tasks?${params}`;
 }
 const initialHash = parseHash();
@@ -88,7 +103,8 @@ if (!state.drawerTaskId && queryTaskId && /^[A-Za-z0-9_.-]+$/.test(queryTaskId))
 }
 
 const TAB_TITLES = {
-  tasks: "任务看板",
+  tasks: "工作台",
+  history: "任务历史",
   projects: "项目中心",
   bots: "Bot 中心",
   workflows: "工作流编排",
@@ -240,6 +256,30 @@ function fmtTime(iso) {
   } catch {
     return iso;
   }
+}
+
+function fmtDuration(sec) {
+  if (sec === null || sec === undefined || sec === "") return "—";
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  const total = Math.round(n);
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const remSec = total % 60;
+  if (mins < 60) return `${mins}m ${String(remSec).padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}h ${String(remMin).padStart(2, "0")}m`;
+}
+
+function taskDisplayTitle(t) {
+  if (!t) return "";
+  const candidates = [t.display_title, t.title, t.plan?.title, t.request_text, t.id];
+  for (const c of candidates) {
+    const text = String(c || "").trim();
+    if (text) return text;
+  }
+  return "";
 }
 
 const STAGE_LABELS = {
@@ -447,6 +487,7 @@ async function render() {
   renderLoadingTimer = setTimeout(() => { if (!content.firstChild) content.innerHTML = '<div class="card skeleton" aria-label="加载中"></div>'; }, 200);
   try {
     if (state.tab === "tasks") await renderTasks(content);
+    else if (state.tab === "history") await renderHistory(content);
     else if (state.tab === "projects") await renderProjects(content);
     else if (state.tab === "bots") await renderBots(content);
     else if (state.tab === "workflows") await renderWorkflows(content);
@@ -457,8 +498,37 @@ async function render() {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
   } finally {
     clearTimeout(renderLoadingTimer);
-    if (state.tab === "tasks") scheduleBoardPoll(); else stopBoardPoll();
+    if (state.tab === "tasks") scheduleBoardPoll();
+    else { stopBoardPoll(); stopLiveTicker(); }
   }
+}
+
+function stopLiveTicker() {
+  if (state.liveTickTimer) { clearInterval(state.liveTickTimer); state.liveTickTimer = null; }
+}
+
+function syncLiveTicker() {
+  stopLiveTicker();
+  if (state.tab !== "tasks") return;
+  const liveNodes = $$("[data-live-started]").filter((el) => el.dataset && el.dataset.liveStarted);
+  if (!liveNodes.length) return;
+  const tick = () => {
+    const now = Date.now();
+    const nodes = $$("[data-live-started]");
+    let activeCount = 0;
+    nodes.forEach((el) => {
+      const startedIso = el.dataset?.liveStarted;
+      if (!startedIso) return;
+      const startedMs = Date.parse(startedIso);
+      if (!Number.isFinite(startedMs)) return;
+      activeCount += 1;
+      const base = Number(el.dataset.baseElapsed || 0);
+      const sec = Math.max(0, base + (now - startedMs) / 1000);
+      el.textContent = fmtDuration(sec);
+    });
+    if (!activeCount) stopLiveTicker();
+  };
+  state.liveTickTimer = setInterval(tick, 1000);
 }
 
 function stopBoardPoll() {
@@ -485,8 +555,6 @@ async function refreshTasksBoard(silent = false) {
     if (!$("#tasks-body")) state.boardVersion = "";
     const data = await api(`/api/board?limit=120${scope}${state.boardVersion ? `&since=${encodeURIComponent(state.boardVersion)}` : ""}`);
     if (seq !== state.boardSeq || state.tab !== "tasks" || scopeKey !== (state.projectFilter || "*")) return;
-    // Keep the current board version so the next poll can replay a deferred update.
-    if ($("#load-terminal")?.disabled) return;
     if (!data.unchanged) {
       mountTasksShell($("#content"));
       await applyBoardSnapshot(data);
@@ -566,7 +634,19 @@ function openWorkflowModal() {
   });
 }
 
-/* ==================== TAB 1: TASKS ==================== */
+/* ==================== TAB 1: WORKBENCH (TASKS) ==================== */
+function navigateToHistory({ status = "terminal", projectId = state.projectFilter } = {}) {
+  stopBoardPoll();
+  stopLiveTicker();
+  state.tab = "history";
+  state.historyStatus = status;
+  state.historyProject = projectId || "";
+  state.historyPage = 1;
+  localStorage.setItem("devflow-tab", "history");
+  setHash("history");
+  render();
+}
+
 async function renderTasks(container) {
   const scopeKey = state.projectFilter || "*";
   const board = await api(`/api/board?limit=120${state.projectFilter ? `&project_id=${encodeURIComponent(state.projectFilter)}` : ""}`);
@@ -586,16 +666,38 @@ async function renderTasks(container) {
 
 function boardStatsHtml(data) {
   const counts = data.counts || {};
-  return `<div class="stats-row">
-    <div class="stat-card"><div class="stat-label">运行中任务</div><div class="stat-value">${data.active_tasks || 0}</div></div>
-    <div class="stat-card"><div class="stat-label">待确认 / 待介入</div><div class="stat-value">${(counts.AWAITING_GO || 0) + (counts.NEEDS_USER || 0)}</div></div>
-    <button class="stat-card stat-card-action" id="stat-done"><div class="stat-label">已完成</div><div class="stat-value">${counts.DONE || 0}</div></button>
-    <div class="stat-card"><div class="stat-label">托管项目</div><div class="stat-value">${data.project_count || 0}</div></div>
-    <div class="stat-card"><div class="stat-label">定时任务</div><div class="stat-value">${data.schedule_count || 0}</div></div>
+  const activeCount = Number(data.active_tasks || 0);
+  const awaitingGo = Number(counts.AWAITING_GO || 0);
+  const needsUser = Number(counts.NEEDS_USER || 0);
+  const attention = Number(data.attention_tasks ?? (awaitingGo + needsUser));
+  const doneCount = Number(counts.DONE || 0);
+  const failedCount = Number(counts.FAILED || 0);
+  const cancelledCount = Number(counts.CANCELLED || 0);
+  return `<div class="overview-strip" aria-label="工作台概览">
+    <div class="ov-card" data-tone="${activeCount > 0 ? "run" : "idle"}">
+      <div class="ov-card-head"><span class="stat-label">运行中任务</span><span class="wb-dot" data-tone="${activeCount > 0 ? "run" : "idle"}"></span></div>
+      <div class="ov-value">${activeCount}</div>
+      <div class="ov-sub">规划 ${counts.PLANNING || 0} · 开发 ${counts.DEVELOPING || 0} · 审计 ${counts.AUDITING || 0} · 发布 ${counts.RELEASING || 0}</div>
+    </div>
+    <div class="ov-card" data-tone="${attention > 0 ? "signal" : "idle"}">
+      <div class="ov-card-head"><span class="stat-label">待人工处理</span><span class="wb-dot" data-tone="${attention > 0 ? "signal" : "idle"}"></span></div>
+      <div class="ov-value">${attention}</div>
+      <div class="ov-sub">待确认方案 ${awaitingGo} · 阻塞待介入 ${needsUser}</div>
+    </div>
+    <button type="button" class="ov-card stat-card-action" id="stat-done" data-tone="ok">
+      <div class="ov-card-head"><span class="stat-label">累计完成</span><span class="badge" data-tone="ok">历史</span></div>
+      <div class="ov-value">${doneCount}</div>
+      <div class="ov-sub">失败 ${failedCount} · 已取消 ${cancelledCount}</div>
+    </button>
+    <div class="ov-card">
+      <div class="ov-card-head"><span class="stat-label">托管项目</span></div>
+      <div class="ov-value">${data.project_count || 0}</div>
+      <div class="ov-sub">定时任务 ${data.schedule_count || 0}</div>
+    </div>
   </div>`;
 }
 
-function boardTasksHtml(tasks, total, terminalPayload) {
+function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
   const tierSrcMap = {
     manual_tag: "手动指定",
     manual_preset: "预设指定",
@@ -619,6 +721,12 @@ function boardTasksHtml(tasks, total, terminalPayload) {
     if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
     return String(Math.round(n));
   };
+  const fmtDur = (sec) => (typeof fmtDuration === "function" ? fmtDuration(sec) : (sec == null ? "—" : `${Math.round(Number(sec))}s`));
+  const stgLabel = (s) => {
+    if (!s) return "待开始";
+    return typeof stageLabel === "function" ? stageLabel(s) : String(s);
+  };
+  const titleOf = (t) => (typeof taskDisplayTitle === "function" ? taskDisplayTitle(t) : String(t?.display_title || t?.title || t?.request_text || t?.id || ""));
   const tokTitle = (t) => {
     const s = (t && t.token_summary) || {};
     const tot = Number(t?.total_tokens ?? s.total_tokens ?? 0);
@@ -629,63 +737,151 @@ function boardTasksHtml(tasks, total, terminalPayload) {
     const hit = (Number(s.cache_hit_rate || 0) * 100).toFixed(1);
     return `总 Tokens（含缓存）：${fmtTok(tot)} · 非缓存：${fmtTok(nc)} · 缓存读取：${fmtTok(cached)}（${hit}%） · 输出：${fmtTok(out)}${s.has_estimated ? " · 含历史估算" : ""}`;
   };
-  const terminalTasks = terminalPayload.items;
-  let bodyHtml = "";
-  if (state.viewMode === "kanban") {
-    const columns = [
-      { title: "规划中", statuses: ["PLANNING"] },
-      { title: "待确认 Plan", statuses: ["AWAITING_GO"] },
-      { title: "执行中", statuses: ["DEVELOPING", "AUDITING", "RELEASING"] },
-      { title: "待人工介入", statuses: ["NEEDS_USER"] },
-      { title: "已结束", statuses: ["DONE", "FAILED", "CANCELLED"] },
-    ];
-    const toggleAction = state.kanbanTerminalCollapsed ? "展开" : "折叠";
-    bodyHtml = `<div class="kanban${state.kanbanTerminalCollapsed ? " is-terminal-collapsed" : ""}">${columns.map((col, index) => {
-      const isTerminal = index === columns.length - 1;
-      const items = isTerminal ? terminalTasks : tasks.filter((t) => col.statuses.includes(t.status));
-      const count = isTerminal
-        ? (terminalPayload.total || 0)
-        : items.length;
-      return `<div class="column${isTerminal ? " terminal-column" : ""}">
-        <div class="column-header" data-tone="${isTerminal ? "idle" : index === 2 ? "run" : "signal"}"><span class="column-title">${esc(col.title)}</span><span class="column-header-actions"><span class="badge">${count}</span>${isTerminal ? `<button class="btn btn-sm btn-ghost" id="toggle-terminal" aria-controls="terminal-body" title="${toggleAction}已结束列" aria-label="${toggleAction}已结束列" aria-expanded="${!state.kanbanTerminalCollapsed}">${toggleAction}</button>` : ""}</span></div>
-        ${isTerminal ? `<div id="terminal-body" class="terminal-body" aria-hidden="${state.kanbanTerminalCollapsed}"${state.kanbanTerminalCollapsed ? " inert" : ""}><div class="terminal-body-inner">` : ""}
-        <div class="column-list">${items.length ? items.map((t) => `<article class="task-card${isTerminal ? " is-terminal" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}"><div class="task-top"><span class="task-id">${esc(t.id)}${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</span>${statusBadge(t.status)}</div><div class="task-text">${esc(t.request_text)}</div><div class="task-foot"><span>${esc(t.project_id || "未识别")}</span><span class="tok-foot-right">${Number(t.total_tokens || 0) > 0 ? `<span class="tok-pill mono" title="${esc(tokTitle(t))}">${esc(fmtTok(t.total_tokens))} tok</span>` : ""}<span>${t.pr_number ? `PR #${t.pr_number}` : fmtTime(t.updated_at)}</span></span></div></article>`).join("") : `<div class="muted small" style="padding:12px 4px">暂无任务</div>`}</div>
-        ${isTerminal ? `<div class="column-footer"><span class="muted small">已展示 ${items.length} / 共 ${count} 条</span><span class="toolbar-group">${items.length < count && state.kanbanTerminalLimit < 200 ? `<button class="btn btn-sm" id="load-terminal">加载更多</button>` : ""}<button class="btn btn-sm" id="all-terminal">查看全部</button></span></div></div></div>` : ""}
-      </div>`;
-    }).join("")}</div>`;
-  } else {
-    bodyHtml = `
 
-      ${tasks.length ? `<table>
-        <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>需求摘要</th><th>Tokens</th><th>PR</th><th>更新时间</th></tr></thead>
-        <tbody>
-          ${tasks.map((t) => `
-            <tr class="clickable" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.id)}">
-              <td><strong>${esc(t.id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}</td>
-              <td>${statusBadge(t.status)}</td>
-              <td>${esc(t.project_id || "-")}</td>
-              <td>${esc(t.request_text.slice(0, 80))}</td>
-              <td>${Number(t.total_tokens || 0) > 0 ? `<span class="mono" title="${esc(tokTitle(t))}">${esc(fmtTok(t.total_tokens))}<span class="tok-sub">非缓存 ${esc(fmtTok(t.non_cached_tokens || 0))}</span></span>` : `<span class="muted">-</span>`}</td>
-              <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.pr_number}</a>` : "-"}</td>
-              <td class="muted small">${esc(fmtTime(t.updated_at))}</td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table>
-      <div class="pagination"><button class="btn btn-sm" id="page-prev" ${state.listPage <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.listPage} 页，共 ${Math.max(1, Math.ceil(total / state.listPageSize))} 页 · ${total} 条</span><button class="btn btn-sm" id="page-next" ${state.listPage >= Math.max(1, Math.ceil(total / state.listPageSize)) ? "disabled" : ""}>下一页</button></div>` : `<div class="card empty-state">暂无匹配任务</div>`}
-    `;
-  }
+  const items = Array.isArray(activeItems) ? activeItems : [];
+  const attentionItems = items.filter((t) => t.status === "AWAITING_GO" || t.status === "NEEDS_USER");
+  const runningItems = items.filter((t) => ["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(t.status));
+  const recentItems = (Array.isArray(recentTerminal) ? recentTerminal : []).slice(0, 5);
+  const totalTerm = Math.max(recentItems.length, Number(terminalTotal || 0));
 
-  return bodyHtml;
+  const renderAgentCard = (t, isAttention) => {
+    const title = titleOf(t);
+    const stageText = stgLabel(t.current_stage);
+    const stepHint = t.current_step_label && t.current_step_label !== t.current_stage ? `步骤：${t.current_step_label}` : "";
+    const modelText = t.current_model || "待分配";
+    const modelHint = [t.current_cli, t.current_model, t.current_effort].filter(Boolean).join(" / ");
+    const activityText = t.current_activity || (isAttention ? (t.last_question || "等待人工处理") : "等待执行更新");
+    const actTime = t.last_activity_at || t.updated_at;
+    const elapsedText = fmtDur(t.elapsed_sec);
+    const tokTotal = Number(t.total_tokens || 0);
+    const needFlag = Boolean(t.needs_intervention || isAttention);
+    const reasonText = t.intervention_reason || (t.status === "AWAITING_GO" ? "待确认方案" : (t.status === "NEEDS_USER" ? "需要人工介入" : ""));
+    return `<article class="agent-card${needFlag ? " is-attention" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(title)}">
+      <div class="agent-card-head">
+        <div class="agent-title-wrap">
+          <div class="agent-title">${esc(title)}</div>
+          <div class="agent-id-row">
+            <span class="mono">${esc(t.id)}</span>
+            ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
+            <span class="badge">${esc(t.project_id || "未识别")}</span>
+            ${t.rework_count ? `<span class="muted">返工 ${Number(t.rework_count)}</span>` : ""}
+          </div>
+        </div>
+        <div class="agent-badges">${statusBadge(t.status)}</div>
+      </div>
+      ${needFlag && reasonText ? `<div class="agent-reason" data-intervention-reason="${esc(reasonText)}">需人工介入 · ${esc(reasonText)}</div>` : ""}
+      <div class="agent-meta-grid">
+        <div class="agent-meta-item" title="${esc(stepHint)}">
+          <span class="agent-meta-label">阶段</span>
+          <span class="agent-meta-val">${esc(stageText)}</span>
+        </div>
+        <div class="agent-meta-item" title="${esc(modelHint)}">
+          <span class="agent-meta-label">模型</span>
+          <span class="agent-meta-val mono">${esc(modelText)}</span>
+        </div>
+      </div>
+      <div class="agent-activity">
+        <span class="agent-activity-text" title="${esc(activityText)}">${esc(activityText)}</span>
+        <span class="agent-activity-time mono">${esc(fmtTime(actTime))}</span>
+      </div>
+      <div class="agent-foot">
+        <div class="agent-metrics">
+          <span title="累计执行耗时">耗时 <strong class="mono" data-live-started="${esc(t.live_started_at || "")}" data-base-elapsed="${Number(t.base_elapsed_sec || 0)}">${esc(elapsedText)}</strong></span>
+          <span title="${esc(tokTitle(t))}">Tokens <strong class="mono">${tokTotal > 0 ? esc(fmtTok(tokTotal)) : "—"}</strong></span>
+          ${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono" onclick="event.stopPropagation()">PR #${Number(t.pr_number)}</a>` : ""}
+        </div>
+        <div class="agent-actions">
+          <button type="button" class="btn btn-sm" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
+          <button type="button" class="btn btn-sm" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
+        </div>
+      </div>
+    </article>`;
+  };
+
+  const renderRecentRow = (t) => {
+    const title = titleOf(t);
+    const tone = t.status === "DONE" ? "ok" : (t.status === "FAILED" ? "danger" : "idle");
+    const tokTotal = Number(t.total_tokens || 0);
+    const doneTime = t.finished_at || t.updated_at;
+    return `<div class="recent-row" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(title)}">
+      <div class="recent-main">
+        <span class="wb-dot" data-tone="${tone}" aria-hidden="true"></span>
+        <div class="recent-title-col">
+          <div class="recent-title">${esc(title)}</div>
+          <div class="recent-sub">
+            <span class="mono">${esc(t.id)}</span>
+            ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
+            <span>${esc(t.project_id || "未识别")}</span>
+            ${t.current_model ? `<span class="mono">${esc(t.current_model)}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="recent-meta">
+        ${statusBadge(t.status)}
+        <span class="mono small" title="累计耗时">${esc(fmtDur(t.elapsed_sec))}</span>
+        <span class="mono small" title="${esc(tokTitle(t))}">${tokTotal > 0 ? `${esc(fmtTok(tokTotal))} tok` : "—"}</span>
+        ${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono small" onclick="event.stopPropagation()">#${Number(t.pr_number)}</a>` : ""}
+        <span class="muted small mono">${esc(fmtTime(doneTime))}</span>
+        <span class="recent-actions">
+          <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
+        </span>
+      </div>
+    </div>`;
+  };
+
+  return `<div class="wb-sections">
+    <section class="wb-section" id="section-attention" aria-label="待你处理">
+      <div class="wb-section-head">
+        <div class="wb-section-title">
+          <span class="wb-dot" data-tone="${attentionItems.length ? "signal" : "idle"}"></span>
+          <span>待你处理</span>
+          <span class="badge" data-tone="${attentionItems.length ? "signal" : "idle"}">${attentionItems.length}</span>
+        </div>
+        <span class="muted small">方案待确认与执行阻塞优先置顶</span>
+      </div>
+      ${attentionItems.length ? `<div class="agent-grid">${attentionItems.map((t) => renderAgentCard(t, true)).join("")}</div>` : `<div class="section-empty"><span>当前无待处理任务</span><span class="muted small">所有方案审批与人工介入项已清零</span></div>`}
+    </section>
+
+    <section class="wb-section" id="section-running" aria-label="正在进行">
+      <div class="wb-section-head">
+        <div class="wb-section-title">
+          <span class="wb-dot" data-tone="${runningItems.length ? "run" : "idle"}"></span>
+          <span>正在进行</span>
+          <span class="badge" data-tone="${runningItems.length ? "run" : "idle"}">${runningItems.length}</span>
+        </div>
+        <span class="muted small">规划 · 开发 · 审计 · 发布实时运行态</span>
+      </div>
+      ${runningItems.length ? `<div class="agent-grid">${runningItems.map((t) => renderAgentCard(t, false)).join("")}</div>` : `<div class="section-empty"><span>当前无正在运行的 Agent 任务</span><span class="muted small">点击上方「+ 新建任务」发起研发流程</span></div>`}
+    </section>
+
+    <section class="wb-section" id="section-recent" aria-label="最近完成">
+      <div class="wb-section-head">
+        <div class="wb-section-title">
+          <span class="wb-dot" data-tone="ok"></span>
+          <span>最近完成</span>
+          <span class="badge">${recentItems.length} / ${totalTerm}</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-view-all-history">查看全部历史</button>
+      </div>
+      ${recentItems.length ? `<div class="recent-list">${recentItems.map(renderRecentRow).join("")}</div>` : `<div class="section-empty"><span>暂无最近完成的任务</span><span class="muted small">终态任务将自动归档至任务历史</span></div>`}
+    </section>
+  </div>`;
 }
 
 function bindTaskCards() {
+  $$(`[data-open-task]`).forEach((btn) => {
+    btn.onclick = (event) => {
+      event.stopPropagation();
+      openTaskDrawer(btn.dataset.openTask, btn.dataset.openSub || "plan");
+    };
+  });
   $$(`[data-task-id]`).forEach((el) => {
-    el.onclick = () => openTaskDrawer(el.dataset.taskId);
+    el.onclick = () => openTaskDrawer(el.dataset.taskId, "plan");
     el.onkeydown = (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
-      openTaskDrawer(el.dataset.taskId, state.drawerSub);
+      openTaskDrawer(el.dataset.taskId, "plan");
     };
   });
 }
@@ -702,105 +898,299 @@ function updateBoardProjectOptions(projects) {
 
 function mountTasksShell(container) {
   if ($("#tasks-body") && $("#tasks-toolbar")) return;
-  container.innerHTML = `<div id="tasks-stats"></div><div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto"></select></div><div class="toolbar-group"><button id="view-kanban" class="btn btn-sm">看板</button><button id="view-list" class="btn btn-sm">列表</button></div></div>${state.viewMode === "list" ? `<div class="list-toolbar"><div class="status-filters">${[["all","全部"],["active","进行中"],["terminal","已结束"],["done","已完成"],["failed","失败·取消"]].map(([value,label]) => `<button class="btn btn-sm ${state.statusFilter === value ? "btn-primary" : ""}" data-status-filter="${value}">${label}</button>`).join("")}</div><div class="search-group"><input id="task-search" value="${esc(state.taskSearch)}" placeholder="搜索任务 ID、需求或 PR 号"><button class="btn btn-sm" id="clear-task-search">清除</button></div></div>` : ""}<div id="tasks-body"></div>`;
-  $("#filter-project").onchange = (e) => { state.listPage = 1; state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
+  container.innerHTML = `<div id="tasks-toolbar" class="toolbar"><div class="toolbar-group"><button id="btn-new-task" class="btn btn-primary">+ 新建任务</button><select id="filter-project" style="width:auto" aria-label="按项目筛选"></select></div><div class="toolbar-group"><button id="btn-go-history" class="btn btn-sm">任务历史</button></div></div><div id="tasks-stats"></div><div id="tasks-body"></div>`;
+  $("#filter-project").onchange = (e) => { state.projectFilter = e.target.value; state.boardVersion = ""; state.boardScopeKey = e.target.value || "*"; render(); };
   $("#filter-project").onblur = () => updateBoardProjectOptions(state.projects || []);
-  $("#view-kanban").onclick = () => { state.viewMode = "kanban"; localStorage.setItem("devflow-view", "kanban"); render(); };
-  $("#view-list").onclick = () => { state.viewMode = "list"; localStorage.setItem("devflow-view", "list"); render(); };
   $("#btn-new-task").onclick = () => openNewTaskModal();
+  $("#btn-go-history").onclick = () => navigateToHistory({ status: "terminal", projectId: state.projectFilter });
 }
 
-async function applyBoardSnapshot(data, terminalLimit = state.kanbanTerminalLimit) {
+async function applyBoardSnapshot(data) {
   if (!data || data.unchanged) return;
   const request = ++state.taskRequest;
-  const projectId = state.projectFilter;
-  const fetchPage = (options) => api(buildTaskListUrl({projectId, ...options}));
-  let page, terminal = {items: [], total: 0};
-  if (state.viewMode === "list") {
-    const filters = {
-      limit: state.listPageSize, scope: ["active", "terminal"].includes(state.statusFilter) ? state.statusFilter : undefined,
-      status: {done: "DONE", failed: "FAILED,CANCELLED"}[state.statusFilter], q: state.taskSearch,
-    };
-    page = await fetchPage({...filters, offset: (state.listPage - 1) * state.listPageSize});
-    if (request !== state.taskRequest) return;
-    const lastPage = Math.max(1, Math.ceil(page.total / state.listPageSize));
-    if (page.total && !page.items.length && state.listPage > lastPage) {
-      state.listPage = lastPage;
-      page = await fetchPage({...filters, offset: (lastPage - 1) * state.listPageSize});
-    }
-  } else {
-    [page, terminal] = await Promise.all([
-      fetchPage({scope: "active", limit: 200}),
-      fetchPage({scope: "terminal", limit: terminalLimit}),
-    ]);
-    for (let offset = 200; offset < page.total; offset += 200) {
-      const extra = await fetchPage({scope: "active", limit: 200, offset});
-      page.items.push(...extra.items);
-    }
-  }
   if (request !== state.taskRequest || state.tab !== "tasks") return;
   const stats = $("#tasks-stats");
   const body = $("#tasks-body");
   if (!stats || !body) return;
-  state.kanbanTerminalLimit = terminalLimit;
   state.lastBoard = data;
   state.activeTaskCount = data.active_tasks || 0;
   state.boardVersion = data.version || state.boardVersion;
   state.projects = data.projects || state.projects;
+  const fallbackTasks = Array.isArray(data.tasks) ? data.tasks : [];
+  const activeItems = Array.isArray(data.active_items)
+    ? data.active_items
+    : fallbackTasks.filter((t) => !["DONE", "FAILED", "CANCELLED"].includes(t.status));
+  const recentTerminal = Array.isArray(data.recent_terminal)
+    ? data.recent_terminal.slice(0, 5)
+    : fallbackTasks.filter((t) => ["DONE", "FAILED", "CANCELLED"].includes(t.status)).slice(0, 5);
+  const terminalTotal = Number(
+    data.terminal_total ?? (
+      Number(data.counts?.DONE || 0) + Number(data.counts?.FAILED || 0) + Number(data.counts?.CANCELLED || 0)
+    )
+  );
   const focusedTaskId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.taskId : "";
-  const kanban = $(".kanban");
-  const columnScroll = $$(".column").map((el) => el.scrollTop);
-  const mainScroll = $("#content").scrollTop;
+  const mainScroll = $("#content")?.scrollTop || 0;
   stats.innerHTML = boardStatsHtml(data);
-  body.innerHTML = boardTasksHtml(page.items, page.total, terminal);
-  $("#stat-done").onclick = () => { state.viewMode = "list"; state.statusFilter = "done"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
-  if (state.viewMode === "kanban") {
-    const toggle = $("#toggle-terminal");
-    if (toggle) toggle.onclick = () => {
-      const collapsed = toggle.closest(".kanban").classList.toggle("is-terminal-collapsed");
-      state.kanbanTerminalCollapsed = collapsed;
-      const action = collapsed ? "展开" : "折叠";
-      const terminalBody = $("#terminal-body");
-      terminalBody.inert = collapsed;
-      terminalBody.setAttribute("aria-hidden", String(collapsed));
-      toggle.textContent = action;
-      toggle.title = action + "已结束列";
-      toggle.setAttribute("aria-label", toggle.title);
-      toggle.setAttribute("aria-expanded", String(!collapsed));
-      localStorage.setItem("devflow-kanban-terminal-collapsed", collapsed ? "1" : "0");
-    };
-    const more = $("#load-terminal");
-    if (more) more.onclick = () => withBusy(more, async () => {
-      const nextLimit = Math.min(200, state.kanbanTerminalLimit + 10);
-      try {
-        await applyBoardSnapshot(state.lastBoard, nextLimit);
-      } catch (err) {
-        if ($("#load-terminal") === more) toast("加载更多已结束任务失败：" + err.message, "error");
-      }
-    });
-    const all = $("#all-terminal");
-    if (all) all.onclick = () => { state.viewMode = "list"; state.statusFilter = "terminal"; state.listPage = 1; localStorage.setItem("devflow-view", "list"); render(); };
-  } else {
-    $$('[data-status-filter]').forEach((el) => { el.onclick = () => { state.statusFilter = el.dataset.statusFilter; state.listPage = 1; render(); }; });
-    const search = $("#task-search");
-    if (search) search.onkeydown = (event) => { if (event.key === "Enter") { state.taskSearch = event.target.value.trim(); state.listPage = 1; render(); } };
-    const clearSearch = $("#clear-task-search");
-    if (clearSearch) clearSearch.onclick = () => { state.taskSearch = ""; state.listPage = 1; render(); };
-    const prev = $("#page-prev");
-    if (prev) prev.onclick = () => { if (state.listPage > 1) { state.listPage -= 1; render(); } };
-    const next = $("#page-next");
-    if (next) next.onclick = () => { if (state.listPage < Math.ceil(page.total / state.listPageSize)) { state.listPage += 1; render(); } };
+  body.innerHTML = boardTasksHtml(activeItems, recentTerminal, terminalTotal);
+  const statDone = $("#stat-done");
+  if (statDone) statDone.onclick = () => navigateToHistory({ status: "DONE", projectId: state.projectFilter });
+  const viewAllBtn = $("#btn-view-all-history");
+  if (viewAllBtn) viewAllBtn.onclick = () => navigateToHistory({ status: "terminal", projectId: state.projectFilter });
+  updateBoardProjectOptions(data.projects || []);
+  bindTaskCards();
+  if (typeof syncLiveTicker === "function") syncLiveTicker();
+  if ($("#content")) $("#content").scrollTop = mainScroll;
+  if (focusedTaskId) { const next = $$(`[data-task-id]`).find((el) => el.dataset.taskId === focusedTaskId); if (next) next.focus(); }
+}
+
+/* ==================== TAB 1B: TASK HISTORY ==================== */
+async function renderHistory(container) {
+  const request = ++state.historyRequest;
+  if (!state.projects || !state.projects.length) {
+    try {
+      const projs = await api("/api/projects");
+      if (Array.isArray(projs)) state.projects = projs.map((p) => ({ id: p.id, label: p.label }));
+    } catch {
+      // Keep existing project list if /api/projects is unavailable
+    }
+  }
+  const fetchHistoryPage = (pageNum) => api(buildTaskListUrl({
+    limit: state.historyPageSize,
+    offset: (pageNum - 1) * state.historyPageSize,
+    paged: 1,
+    scope: "terminal",
+    status: ["DONE", "FAILED", "CANCELLED"].includes(state.historyStatus) ? state.historyStatus : undefined,
+    projectId: state.historyProject || undefined,
+    q: state.historyQuery || undefined,
+    days: state.historyDays || undefined,
+    dateFrom: state.historyDateFrom || undefined,
+    dateTo: state.historyDateTo || undefined,
+    sort: "finished_at",
+    order: state.historyOrder || "desc",
+  }));
+
+  let page = await fetchHistoryPage(state.historyPage);
+  if (request !== state.historyRequest || state.tab !== "history") return;
+  const total = Number(page.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / state.historyPageSize));
+  if (total && (!page.items || !page.items.length) && state.historyPage > totalPages) {
+    state.historyPage = totalPages;
+    page = await fetchHistoryPage(totalPages);
+    if (request !== state.historyRequest || state.tab !== "history") return;
   }
 
-  updateBoardProjectOptions(data.projects || []);
-  $("#view-kanban").classList.toggle("btn-primary", state.viewMode === "kanban");
-  $("#view-list").classList.toggle("btn-primary", state.viewMode === "list");
-  bindTaskCards();
-  const nextKanban = $(".kanban");
-  if (kanban && nextKanban) nextKanban.scrollLeft = kanban.scrollLeft;
-  $$(".column").forEach((el, index) => { el.scrollTop = columnScroll[index] || 0; });
-  $("#content").scrollTop = mainScroll;
-  if (focusedTaskId) { const next = $$(`[data-task-id]`).find((el) => el.dataset.taskId === focusedTaskId); if (next) next.focus(); }
+  const items = Array.isArray(page.items) ? page.items : [];
+  const tierSrcMap = {
+    manual_tag: "手动指定",
+    manual_preset: "预设指定",
+    manual_command: "手动改档",
+    rule: "关键词规则",
+    model: "模型分诊",
+    default: "未开分诊·默认",
+    fallback: "分诊失败·兜底",
+    auto_escalation: "自动升档",
+  };
+  const histTierTitle = (t) => {
+    const src = t && t.tier_source ? (Object.prototype.hasOwnProperty.call(tierSrcMap, t.tier_source) ? tierSrcMap[t.tier_source] : t.tier_source) : "";
+    const reason = (t && t.tier_reason) || "";
+    return [src ? `来源：${src}` : "", reason].filter(Boolean).join(" · ");
+  };
+  const fmtTok = (value) => (typeof fmtTokens === "function" ? fmtTokens(value) : String(value || 0));
+  const fmtDur = (sec) => (typeof fmtDuration === "function" ? fmtDuration(sec) : (sec == null ? "—" : `${Math.round(Number(sec))}s`));
+  const stgLabel = (s) => (s ? (typeof stageLabel === "function" ? stageLabel(s) : String(s)) : "—");
+  const titleOf = (t) => (typeof taskDisplayTitle === "function" ? taskDisplayTitle(t) : String(t?.display_title || t?.title || t?.request_text || t?.id || ""));
+  const histTokTitle = (t) => {
+    const s = (t && t.token_summary) || {};
+    const tot = Number(t?.total_tokens ?? s.total_tokens ?? 0);
+    if (tot <= 0) return "";
+    const nc = Number(t?.non_cached_tokens ?? s.non_cached_tokens ?? 0);
+    const cached = Number(s.cached_input_tokens || 0);
+    const hit = (Number(s.cache_hit_rate || 0) * 100).toFixed(1);
+    return `总 Tokens：${fmtTok(tot)} · 非缓存：${fmtTok(nc)} · 缓存读取：${fmtTok(cached)}（${hit}%）`;
+  };
+
+  const statusTabs = [
+    ["terminal", "全部终态"],
+    ["DONE", "已完成"],
+    ["FAILED", "失败"],
+    ["CANCELLED", "已取消"],
+  ];
+  const daysOpts = [
+    ["", "全部时间"],
+    ["1", "近 24h"],
+    ["7", "近 7 天"],
+    ["30", "近 30 天"],
+    ["90", "近 90 天"],
+  ];
+  const projOpts = [
+    `<option value="">全部项目</option>`,
+    ...(state.projects || []).map((p) => `<option value="${esc(p.id)}" ${state.historyProject === p.id ? "selected" : ""}>${esc(p.label)} (${esc(p.id)})</option>`),
+  ].join("");
+  const sortLabel = state.historyOrder === "asc" ? "升序" : "降序";
+
+  container.innerHTML = `
+    <div class="history-toolbar">
+      <div class="history-filters-row">
+        <div class="status-filters" role="group" aria-label="终态筛选">
+          ${statusTabs.map(([val, label]) => `<button type="button" class="btn btn-sm ${state.historyStatus === val ? "btn-primary" : ""}" data-history-status="${val}">${label}</button>`).join("")}
+        </div>
+        <div class="toolbar-group">
+          <select id="history-project" aria-label="按项目筛选">${projOpts}</select>
+          <select id="history-days" aria-label="按时间范围筛选">
+            ${daysOpts.map(([val, label]) => `<option value="${val}" ${state.historyDays === val ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+          <button type="button" class="btn btn-sm" id="history-sort-toggle" aria-label="切换完成时间排序">完成时间：${sortLabel}</button>
+        </div>
+      </div>
+      <div class="history-filters-row">
+        <div class="history-date-group">
+          <span class="muted small">日期范围</span>
+          <input type="date" id="history-date-from" value="${esc(state.historyDateFrom)}" aria-label="起始日期">
+          <span class="muted small">至</span>
+          <input type="date" id="history-date-to" value="${esc(state.historyDateTo)}" aria-label="结束日期">
+        </div>
+        <div class="search-group">
+          <input id="history-search" value="${esc(state.historyQuery)}" placeholder="搜索任务名称或任务编号…" aria-label="搜索任务名称或编号">
+          <button type="button" class="btn btn-sm" id="history-search-btn">搜索</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="history-clear-btn">重置</button>
+        </div>
+      </div>
+    </div>
+
+    ${items.length ? `<div class="table-wrap">
+      <table class="history-table">
+        <thead>
+          <tr>
+            <th>任务名称 / 编号</th>
+            <th>终态</th>
+            <th>项目</th>
+            <th>阶段 / 模型</th>
+            <th>耗时</th>
+            <th>Tokens</th>
+            <th>PR</th>
+            <th><button type="button" class="history-sort-btn" id="history-col-sort">完成时间 (${sortLabel})</button></th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map((t) => {
+            const title = titleOf(t);
+            const tokTotal = Number(t.total_tokens || 0);
+            const doneTime = t.finished_at || t.updated_at;
+            return `<tr class="clickable" data-history-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="查看历史任务 ${esc(title)}">
+              <td class="history-title-cell">
+                <div class="history-task-title">${esc(title)}</div>
+                <div class="history-task-id">
+                  <span class="mono">${esc(t.id)}</span>
+                  ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(histTierTitle(t))}">${esc(t.tier)}</span>` : ""}
+                </div>
+              </td>
+              <td>${statusBadge(t.status)}${t.status !== "DONE" && t.error_message ? `<span class="tok-sub" title="${esc(t.error_message)}">${esc(String(t.error_message).slice(0, 28))}</span>` : ""}</td>
+              <td>${esc(t.project_id || "—")}</td>
+              <td><div>${esc(stgLabel(t.current_stage))}</div><span class="tok-sub mono">${esc(t.current_model || "—")}</span></td>
+              <td class="mono small">${esc(fmtDur(t.elapsed_sec))}</td>
+              <td>${tokTotal > 0 ? `<button type="button" class="tok-link-btn mono small" data-open-task="${esc(t.id)}" data-open-sub="tokens" title="${esc(histTokTitle(t))}">${esc(fmtTok(tokTotal))}<span class="tok-sub">非缓存 ${esc(fmtTok(t.non_cached_tokens || 0))}</span></button>` : `<span class="muted">—</span>`}</td>
+              <td>${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono small" onclick="event.stopPropagation()">#${Number(t.pr_number)}</a>` : `<span class="muted">—</span>`}</td>
+              <td class="muted small mono">${esc(fmtTime(doneTime))}</td>
+              <td>
+                <div class="agent-actions">
+                  <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>
+    <div class="pagination">
+      <button type="button" class="btn btn-sm" id="history-prev" ${state.historyPage <= 1 ? "disabled" : ""}>上一页</button>
+      <span>第 ${state.historyPage} 页，共 ${totalPages} 页 · 共 ${total} 条</span>
+      <button type="button" class="btn btn-sm" id="history-next" ${state.historyPage >= totalPages ? "disabled" : ""}>下一页</button>
+    </div>` : `<div class="card empty-state">当前筛选条件下暂无历史任务</div>`}
+  `;
+
+  $$("[data-history-status]").forEach((btn) => {
+    btn.onclick = () => {
+      state.historyStatus = btn.dataset.historyStatus;
+      state.historyPage = 1;
+      render();
+    };
+  });
+  const projSel = $("#history-project");
+  if (projSel) projSel.onchange = (e) => { state.historyProject = e.target.value; state.historyPage = 1; render(); };
+  const daysSel = $("#history-days");
+  if (daysSel) daysSel.onchange = (e) => {
+    state.historyDays = e.target.value;
+    if (state.historyDays) { state.historyDateFrom = ""; state.historyDateTo = ""; }
+    state.historyPage = 1;
+    render();
+  };
+  const dateFromEl = $("#history-date-from");
+  if (dateFromEl) dateFromEl.onchange = (e) => {
+    state.historyDateFrom = e.target.value;
+    if (state.historyDateFrom) state.historyDays = "";
+    state.historyPage = 1;
+    render();
+  };
+  const dateToEl = $("#history-date-to");
+  if (dateToEl) dateToEl.onchange = (e) => {
+    state.historyDateTo = e.target.value;
+    if (state.historyDateTo) state.historyDays = "";
+    state.historyPage = 1;
+    render();
+  };
+  const runSearch = () => {
+    const input = $("#history-search");
+    state.historyQuery = input ? input.value.trim() : "";
+    state.historyPage = 1;
+    render();
+  };
+  const searchInput = $("#history-search");
+  if (searchInput) searchInput.onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+  const searchBtn = $("#history-search-btn");
+  if (searchBtn) searchBtn.onclick = runSearch;
+  const clearBtn = $("#history-clear-btn");
+  if (clearBtn) clearBtn.onclick = () => {
+    state.historyStatus = "terminal";
+    state.historyProject = "";
+    state.historyDays = "";
+    state.historyDateFrom = "";
+    state.historyDateTo = "";
+    state.historyQuery = "";
+    state.historyOrder = "desc";
+    state.historyPage = 1;
+    render();
+  };
+  const toggleSort = () => {
+    state.historyOrder = state.historyOrder === "asc" ? "desc" : "asc";
+    state.historyPage = 1;
+    render();
+  };
+  const sortBtn = $("#history-sort-toggle");
+  if (sortBtn) sortBtn.onclick = toggleSort;
+  const colSortBtn = $("#history-col-sort");
+  if (colSortBtn) colSortBtn.onclick = toggleSort;
+  const prevBtn = $("#history-prev");
+  if (prevBtn) prevBtn.onclick = () => { if (state.historyPage > 1) { state.historyPage -= 1; render(); } };
+  const nextBtn = $("#history-next");
+  if (nextBtn) nextBtn.onclick = () => { if (state.historyPage < totalPages) { state.historyPage += 1; render(); } };
+
+  $$("[data-open-task]").forEach((btn) => {
+    btn.onclick = (event) => {
+      event.stopPropagation();
+      openTaskDrawer(btn.dataset.openTask, btn.dataset.openSub || "plan", { syncHash: false });
+    };
+  });
+  $$("[data-history-task-id]").forEach((row) => {
+    const openRow = () => openTaskDrawer(row.dataset.historyTaskId, "plan", { syncHash: false });
+    row.onclick = openRow;
+    row.onkeydown = (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      openRow();
+    };
+  });
 }
 
 function openNewTaskModal() {
@@ -886,7 +1276,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.updated_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -969,8 +1359,11 @@ async function refreshDrawer({ silent = false } = {}) {
   const tokMetaHtml = tokTot > 0
     ? ` · <span class="mono" title="总吞吐含缓存读取，非缓存=新输入+缓存写入+输出">Tokens：总 ${esc(fmtDrawerTok(tokTot))} / 非缓存 ${esc(fmtDrawerTok(tokNc))}（缓存 ${esc(tokHit)}%）${tokEst ? " · 含估算" : ""}</span>`
     : "";
-  $("#drawer-title").innerHTML = `${esc(task.id)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
-  $("#drawer-meta").innerHTML = `项目：${esc(task.project_id || "-")} · 返工：${task.rework_count} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
+  const drawerHeading = String(task.display_title || task.title || task.plan?.title || task.id || "");
+  const drawerStageText = task.current_stage ? (typeof stageLabel === "function" ? stageLabel(task.current_stage) : String(task.current_stage)) : "";
+  const drawerStageModel = [drawerStageText, task.current_model || ""].filter(Boolean).join(" · ");
+  $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
+  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {

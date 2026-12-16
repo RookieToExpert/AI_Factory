@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from typing import Any, Callable
 
 from .config import AppConfig, RoleConfig
 from .readonly_guard import ReadOnlyGuard, ReadOnlyViolation
+from .store import canonical_stage
 
 log = logging.getLogger("devflow.runners")
 
@@ -424,6 +426,104 @@ class ProcessRegistry:
         self._procs: dict[str, subprocess.Popen[str]] = {}
         self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
         self._cancelled: set[str] = set()
+        self._activities: dict[str, dict[str, Any]] = {}
+
+    def set_activity(
+        self,
+        task_id: str,
+        *,
+        stage: str | None = None,
+        step_label: str | None = None,
+        cli: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        activity: str = "",
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_mono = time.monotonic()
+        with self._lock:
+            self._activities[task_id] = {
+                "stage": canonical_stage(stage or step_label) if (stage or step_label) else None,
+                "step_label": str(step_label or stage or "").strip() or None,
+                "cli": str(cli or "").strip() or None,
+                "model": str(model or "").strip() or None,
+                "effort": str(effort or "").strip() or None,
+                "activity": str(activity or "").strip(),
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "started_mono": now_mono,
+            }
+
+    def update_activity(
+        self,
+        task_id: str,
+        activity: str,
+        *,
+        stage: str | None = None,
+        step_label: str | None = None,
+    ) -> None:
+        text = str(activity or "").strip()
+        if not text and stage is None and step_label is None:
+            return
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_mono = time.monotonic()
+        with self._lock:
+            entry = self._activities.get(task_id)
+            if entry is None:
+                entry = {
+                    "stage": canonical_stage(stage or step_label) if (stage or step_label) else None,
+                    "step_label": str(step_label or stage or "").strip() or None,
+                    "cli": None,
+                    "model": None,
+                    "effort": None,
+                    "activity": text,
+                    "started_at": now_iso,
+                    "updated_at": now_iso,
+                    "started_mono": now_mono,
+                }
+                self._activities[task_id] = entry
+            else:
+                if text:
+                    entry["activity"] = text
+                if stage is not None:
+                    entry["stage"] = canonical_stage(stage)
+                if step_label is not None:
+                    entry["step_label"] = str(step_label).strip() or None
+                entry["updated_at"] = now_iso
+
+    def clear_activity(self, task_id: str) -> None:
+        with self._lock:
+            self._activities.pop(task_id, None)
+
+    def _serialize_activity(self, entry: dict[str, Any], now_mono: float) -> dict[str, Any]:
+        started_mono = float(entry.get("started_mono") or now_mono)
+        return {
+            "stage": entry.get("stage"),
+            "step_label": entry.get("step_label"),
+            "cli": entry.get("cli"),
+            "model": entry.get("model"),
+            "effort": entry.get("effort"),
+            "activity": entry.get("activity") or "",
+            "started_at": entry.get("started_at"),
+            "updated_at": entry.get("updated_at"),
+            "elapsed_sec": max(0.0, round(now_mono - started_mono, 1)),
+        }
+
+    def get_activity(self, task_id: str) -> dict[str, Any] | None:
+        now_mono = time.monotonic()
+        with self._lock:
+            entry = self._activities.get(task_id)
+            if entry is None:
+                return None
+            return self._serialize_activity(entry, now_mono)
+
+    def snapshot_activities(self) -> dict[str, dict[str, Any]]:
+        now_mono = time.monotonic()
+        with self._lock:
+            return {
+                tid: self._serialize_activity(entry, now_mono)
+                for tid, entry in self._activities.items()
+            }
 
     def clear_cancel(self, task_id: str) -> None:
         with self._lock:
@@ -470,6 +570,7 @@ class ProcessRegistry:
     def cancel(self, task_id: str) -> bool:
         with self._lock:
             self._cancelled.add(task_id)
+            self._activities.pop(task_id, None)
             proc = self._procs.pop(task_id, None)
             hooks = list(self._cancel_hooks.get(task_id) or ())
         triggered = False
@@ -939,6 +1040,15 @@ class CLIRunner:
         session_id: str | None = resume_session_id
         attempt_status = "error"
         attempt_usage = TokenUsage()
+        self.registry.set_activity(
+            task_id,
+            stage=canonical_stage(stage),
+            step_label=stage,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+            activity="初始化模型会话",
+        )
         try:
             with tempfile.TemporaryDirectory(prefix=f"devflow-{task_id}-{stage}-") as tmp:
                 tmp_dir = Path(tmp)
@@ -1030,6 +1140,7 @@ class CLIRunner:
             attempt_status = "capacity"
             raise
         finally:
+            self.registry.clear_activity(task_id)
             duration_now = round(time.monotonic() - started, 1)
             attempt_usage, attempt_source = parse_live_log_usage(live_log, role_cfg.cli)
             sink = getattr(self._attempt_usage_tls, "sink", None)
@@ -1210,6 +1321,8 @@ class CLIRunner:
                                 activity_state["had_progress"] = True
                             if label:
                                 activity_state["label"] = label
+                        if label:
+                            self.registry.update_activity(task_id, label)
                     with write_lock:
                         log_fp.write(f"[{time.strftime('%H:%M:%S')} {tag}] {line}")
                         log_fp.flush()

@@ -18,10 +18,11 @@ TRIAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "tier": {"type": "string", "enum": ["S", "M", "L"]},
+        "title": {"type": "string"},
         "reason": {"type": "string"},
         "risk_flags": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["tier", "reason", "risk_flags"],
+    "required": ["tier", "title", "reason", "risk_flags"],
 }
 
 PLAN_SCHEMA: dict[str, Any] = {
@@ -265,7 +266,11 @@ def build_triage_prompt(
 {custom_system_prompt}
 ## 严格约束
 1. **禁止探查代码与执行命令**：不要读取仓库源码文件、不要执行 shell 命令，仅依据下方给出的需求原文、项目元信息和仓库顶层目录清单做快速分诊。
-2. **输出严格 JSON**：必须符合 `TRIAGE_SCHEMA`，`tier` 只能是 `"S"` / `"M"` / `"L"`，`reason` 用一句简洁中文说明分档依据（不超过 80 字），`risk_flags` 列出识别到的风险标签（无风险则填 `[]`）。
+2. **输出严格 JSON**：必须符合 `TRIAGE_SCHEMA`：
+   - `tier` 只能是 `"S"` / `"M"` / `"L"`；
+   - `title` 用简洁准确的中文概括本次任务名称（建议 8~24 字，不超过 40 字，概括核心动作与目标对象，不要带任务编号、`#S/#M/#L`、`#fast/#heavy` 或项目 ID 前缀）；
+   - `reason` 用一句简洁中文说明分档依据（不超过 80 字）；
+   - `risk_flags` 列出识别到的风险标签（无风险则填 `[]`）。
 
 ## 分档标准
 - **`S`（小改）**：局部小改动、文案/样式/配置微调、单一参数或小 Bug 修复，预计改动文件少（≤ 3 个文件、≤ 120 行）且影响面局限、无高风险域。

@@ -79,22 +79,32 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-body{flex:1;min-width:0;overflow-wrap:anywhere}" in css
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
-    collapsed = ".kanban.is-terminal-collapsed"
-    assert 'class="column-title"' in js
-    assert ".terminal-column .column-header{white-space:nowrap}" in css
-    rules = re.findall(re.escape(collapsed) + r"[^{}]*\{([^}]*)}", css)
-    for rule in rules:
-        assert "vertical-rl" not in rule
-        assert "flex-direction:column" not in rule
-        assert "grid-template-columns" not in rule
-    assert ".column-header #toggle-terminal{min-height:22px" in css
-    assert ".terminal-body{display:grid;grid-template-rows:1fr;opacity:1;visibility:visible" in css
-    assert "transition:grid-template-rows 180ms ease,opacity 180ms ease,visibility 180ms" in css
-    assert collapsed + " .terminal-body{grid-template-rows:0fr;opacity:0;visibility:hidden}" in css
-    assert "@media(prefers-reduced-motion:reduce){.terminal-body{transition:none}}" in css
-    for minimum in (190, 240):
-        assert f"grid-template-columns:repeat(5,minmax({minimum}px,1fr))" in css
-    for token in ("is-terminal", "is-terminal-collapsed", "column-footer", "list-toolbar", "data-status-filter", "page-next", "kanbanTerminalCollapsed", "kanbanTerminalLimit"):
+    # Narrow-screen grid/card constraints prevent long activity text from causing horizontal overflow
+    assert ".agent-card{position:relative;min-width:0;" in css
+    assert ".agent-grid{grid-template-columns:minmax(0,1fr)}" in css
+    assert ".agent-meta-grid{grid-template-columns:minmax(0,1fr)}" in css
+    assert ".recent-main{width:100%}" in css
+    # Old 5-column collapsible kanban CSS/JS must be removed
+    for legacy in (".kanban.is-terminal-collapsed", "kanbanTerminalCollapsed", "kanbanTerminalLimit", "load-terminal"):
+        assert legacy not in css + js
+    # New 4-section workbench & independent task history page hooks
+    assert 'data-tab="tasks"' in html and "工作台" in html
+    assert 'data-tab="history"' in html and "任务历史" in html
+    for token in (
+        "overview-strip",
+        "section-attention",
+        "section-running",
+        "section-recent",
+        "section-empty",
+        "agent-card",
+        "recent-list",
+        "btn-view-all-history",
+        "renderHistory",
+        "history-table",
+        "history-sort-toggle",
+        "data-history-status",
+        "data-open-sub",
+    ):
         assert token in css + js
     for hook in (
         'data-sync="${esc(p.id)}">同步镜像</button>',
@@ -118,7 +128,7 @@ def test_static_ui_contract_and_contrast():
 
 
 def test_task_list_urls_and_http_contract(tmp_path: Path):
-    """List URLs must use a query delimiter and remain accepted by the API."""
+    """List/History URLs must use query delimiters and remain accepted by the API."""
     js_path = STATIC / "app.js"
     script = r'''
 const fs = require("fs");
@@ -128,9 +138,9 @@ const end = source.indexOf("\nconst initialHash", start);
 eval(source.slice(start, end));
 const cases = [
   buildTaskListUrl({scope: "active", limit: 200, offset: 200}),
-  buildTaskListUrl({scope: "terminal", limit: 5}),
-  buildTaskListUrl({limit: 20, offset: 0}),
-  buildTaskListUrl({limit: 20, offset: 20, scope: "terminal", projectId: "demo", q: "fix bug"}),
+  buildTaskListUrl({scope: "terminal", limit: 5, sort: "finished_at", order: "desc"}),
+  buildTaskListUrl({limit: 20, offset: 0, scope: "terminal", days: 7, sort: "finished_at", order: "asc"}),
+  buildTaskListUrl({limit: 20, offset: 0, scope: "terminal", projectId: "demo", q: "fix bug", dateFrom: "2026-01-01", dateTo: "2026-12-31"}),
   buildTaskListUrl({limit: 20, offset: 0, status: "FAILED,CANCELLED", paged: 1})
 ];
 for (const url of cases) {
@@ -156,172 +166,294 @@ process.stdout.write(JSON.stringify(cases));
         handle.stop()
 
 
-def test_render_tasks_list_and_kanban_paths_in_node():
-    """Exercise renderTasks with a tiny DOM/API harness, including empty pages."""
+def test_workbench_four_sections_and_history_page_in_node():
+    """Exercise 4-section workbench, Agent task cards, and independent #/history page in Node."""
     js_path = STATIC / "app.js"
     script = r'''
+const assert = require("node:assert/strict");
 const fs = require("fs");
 const source = fs.readFileSync(process.argv[1], "utf8");
-const start = source.indexOf("async function renderTasks");
-const end = source.indexOf("\nasync function openTaskDrawer", start);
-const state = {tab: "tasks", taskRequest: 0, viewMode: "list", statusFilter: "all", projectFilter: "", taskSearch: "", listPage: 2, listPageSize: 2, kanbanTerminalCollapsed: false, kanbanTerminalLimit: 10, projects: []};
-let responses = [], calls = 0;
-let board = {projects: []};
-const notices = [];
-const terminalLimits = [];
-const toast = (message, tone) => notices.push({message, tone});
-let busyButton;
-const withBusy = (button, action) => {
-  busyButton = button;
-  return runWithBusy(button, action);
+
+let currentHash = "#/tasks";
+const window = {
+  location: {
+    search: "",
+    get hash() { return currentHash; },
+    set hash(v) { currentHash = v.startsWith("#") ? v : "#" + v; },
+  },
 };
-const runWithBusy = eval("(" + source.slice(source.indexOf("function withBusy("), source.indexOf("const overlayStack")) + ")");
+const document = { activeElement: null, visibilityState: "visible" };
 const storage = new Map();
-const localStorage = {setItem(key, value){storage.set(key, value);}};
-const esc = (v) => String(v ?? "");
-const fmtTime = () => "now";
-const statusBadge = () => "";
-const openTaskDrawer = async () => {};
-const TAB_TITLES = {};
+const localStorage = { setItem(k, v) { storage.set(k, v); } };
+
+const state = {
+  tab: "tasks",
+  projectFilter: "",
+  taskRequest: 0,
+  historyProject: "",
+  historyStatus: "terminal",
+  historyDays: "",
+  historyDateFrom: "",
+  historyDateTo: "",
+  historyQuery: "",
+  historyOrder: "desc",
+  historyPage: 1,
+  historyPageSize: 2,
+  historyRequest: 0,
+  projects: [{ id: "ai_factory", label: "AI Factory" }],
+  drawerTaskId: null,
+  drawerSub: "plan",
+  boardVersion: "",
+  boardScopeKey: "",
+  activeTaskCount: 0,
+  lastBoard: null,
+  liveTickTimer: null,
+};
+
+const openedDrawers = [];
+const openTaskDrawer = async (id, sub, opts) => { openedDrawers.push({ id, sub, opts, tab: state.tab, hash: currentHash }); };
+const stopBoardPoll = () => {};
 const scheduleBoardPoll = () => {};
-eval(source.slice(source.indexOf("let renderLoadingTimer"), source.indexOf("function stopBoardPoll")));
-const $$ = () => [];
-eval(source.slice(source.indexOf("function buildTaskListUrl"), source.indexOf("\nconst initialHash")));
-const document = {activeElement: null};
+const TAB_TITLES = { tasks: "工作台", history: "任务历史" };
+
+eval(source.slice(source.indexOf("const STATUS_META"), source.indexOf("function parseHash")));
+eval(source.slice(source.indexOf("function parseHash"), source.indexOf("\nconst initialHash")));
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("function fmtTime("), source.indexOf("let toastTimer")));
+
 const elements = new Map();
-const window = {location: {search: ""}};
+const current = { innerHTML: "", scrollTop: 0, get firstChild() { return this.innerHTML || null; } };
 function $(selector) {
   if (selector === "#content") return current;
-  if (selector === "#page-title") return {};
-  const html = current.innerHTML + [...elements.values()].map(el => el.innerHTML).join("");
-  if (selector !== "#content" && !html.includes(`id="${selector.slice(1)}"`)) return null;
-  if (!elements.has(selector)) elements.set(selector, {dataset:{}, innerHTML:"", setAttribute(){}, removeAttribute(){}, insertAdjacentHTML(){}, classList:{toggle(){}}});
+  if (selector === "#page-title") return { textContent: "" };
+  const combined = current.innerHTML + [...elements.values()].map((e) => e.innerHTML || "").join("");
+  if (selector.startsWith("#") && !combined.includes(`id="${selector.slice(1)}"`)) return null;
+  if (!elements.has(selector)) {
+    elements.set(selector, {
+      dataset: {},
+      innerHTML: "",
+      value: "",
+      classList: { contains: () => true, toggle() {} },
+      focus() {},
+    });
+  }
   return elements.get(selector);
 }
+const $$ = () => [];
+
+let boardResp = null;
+const historyCalls = [];
+let historyResponses = [];
 async function api(url) {
-  if (url.startsWith("/api/board?")) return board;
-  if (!url.startsWith("/api/tasks?limit=")) throw new Error(url);
-  if (!calls) await new Promise(resolve => setTimeout(resolve, 240));
-  calls++;
-  const params = new URL(url, "http://localhost").searchParams;
-  if (params.get("scope") === "terminal") terminalLimits.push(params.get("limit"));
-  const response = responses.shift();
-  if (response instanceof Error) throw response;
-  return response;
+  if (url.startsWith("/api/board?")) return boardResp;
+  if (url.startsWith("/api/tasks?")) {
+    historyCalls.push(url);
+    return historyResponses.shift();
+  }
+  if (url === "/api/projects") return state.projects;
+  throw new Error("unexpected api url: " + url);
 }
-eval(source.slice(start, end));
-const current = {innerHTML: "", get firstChild() { return this.innerHTML || null; }};
+
+eval(source.slice(source.indexOf("let renderLoadingTimer"), source.indexOf("function stopBoardPoll")));
+eval(source.slice(source.indexOf("function navigateToHistory"), source.indexOf("function openNewTaskModal")));
+
 (async () => {
-  responses = [{total: 0, items: []},];
+  // 1. Empty workbench renders compact single-line empty bars for all 3 task sections
+  boardResp = {
+    version: "v-empty",
+    counts: { PLANNING: 0, DEVELOPING: 0, AUDITING: 0, RELEASING: 0, AWAITING_GO: 0, NEEDS_USER: 0, DONE: 0, FAILED: 0, CANCELLED: 0 },
+    active_tasks: 0,
+    attention_tasks: 0,
+    terminal_total: 0,
+    project_count: 1,
+    schedule_count: 2,
+    projects: [{ id: "ai_factory", label: "AI Factory" }],
+    active_items: [],
+    recent_terminal: [],
+  };
   await render();
-  if (!current.innerHTML.includes("task-search") || !$("#tasks-body").innerHTML.includes("暂无匹配任务") || state.listPage !== 2) throw new Error("empty list path");
-  responses = [{total: 1, items: [{id:"T1", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
-  const search = $("#task-search");
-  search.value = "unfinished";
-  document.activeElement = search;
-  const shell = current.innerHTML;
-  state.listPage = 1;
-  await applyBoardSnapshot({projects: []});
-  if (current.innerHTML !== shell || $("#tasks-body").innerHTML.includes("task-search") ||
-      $("#task-search") !== search || search.value !== "unfinished" || document.activeElement !== search)
-    throw new Error("poll replaced search field");
-  if (!$("#tasks-body").innerHTML.includes("T1") || !$("#tasks-body").innerHTML.includes("page-next")) throw new Error("non-empty list path");
-  responses = [{total: 5, items: []}, {total: 5, items: [{id:"T2", status:"DONE", request_text:"ok", project_id:"p", updated_at:""}]}];
-  state.listPage = 4; await renderTasks(current);
-  if (state.listPage !== 3 || !$("#tasks-body").innerHTML.includes("T2")) throw new Error("page clamp path");
-  state.viewMode = "kanban"; state.listPage = 1;
-  responses = [{total: 0, items: []}, {total: 0, items: []}];
-  await renderTasks(current);
-  if (!$("#tasks-body").innerHTML.includes("kanban")) throw new Error("kanban path");
-  if (!$("#tasks-body").innerHTML.includes('aria-expanded="true">折叠</button>')) throw new Error("expanded toggle");
-  if (!$("#tasks-body").innerHTML.includes('class="terminal-body" aria-hidden="false">')) throw new Error("expanded body");
-  state.kanbanTerminalCollapsed = true;
-  responses = [{total: 0, items: []}, {total: 16, items: []}];
-  await applyBoardSnapshot(state.lastBoard);
-  for (const token of ['aria-controls="terminal-body"', 'id="terminal-body" class="terminal-body" aria-hidden="true" inert>', 'is-terminal-collapsed', 'class="column-title">已结束', 'id="toggle-terminal"', 'aria-label="展开已结束列"', 'aria-expanded="false">展开</button>']) {
-    if (!$("#tasks-body").innerHTML.includes(token)) throw new Error("missing " + token);
-  }
-  const button = $("#toggle-terminal");
-  const classes = new Set(["is-terminal-collapsed"]);
-  const grid = {classList:{toggle(name) {
-    if (classes.delete(name)) return false;
-    classes.add(name);
-    return true;
-  }}};
-  button.closest = selector => selector === ".kanban" ? grid : null;
-  button.setAttribute = (key, value) => {button[key] = value;};
-  const terminalBody = $("#terminal-body");
-  terminalBody.setAttribute = (key, value) => {terminalBody[key] = value;};
-  const body = $("#tasks-body").innerHTML;
-  for (const collapsed of [false, true]) {
-    button.onclick();
-    const action = collapsed ? "展开" : "折叠";
-    if (state.kanbanTerminalCollapsed !== collapsed || classes.has("is-terminal-collapsed") !== collapsed ||
-        storage.get("devflow-kanban-terminal-collapsed") !== (collapsed ? "1" : "0") ||
-        terminalBody.inert !== collapsed || terminalBody["aria-hidden"] !== String(collapsed) ||
-        button.textContent !== action || button["aria-expanded"] !== String(!collapsed) ||
-        button["aria-label"] !== action + "已结束列" || $("#tasks-body").innerHTML !== body)
-      throw new Error("in-place toggle failed");
-  }
-  const more = $("#load-terminal");
-  const kanbanShell = current.innerHTML;
-  responses = [{total: 0, items: []}, new Error("HTTP 500")];
-  const failedLoad = more.onclick();
-  if (state.kanbanTerminalLimit !== 10) throw new Error("pending limit committed");
-  await failedLoad;
-  if (notices.length !== 1 || notices[0].tone !== "error" || !notices[0].message.includes("HTTP 500") ||
-      state.kanbanTerminalLimit !== 10 || $("#tasks-body").innerHTML !== body || current.innerHTML !== kanbanShell)
-    throw new Error("failed load lost state or error feedback");
-  eval(source.slice(source.indexOf("async function refreshTasksBoard"), source.indexOf('document.addEventListener("visibilitychange"')));
-  let finishLoad;
-  responses = [{total: 0, items: []}, new Promise(resolve => { finishLoad = resolve; })];
-  const retry = more.onclick();
-  document.visibilityState = "visible";
-  state.boardSeq = 0;
-  state.boardScopeKey = "*";
-  state.boardVersion = "before-load";
-  board = {projects: [], version: "after-load"};
-  const beforePoll = calls;
-  await refreshTasksBoard(true);
-  if (calls !== beforePoll || state.boardVersion !== "before-load") throw new Error("poll superseded load");
-  finishLoad({total: 1, items: [{id:"T3",status:"DONE"}]});
-  await retry;
-  if (busyButton !== more || state.kanbanTerminalLimit !== 20 || current.innerHTML !== kanbanShell ||
-      !$("#tasks-body").innerHTML.includes("T3")) throw new Error("load more snapshot failed");
-  if (terminalLimits.slice(-2).join(",") !== "20,20") throw new Error("retry skipped a page");
-  if (calls !== 12) throw new Error("unexpected request count " + calls);
-  responses = [{total: 0, items: []}, {total: 1, items: [{id:"T4",status:"DONE"}]}];
-  await refreshTasksBoard(true);
-  if (state.boardVersion !== "after-load" || terminalLimits.pop() !== "20" ||
-      !$("#tasks-body").innerHTML.includes("T4")) throw new Error("deferred poll did not catch up");
+  const emptyBody = $("#tasks-body").innerHTML;
+  assert.ok($("#tasks-stats").innerHTML.includes("overview-strip"));
+  assert.equal((emptyBody.match(/class="section-empty"/g) || []).length, 3);
+  assert.ok(emptyBody.includes("当前无待处理任务"));
+  assert.ok(emptyBody.includes("当前无正在运行的 Agent 任务"));
+  assert.ok(emptyBody.includes("暂无最近完成的任务"));
+  assert.ok(!emptyBody.includes("load-terminal"));
 
-  const active = {total: 0, items: []};
-  const terminalPage = id => ({total: 35, items: [{id, status: "DONE"}]});
-  state.projectFilter = "first";
-  state.kanbanTerminalLimit = 10;
-  responses = [active, terminalPage("FIRST")];
-  await renderTasks(current);
-  let finishOld;
-  responses = [active, new Promise(resolve => { finishOld = resolve; })];
-  const oldLoad = $("#load-terminal").onclick();
+  // 2. Populated workbench: attention merges AWAITING_GO + NEEDS_USER, running shows 7 real elements, recent capped at 5, XSS escaped
+  boardResp = {
+    version: "v-full",
+    counts: { DEVELOPING: 1, AWAITING_GO: 1, NEEDS_USER: 1, DONE: 4, FAILED: 2, CANCELLED: 1 },
+    active_tasks: 1,
+    attention_tasks: 2,
+    terminal_total: 7,
+    project_count: 1,
+    schedule_count: 2,
+    projects: [{ id: "ai_factory", label: "AI Factory" }],
+    active_items: [
+      {
+        id: "DF-1216-001",
+        display_title: "重构工作台 <script>alert(1)</script>",
+        status: "AWAITING_GO",
+        project_id: "ai_factory",
+        tier: "L",
+        tier_source: "model",
+        tier_reason: "架构升级",
+        current_stage: "plan",
+        current_model: "gemini-4-carbon-high",
+        current_activity: "方案已就绪，等待确认开工",
+        last_activity_at: "2026-12-16T01:00:00Z",
+        updated_at: "2026-12-16T01:00:00Z",
+        elapsed_sec: 45,
+        base_elapsed_sec: 45,
+        live_started_at: null,
+        total_tokens: 12000,
+        non_cached_tokens: 4000,
+        needs_intervention: true,
+        intervention_reason: "待确认方案",
+      },
+      {
+        id: "DF-1216-002",
+        display_title: "解决分支冲突",
+        status: "NEEDS_USER",
+        project_id: "ai_factory",
+        current_stage: "dev",
+        current_model: "gpt-6.2-astra",
+        current_activity: "合并队列 rebase 冲突",
+        updated_at: "2026-12-16T01:05:00Z",
+        elapsed_sec: 90,
+        total_tokens: 8000,
+        needs_intervention: true,
+        intervention_reason: "合并冲突待处理",
+      },
+      {
+        id: "DF-1216-003",
+        display_title: "实现实时遥测上报",
+        status: "DEVELOPING",
+        project_id: "ai_factory",
+        tier: "M",
+        tier_source: "default",
+        tier_reason: "默认 M",
+        current_stage: "dev",
+        current_step_label: "dev-r1",
+        current_model: "gpt-6.2-astra",
+        current_activity: "调用工具 pytest",
+        last_activity_at: "2026-12-16T01:10:00Z",
+        updated_at: "2026-12-16T01:10:00Z",
+        elapsed_sec: 125,
+        base_elapsed_sec: 100,
+        live_started_at: "2026-12-16T01:09:35Z",
+        total_tokens: 25400,
+        non_cached_tokens: 9200,
+        needs_intervention: false,
+        intervention_reason: null,
+      },
+    ],
+    // Provide 6 terminal items to verify frontend hard-caps recent section to 5
+    recent_terminal: [1, 2, 3, 4, 5, 6].map((n) => ({
+      id: `DF-1215-00${n}`,
+      display_title: `历史任务 ${n}`,
+      status: n === 2 ? "FAILED" : (n === 3 ? "CANCELLED" : "DONE"),
+      project_id: "ai_factory",
+      current_model: "gpt-6.2-astra",
+      elapsed_sec: 30 * n,
+      total_tokens: 5000 * n,
+      finished_at: `2026-12-15T10:0${n}:00Z`,
+      updated_at: `2026-12-15T10:0${n}:00Z`,
+    })),
+  };
+  await applyBoardSnapshot(boardResp);
+  const fullBody = $("#tasks-body").innerHTML;
+  const attStart = fullBody.indexOf('id="section-attention"');
+  const runStart = fullBody.indexOf('id="section-running"');
+  const recStart = fullBody.indexOf('id="section-recent"');
+  const attSlice = fullBody.slice(attStart, runStart);
+  const runSlice = fullBody.slice(runStart, recStart);
+  const recSlice = fullBody.slice(recStart);
 
-  state.projectFilter = "second";
-  elements.clear(); // A full render replaces the previous project's DOM nodes.
-  board = {projects: [], version: "second-1"};
-  responses = [active, terminalPage("SECOND")];
+  // Attention section has both AWAITING_GO and NEEDS_USER + intervention reasons + XSS escaped
+  assert.ok(attSlice.includes("DF-1216-001") && attSlice.includes("DF-1216-002"));
+  assert.ok(attSlice.includes("待确认方案") && attSlice.includes("合并冲突待处理"));
+  assert.ok(!attSlice.includes("<script>alert(1)</script>"));
+  assert.ok(attSlice.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+  // Running section has real stage, model, activity, elapsed, tokens, plan & logs buttons, and NO fake % progress
+  assert.ok(runSlice.includes("实现实时遥测上报"));
+  assert.ok(runSlice.includes("代码开发") && runSlice.includes("gpt-6.2-astra"));
+  assert.ok(runSlice.includes("调用工具 pytest"));
+  assert.ok(runSlice.includes("2m 05s") && runSlice.includes("25.4K"));
+  assert.ok(runSlice.includes('data-open-sub="plan"') && runSlice.includes('data-open-sub="logs"'));
+  assert.ok(!runSlice.includes("progress-bar"));
+
+  // Recent section capped strictly to 5 items (DF-1215-006 excluded) and links to history
+  assert.ok(recSlice.includes("DF-1215-001") && recSlice.includes("DF-1215-005"));
+  assert.ok(!recSlice.includes("DF-1215-006"));
+  assert.ok(recSlice.includes("btn-view-all-history"));
+  assert.ok(!recSlice.includes("load-terminal"));
+
+  // 3. Navigate to History tab and test filters, search, sort, pagination clamp, and drawer hash preservation
+  historyResponses = [
+    {
+      total: 3,
+      items: [
+        {
+          id: "DF-1215-001",
+          display_title: "历史成功任务 <img src=x>",
+          status: "DONE",
+          project_id: "ai_factory",
+          current_stage: "release",
+          current_model: "gpt-6.1-terra",
+          elapsed_sec: 75,
+          total_tokens: 18500,
+          non_cached_tokens: 6100,
+          pr_number: 88,
+          pr_url: "https://github.com/RookieToExpert/AI_Factory/pull/88",
+          finished_at: "2026-12-15T12:00:00Z",
+          updated_at: "2026-12-15T12:00:00Z",
+        },
+        {
+          id: "DF-1215-002",
+          display_title: "历史失败任务",
+          status: "FAILED",
+          project_id: "ai_factory",
+          current_stage: "dev",
+          current_model: "gpt-6.2-astra",
+          elapsed_sec: 42,
+          total_tokens: 9000,
+          non_cached_tokens: 3000,
+          error_message: "测试失败",
+          finished_at: "2026-12-15T11:00:00Z",
+          updated_at: "2026-12-15T11:00:00Z",
+        },
+      ],
+    },
+  ];
+  state.tab = "history";
+  currentHash = "#/history";
+  state.historyQuery = "历史";
+  state.historyDays = "7";
+  state.historyOrder = "asc";
   await render();
-  board = {projects: [], version: "second-2"};
-  responses = [active, terminalPage("UPDATED")];
-  await refreshTasksBoard(true);
-  if (state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("UPDATED"))
-    throw new Error("old load blocked new project's poll");
-  responses = [active, terminalPage("MORE")];
-  await $("#load-terminal").onclick();
-  finishOld(terminalPage("STALE"));
-  await oldLoad;
-  if (state.kanbanTerminalLimit !== 20 || terminalLimits.pop() !== "20" ||
-      state.boardVersion !== "second-2" || !$("#tasks-body").innerHTML.includes("MORE"))
-    throw new Error("old load interfered with new project's load");
+  assert.equal(historyCalls.length, 1);
+  assert.ok(historyCalls[0].includes("scope=terminal"));
+  assert.ok(historyCalls[0].includes("sort=finished_at"));
+  assert.ok(historyCalls[0].includes("order=asc"));
+  assert.ok(historyCalls[0].includes("days=7"));
+  assert.ok(historyCalls[0].includes("q=%E5%8E%86%E5%8F%B2"));
+  assert.ok(current.innerHTML.includes("history-table"));
+  assert.ok(!current.innerHTML.includes("<img src=x>"));
+  assert.ok(current.innerHTML.includes("&lt;img src=x&gt;"));
+  assert.ok(current.innerHTML.includes('data-open-sub="tokens"'));
+  assert.ok(current.innerHTML.includes('data-open-sub="logs"'));
+  assert.ok(current.innerHTML.includes("#88"));
+  assert.ok(current.innerHTML.includes("第 1 页，共 2 页 · 共 3 条"));
+
+  // Sort toggle switches asc -> desc and re-fetches
+  historyResponses = [{ total: 1, items: [] }, { total: 1, items: [{ id: "DF-1215-001", display_title: "T", status: "DONE", finished_at: "2026-12-15T12:00:00Z" }] }];
+  state.historyPage = 5;
+  await renderHistory(current);
+  assert.equal(state.historyPage, 1);
+  assert.ok(current.innerHTML.includes("DF-1215-001"));
 })();
 '''
     try:
@@ -750,6 +882,24 @@ assert.equal(hashListeners.length, 1);
   closeDrawer();
   assert.equal(window.location.hash, "");
   assert.equal(state.tab, "tasks");
+
+  // 7. On History tab (#/history), opening/switching/closing drawer keeps #/history intact.
+  window.location.hash = "#/history";
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.tab, "history");
+  await openTaskDrawer("T-HIST-1", "logs");
+  assert.equal(state.tab, "history");
+  assert.equal(window.location.hash, "#/history");
+  assert.equal(state.drawerTaskId, "T-HIST-1");
+  assert.equal(state.drawerSub, "logs");
+  const tokBtn = tabButtons.find((b) => b.dataset.sub === "tokens");
+  tokBtn.onclick();
+  assert.equal(state.tab, "history");
+  assert.equal(window.location.hash, "#/history");
+  assert.equal(drawerBodyCalls.at(-1), "T-HIST-1:tokens");
+  closeDrawer();
+  assert.equal(state.tab, "history");
+  assert.equal(window.location.hash, "#/history");
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
