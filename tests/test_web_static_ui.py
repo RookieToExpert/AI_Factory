@@ -79,6 +79,11 @@ def test_static_ui_contract_and_contrast():
     assert ".card-stack>.card-body{flex:1;min-width:0;overflow-wrap:anywhere}" in css
     assert ".card-stack>.card-actions{margin-top:auto}" in css
     assert ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}" in css
+    # Narrow-screen grid/card constraints prevent long activity text from causing horizontal overflow
+    assert ".agent-card{position:relative;min-width:0;" in css
+    assert ".agent-grid{grid-template-columns:minmax(0,1fr)}" in css
+    assert ".agent-meta-grid{grid-template-columns:minmax(0,1fr)}" in css
+    assert ".recent-main{width:100%}" in css
     # Old 5-column collapsible kanban CSS/JS must be removed
     for legacy in (".kanban.is-terminal-collapsed", "kanbanTerminalCollapsed", "kanbanTerminalLimit", "load-terminal"):
         assert legacy not in css + js

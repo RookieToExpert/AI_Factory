@@ -85,8 +85,8 @@ a{color:var(--signal)}
 /* Workbench four-section control surface & independent history table */
 .stat-card-action{width:100%;border:1px solid var(--line);color:inherit;text-align:left;cursor:pointer;transition:border-color var(--dur-fast),background var(--dur-fast)}
 .stat-card-action:hover{border-color:var(--signal);background:var(--surface-2)}
-.overview-strip{display:grid;grid-template-columns:repeat(4,minmax(160px,1fr));gap:10px;margin-bottom:18px}
-.ov-card{background:var(--surface-1);border:1px solid var(--line);border-radius:var(--r-panel);padding:12px 14px;display:flex;flex-direction:column;gap:4px}
+.overview-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:18px}
+.ov-card{min-width:0;background:var(--surface-1);border:1px solid var(--line);border-radius:var(--r-panel);padding:12px 14px;display:flex;flex-direction:column;gap:4px}
 .ov-card-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .ov-value{font-family:'IBM Plex Mono','SFMono-Regular',monospace;font-size:26px;font-weight:600;line-height:1.15;color:var(--text)}
 .ov-card[data-tone=run] .ov-value{color:var(--run)}
@@ -106,7 +106,7 @@ a{color:var(--signal)}
 .section-empty{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:40px;padding:8px 14px;border:1px dashed var(--line);border-radius:var(--r-panel);background:color-mix(in srgb,var(--surface-1) 60%,transparent);color:var(--text-2);font-size:var(--fs-13)}
 
 .agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.agent-card{position:relative;display:flex;flex-direction:column;gap:10px;padding:14px 14px 12px 16px;border:1px solid var(--line);border-radius:var(--r-panel);background:var(--surface-1);cursor:pointer;transition:border-color var(--dur-fast),background var(--dur-fast)}
+.agent-card{position:relative;min-width:0;display:flex;flex-direction:column;gap:10px;padding:14px 14px 12px 16px;border:1px solid var(--line);border-radius:var(--r-panel);background:var(--surface-1);cursor:pointer;transition:border-color var(--dur-fast),background var(--dur-fast)}
 .agent-card:before{content:'';position:absolute;left:-1px;top:-1px;bottom:-1px;width:3px;border-radius:var(--r-panel) 0 0 var(--r-panel);background:var(--run)}
 .agent-card.is-attention{border-color:color-mix(in srgb,var(--signal) 42%,var(--line))}
 .agent-card.is-attention:before{background:var(--signal)}
@@ -159,12 +159,13 @@ a{color:var(--signal)}
 .drawer-id-code{font-family:'IBM Plex Mono','SFMono-Regular',monospace;font-size:var(--fs-12);color:var(--text-2)}
 
 @media(max-width:1080px){
-  .agent-grid{grid-template-columns:1fr}
+  .agent-grid{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:900px){
   .overview-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .agent-meta-grid{grid-template-columns:1fr}
+  .agent-meta-grid{grid-template-columns:minmax(0,1fr)}
   .recent-row{flex-direction:column;align-items:flex-start}
+  .recent-main{width:100%}
   .recent-meta{width:100%;justify-content:space-between;flex-wrap:wrap}
   .search-group{width:100%}
   .search-group input{flex:1;min-width:0}
