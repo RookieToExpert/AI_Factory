@@ -845,6 +845,60 @@ class TaskStore:
             ).fetchall()
             return [Task(**dict(r)) for r in rows]
 
+    def claim_queued_task(self, task_id: str) -> Task | None:
+        """Atomically transition a `QUEUED` task to `PLANNING` and record `plan_started`.
+
+        Uses a conditional SQLite UPDATE (`WHERE id = ? AND status = 'QUEUED'`) in a single
+        transaction so concurrent workers (including multiple instances sharing the same
+        `state.db`) can claim a queued task at most once and never resurrect a cancelled task.
+        """
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'PLANNING',
+                    paused_stage = NULL,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'QUEUED'
+                """,
+                (now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            conn.execute(
+                """
+                INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                VALUES (?, 'PLANNING', 'plan_started', ?, NULL, ?)
+                """,
+                (task_id, "已获取规划并发槽位，开始分诊与方案规划", now),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def cancel_claimed_plan_if_planning(self, task_id: str) -> Task | None:
+        """Ensure a task cancelled concurrently with `claim_queued_task` stays `CANCELLED`.
+
+        Conditionally updates only when `status = 'PLANNING'` so an already-committed
+        `cancel_task` write (with its `error_message` / `finished_at`) is preserved untouched.
+        """
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'CANCELLED',
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND status = 'PLANNING'
+                """,
+                (now, now, task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
     def get_issue_task_manual_tier(self, task_id: str) -> str | None:
         """Read persisted `manual_tier` from the task's `issue_synced`/`issue_resynced` event payload."""
         with self._lock, self._connect() as conn:

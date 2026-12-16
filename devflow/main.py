@@ -148,7 +148,6 @@ def cmd_web(args: argparse.Namespace) -> int:
         cfg = replace(cfg, web=replace(cfg.web, host=args.host or cfg.web.host, port=args.port or cfg.web.port))
     _setup_logging(cfg.logs_dir)
     store = TaskStore(cfg.db_path)
-    store.recover_interrupted_on_boot()
     orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False))
     scheduler = ScheduleRunner(orch).start()
     issue_syncer = IssueSyncRunner(orch).start()

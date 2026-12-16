@@ -631,12 +631,12 @@ class IssueSyncRunner:
 
     def _run_plan_safe(self, task_id: str, manual_tier: str | None) -> None:
         try:
+            if hasattr(self.orch, "registry") and self.orch.registry.is_cancelled(task_id):
+                return
             task = self.orch.store.get_task(task_id)
             if task is None or task.status in {"DONE", "FAILED", "CANCELLED"}:
                 return
-            if task.status == "QUEUED" and hasattr(self.orch, "registry") and self.orch.registry.is_cancelled(task_id):
-                return
-            self.orch.run_plan_stage(task_id, manual_tier=manual_tier)
+            self.orch.run_plan_stage(task_id, manual_tier=manual_tier, from_queue=True)
         except Exception as exc:
             log.exception("Async plan stage failed for issue task %s", task_id)
             if hasattr(self.orch, "fail_task"):

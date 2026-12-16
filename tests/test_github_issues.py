@@ -1141,3 +1141,302 @@ def test_restart_recovery_preserves_queued_requeues_idempotently_and_keeps_manua
             assert any(e["kind"] == "queue_recovered" for e in store.list_events(t_legacy.id))
     finally:
         syncer.stop()
+
+
+def test_dual_issue_sync_runners_shared_store_claim_each_queued_task_once(tmp_path: Path):
+    """Two IssueSyncRunner instances sharing the same state.db must plan each QUEUED task at most once."""
+    import time as _time
+
+    _, cfg = _write_temp_config(tmp_path)
+    store_a = TaskStore(cfg.db_path)
+    store_b = TaskStore(cfg.db_path)
+
+    task_ids: list[str] = []
+    for num in range(301, 305):
+        t = store_a.create_issue_task(
+            chat_id="oc_test",
+            root_message_id=f"gh-rayctl-{num}-shared",
+            thread_id=f"gh-rayctl-{num}-shared",
+            project_id="rayctl",
+            request_text=f"[GitHub Issue #{num}] Shared queue item {num}",
+            preset=None,
+            issue_number=num,
+            issue_url=f"https://github.com/RookieToExpert/rayctl/issues/{num}",
+            title=f"Shared queue item {num}",
+            initial_status="QUEUED",
+        )
+        assert t is not None
+        task_ids.append(t.id)
+
+    planned_calls: list[str] = []
+    call_lock = threading.Lock()
+    claim_gate = threading.Event()
+
+    # Force both runners to read list_queued_issue_tasks before either claims a row
+    orig_claim_a = store_a.claim_queued_task
+    orig_claim_b = store_b.claim_queued_task
+
+    def _gated_claim_a(tid: str):
+        claim_gate.wait(timeout=5.0)
+        return orig_claim_a(tid)
+
+    def _gated_claim_b(tid: str):
+        claim_gate.wait(timeout=5.0)
+        return orig_claim_b(tid)
+
+    class _CountingPlanRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            with call_lock:
+                planned_calls.append(task_id)
+            return RunResult(
+                data={
+                    "status": "ok",
+                    "project_id": "rayctl",
+                    "title": f"Planned {task_id}",
+                    "summary": "OK",
+                    "architecture_notes": "",
+                    "files_to_change": [],
+                    "implementation_steps": [],
+                    "acceptance_criteria": [],
+                    "risks": [],
+                    "question": "",
+                },
+                raw_output="{}",
+                duration_sec=0.05,
+                cli=role_cfg.cli,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+            )
+
+    orch_a = Orchestrator(
+        cfg,
+        store_a,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_CountingPlanRunner(),
+        registry=ProcessRegistry(),
+    )
+    orch_b = Orchestrator(
+        cfg,
+        store_b,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_CountingPlanRunner(),
+        registry=ProcessRegistry(),
+    )
+    syncer_a = IssueSyncRunner(orch_a, max_workers=4, fetcher=lambda _c, _p: [])
+    syncer_b = IssueSyncRunner(orch_b, max_workers=4, fetcher=lambda _c, _p: [])
+    try:
+        with (
+            patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path),
+            patch.object(store_a, "claim_queued_task", side_effect=_gated_claim_a),
+            patch.object(store_b, "claim_queued_task", side_effect=_gated_claim_b),
+        ):
+            enq_a = syncer_a.recover_queued_tasks()
+            enq_b = syncer_b.recover_queued_tasks()
+            assert sorted(enq_a) == sorted(task_ids)
+            assert sorted(enq_b) == sorted(task_ids)
+
+            # Release both pools simultaneously to race on SQLite atomic claim
+            claim_gate.set()
+
+            deadline = _time.monotonic() + 10.0
+            while _time.monotonic() < deadline:
+                if all(store_a.get_task(tid).status == "AWAITING_GO" for tid in task_ids):
+                    break
+                _time.sleep(0.05)
+
+            # Wait briefly for any racing duplicate workers to finish returning
+            _time.sleep(0.2)
+
+            assert all(store_a.get_task(tid).status == "AWAITING_GO" for tid in task_ids)
+            assert sorted(planned_calls) == sorted(task_ids)
+            for tid in task_ids:
+                started_events = [e for e in store_a.list_events(tid) if e["kind"] == "plan_started"]
+                assert len(started_events) == 1
+
+            # Calling run_plan_stage(from_queue=True) again on an AWAITING_GO task must be a no-op
+            before_count = len(planned_calls)
+            res_noop = orch_b.run_plan_stage(task_ids[0], from_queue=True)
+            assert res_noop.status == "AWAITING_GO"
+            assert len(planned_calls) == before_count
+    finally:
+        claim_gate.set()
+        syncer_a.stop()
+        syncer_b.stop()
+
+
+def test_dequeue_and_cancel_task_interleaving_never_resurrects(tmp_path: Path):
+    """Interleaving cancel_task with queued dequeue must never clear_cancel or resurrect task to PLANNING."""
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+
+    llm_calls: list[str] = []
+
+    class _FailIfCalledRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            llm_calls.append(task_id)
+            raise AssertionError(f"Cancelled task {task_id} must not invoke LLM")
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_FailIfCalledRunner(),
+        registry=ProcessRegistry(),
+    )
+
+    # Case 1: cancel_task commits right between pre-claim is_cancelled check and claim_queued_task
+    t1 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-401-a",
+        thread_id="gh-rayctl-401-a",
+        project_id="rayctl",
+        request_text="[GitHub Issue #401] Race window A",
+        preset=None,
+        issue_number=401,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/401",
+        title="Race window A",
+        initial_status="QUEUED",
+    )
+    assert t1 is not None
+    orig_claim = store.claim_queued_task
+
+    def _cancel_before_claim(tid: str):
+        orch.cancel_task(tid, "cancelled during dequeue")
+        return orig_claim(tid)
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path),
+        patch.object(store, "claim_queued_task", side_effect=_cancel_before_claim),
+    ):
+        res1 = orch.run_plan_stage(t1.id, from_queue=True)
+    assert res1.status == "CANCELLED"
+    assert res1.error_message == "cancelled during dequeue"
+    assert orch.registry.is_cancelled(t1.id) is True
+    assert store.get_task(t1.id).status == "CANCELLED"
+    assert llm_calls == []
+
+    # Case 2: registry.cancel fires right before claim_queued_task wins SQLite UPDATE, before cancel_task writes DB
+    t2 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-402-a",
+        thread_id="gh-rayctl-402-a",
+        project_id="rayctl",
+        request_text="[GitHub Issue #402] Race window B",
+        preset=None,
+        issue_number=402,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/402",
+        title="Race window B",
+        initial_status="QUEUED",
+    )
+    assert t2 is not None
+
+    def _registry_cancel_mid_claim(tid: str):
+        orch.registry.cancel(tid)
+        return orig_claim(tid)
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path),
+        patch.object(store, "claim_queued_task", side_effect=_registry_cancel_mid_claim),
+    ):
+        res2 = orch.run_plan_stage(t2.id, from_queue=True)
+    assert res2.status == "CANCELLED"
+    assert orch.registry.is_cancelled(t2.id) is True
+    assert store.get_task(t2.id).status == "CANCELLED"
+    assert llm_calls == []
+
+    # Case 3: claim_queued_task wins SQLite UPDATE, then cancel_task commits CANCELLED + reason before post-claim guard
+    t3 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-403-a",
+        thread_id="gh-rayctl-403-a",
+        project_id="rayctl",
+        request_text="[GitHub Issue #403] Race window C",
+        preset=None,
+        issue_number=403,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/403",
+        title="Race window C",
+        initial_status="QUEUED",
+    )
+    assert t3 is not None
+
+    def _cancel_right_after_claim(tid: str):
+        claimed = orig_claim(tid)
+        orch.cancel_task(tid, "cancelled right after claim")
+        return claimed
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path),
+        patch.object(store, "claim_queued_task", side_effect=_cancel_right_after_claim),
+    ):
+        res3 = orch.run_plan_stage(t3.id, from_queue=True)
+    assert res3.status == "CANCELLED"
+    assert res3.error_message == "cancelled right after claim"
+    assert orch.registry.is_cancelled(t3.id) is True
+    assert store.get_task(t3.id).status == "CANCELLED"
+    assert llm_calls == []
+
+
+def test_cmd_web_does_not_interrupt_running_tasks_on_shared_db(tmp_path: Path):
+    """Starting `devflow web` alongside a running `devflow serve` must NOT mark active tasks NEEDS_USER."""
+    import argparse
+    from devflow.main import cmd_web
+
+    cfg_path, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+
+    # Active DEVELOPING task and already-started PLANNING task owned by a running `devflow serve`
+    t_dev = store.create_task(
+        chat_id="oc_test",
+        root_message_id="om_active_dev",
+        thread_id="om_active_dev",
+        project_id="rayctl",
+        request_text="Active dev task",
+        preset=None,
+    )
+    store.update_task(t_dev.id, status="DEVELOPING")
+
+    t_plan = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-501-a",
+        thread_id="gh-rayctl-501-a",
+        project_id="rayctl",
+        request_text="Active planning task",
+        preset=None,
+        issue_number=501,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/501",
+        title="Active planning task",
+        initial_status="PLANNING",
+    )
+    assert t_plan is not None
+    store.log_event(t_plan.id, "PLANNING", "plan_started", "已获取规划并发槽位")
+
+    class _FakeThread:
+        def join(self):
+            return None
+
+    class _FakeHandle:
+        url = "http://127.0.0.1:0"
+        thread = _FakeThread()
+
+        def stop(self):
+            return None
+
+    issue_start_called = {"count": 0}
+
+    def _fake_issue_start(self):
+        issue_start_called["count"] += 1
+        return self
+
+    with (
+        patch("devflow.main.dns_fallback.install"),
+        patch("devflow.main.ScheduleRunner.start", lambda self: self),
+        patch("devflow.main.IssueSyncRunner.start", _fake_issue_start),
+        patch("devflow.main.start_web_server", return_value=_FakeHandle()),
+        patch.object(TaskStore, "recover_interrupted_on_boot", side_effect=AssertionError("cmd_web must not call recover_interrupted_on_boot")),
+    ):
+        rc = cmd_web(argparse.Namespace(config=str(cfg_path), host=None, port=None))
+
+    assert rc == 0
+    assert issue_start_called["count"] == 1
+    assert store.get_task(t_dev.id).status == "DEVELOPING"
+    assert store.get_task(t_plan.id).status == "PLANNING"

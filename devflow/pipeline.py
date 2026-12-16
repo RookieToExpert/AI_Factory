@@ -1464,23 +1464,52 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Stage 1: Supervisor Plan (agy)
     # ------------------------------------------------------------------
-    def run_plan_stage(self, task_id: str, *, manual_tier: str | None = None) -> Task:
+    def run_plan_stage(self, task_id: str, *, manual_tier: str | None = None, from_queue: bool = False) -> Task:
         with self._task_lock(task_id):
-            task = self.store.get_task(task_id)
-            assert task is not None
-            if task.status == "CANCELLED" or (task.status == "QUEUED" and self.registry.is_cancelled(task_id)):
-                return task
-            was_queued = task.status == "QUEUED"
-            self.registry.clear_cancel(task_id)
-            task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
-            if was_queued:
-                self.store.log_event(task_id, "PLANNING", "plan_started", "已获取规划并发槽位，开始分诊与方案规划")
+            if from_queue:
+                if self.registry.is_cancelled(task_id):
+                    task = self.store.get_task(task_id)
+                    assert task is not None
+                    return task
+                claimed = self.store.claim_queued_task(task_id)
+                if claimed is None:
+                    task = self.store.get_task(task_id)
+                    assert task is not None
+                    return task
+                task = claimed
+                if self.registry.is_cancelled(task_id):
+                    self.store.cancel_claimed_plan_if_planning(task_id)
+                    latest = self.store.get_task(task_id)
+                    return latest or task
+            else:
+                task = self.store.get_task(task_id)
+                assert task is not None
+                if task.status == "CANCELLED":
+                    return task
+                if task.status == "QUEUED":
+                    if self.registry.is_cancelled(task_id):
+                        return task
+                    claimed = self.store.claim_queued_task(task_id)
+                    if claimed is None:
+                        latest = self.store.get_task(task_id)
+                        assert latest is not None
+                        return latest
+                    task = claimed
+                    if self.registry.is_cancelled(task_id):
+                        self.store.cancel_claimed_plan_if_planning(task_id)
+                        latest = self.store.get_task(task_id)
+                        return latest or task
+                else:
+                    self.registry.clear_cancel(task_id)
+                    task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
             plan_ro_warnings: list[str] = []
 
             try:
                 add_dirs: list[Path] = []
                 mirror_dir: Path | None = None
                 if task.project_id and task.project_id in self.cfg.projects:
+                    if self.registry.is_cancelled(task_id):
+                        raise CancelledError(f"Task {task_id} was cancelled")
                     self.registry.set_activity(task_id, stage="plan", step_label="mirror", activity="同步代码镜像")
                     with self._mirror_lock(task.project_id):
                         mirror = ensure_clean_mirror(self.cfg, self.cfg.projects[task.project_id])
@@ -1492,7 +1521,11 @@ class Orchestrator:
                         if repo_dir.is_dir():
                             add_dirs.append(repo_dir)
 
+                if self.registry.is_cancelled(task_id):
+                    raise CancelledError(f"Task {task_id} was cancelled")
                 task = self._ensure_task_tier(task, manual_tier=manual_tier, mirror_dir=mirror_dir)
+                if self.registry.is_cancelled(task_id):
+                    raise CancelledError(f"Task {task_id} was cancelled")
                 hint_project = self.cfg.projects.get(task.project_id) if task.project_id else None
                 role_cfg, _plan_policy, _plan_tier_active = self._resolve_role_for_tier(
                     task, "supervisor", hint_project
@@ -1537,10 +1570,21 @@ class Orchestrator:
                     **extra_plan_kwargs,
                 )
             except CancelledError:
+                self.store.cancel_claimed_plan_if_planning(task_id)
                 return self.store.get_task(task_id)  # type: ignore[return-value]
             except Exception as exc:
+                if self.registry.is_cancelled(task_id):
+                    self.store.cancel_claimed_plan_if_planning(task_id)
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"总指挥生成方案出错：{exc}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            if self.registry.is_cancelled(task_id):
+                self.store.cancel_claimed_plan_if_planning(task_id)
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+            latest_after_plan = self.store.get_task(task_id)
+            if latest_after_plan is not None and latest_after_plan.status == "CANCELLED":
+                return latest_after_plan
 
             self._record_readonly_violation(task_id, "PLANNING", role_cfg, res, plan_ro_warnings)
 
