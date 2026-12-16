@@ -17,11 +17,12 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .config import AppConfig, ProjectConfig, RoleConfig, TierOverrideConfig, resolve_tier_policy
 from .deploy import run_post_merge_deploy, schedule_idle_reload
 from .feishu import IncomingMessage, Notifier
+from .github_issues import format_issue_lifecycle_comment, post_issue_comment
 from .web import task_web_url
 from .git_ops import (
     DiffStats,
@@ -222,11 +223,15 @@ class Orchestrator:
         notifier: Notifier,
         runner: CLIRunner | None = None,
         registry: ProcessRegistry | None = None,
+        issue_commenter: Callable[[AppConfig, ProjectConfig, int, str], bool] | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.notifier = notifier
         self.registry = registry or ProcessRegistry()
+        self._issue_commenter = issue_commenter or post_issue_comment
+        self._issue_comment_lock = threading.Lock()
+        self._issue_comment_sent: set[str] = set()
         if runner is None:
             self.runner = CLIRunner(cfg, self.registry, usage_recorder=self._record_token_usage)
         else:
@@ -608,14 +613,62 @@ class Orchestrator:
                 self.run_delivery_stages(task.id, start_stage=stage)
 
     # ------------------------------------------------------------------
-    # Cancel / Status helpers
+    # GitHub Issue lifecycle comment helper (non-blocking, sanitized)
+    # ------------------------------------------------------------------
+    def notify_issue_lifecycle(
+        self,
+        task: Task | None,
+        event: str,
+        *,
+        detail: str | None = None,
+        matched_by: str | None = None,
+        pr_url: str | None = None,
+        previous_task_id: str | None = None,
+        dedup_key: str | None = None,
+    ) -> bool:
+        """Post a best-effort, sanitized lifecycle status comment to the linked GitHub Issue."""
+        if task is None or task.issue_number is None or not task.project_id:
+            return False
+        project = self.cfg.projects.get(task.project_id)
+        if project is None or not project.github_issues.comment_on_issue:
+            return False
+        if dedup_key:
+            with self._issue_comment_lock:
+                if dedup_key in self._issue_comment_sent:
+                    return False
+                self._issue_comment_sent.add(dedup_key)
+        try:
+            body = format_issue_lifecycle_comment(
+                self.cfg,
+                project,
+                task,
+                event,
+                detail=detail,
+                matched_by=matched_by,
+                pr_url=pr_url,
+                previous_task_id=previous_task_id,
+            )
+            return bool(self._issue_commenter(self.cfg, project, int(task.issue_number), body))
+        except Exception as exc:
+            log.warning(
+                "Issue lifecycle comment failed for task %s (%s#%s, event=%s): %s",
+                task.id,
+                project.repository,
+                task.issue_number,
+                event,
+                exc,
+            )
+            return False
+
+    # ------------------------------------------------------------------
+    # Cancel / Fail / Status helpers
     # ------------------------------------------------------------------
     def cancel_task(self, task_id: str, reason: str = "cancelled") -> None:
         killed = self.registry.cancel(task_id)
         task = self.store.get_task(task_id)
         if not task:
             return
-        self.store.update_task(task_id, status="CANCELLED", error_message=reason)
+        updated = self.store.update_task(task_id, status="CANCELLED", error_message=reason)
         self.store.log_event(task_id, task.status, "cancelled", f"{reason} (killed_proc={killed})")
         self._log_tier_outcome(task_id, "CANCELLED")
         if task.project_id and task.worktree_path and task.project_id in self.cfg.projects:
@@ -629,6 +682,35 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=f"🛑 `{task_id}` 已终止（{reason}）。" + ("已强杀运行中的子进程。" if killed else ""),
             dedup_key=f"cancelled-{task_id}",
+        )
+        self.notify_issue_lifecycle(
+            updated,
+            "cancelled",
+            detail=reason,
+            dedup_key=f"cancelled-{task_id}",
+        )
+
+    def fail_task(self, task_id: str, reason: str = "failed") -> None:
+        killed = self.registry.cancel(task_id)
+        self.registry.clear_activity(task_id)
+        task = self.store.get_task(task_id)
+        if not task:
+            return
+        updated = self.store.update_task(task_id, status="FAILED", error_message=reason)
+        self.store.log_event(task_id, task.status, "failed", f"{reason} (killed_proc={killed})")
+        self._log_tier_outcome(task_id, "FAILED")
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=f"❌ `{task_id}` 执行失败：{reason}",
+            dedup_key=f"failed-{task_id}",
+            fallback_url=task_web_url(self.cfg, task_id, "logs"),
+        )
+        self.notify_issue_lifecycle(
+            updated,
+            "failed",
+            detail=reason,
+            dedup_key=f"failed-{task_id}",
         )
 
     # ------------------------------------------------------------------
@@ -1363,6 +1445,12 @@ class Orchestrator:
             mention_owner=True,
             fallback_url=task_web_url(self.cfg, task_id, "plan"),
         )
+        self.notify_issue_lifecycle(
+            task,
+            "needs_user",
+            detail=question,
+            dedup_key=f"needs_user-{task_id}-{stage}-{task.updated_at}",
+        )
 
     # ------------------------------------------------------------------
     # Stage 1: Supervisor Plan (agy)
@@ -1672,6 +1760,13 @@ class Orchestrator:
                 mention_owner=effective_require_approval,
                 fallback_url=task_web_url(self.cfg, task_id, "plan"),
             )
+            if effective_require_approval:
+                self.notify_issue_lifecycle(
+                    task,
+                    "awaiting_go",
+                    detail=str(stored_plan.get("summary") or stored_plan.get("title") or ""),
+                    dedup_key=f"awaiting_go-{task_id}",
+                )
 
         if not effective_require_approval:
             return self.run_delivery_stages(task_id)
@@ -2396,6 +2491,13 @@ class Orchestrator:
                             f"- 结果：{deploy_summary}"
                         ),
                         dedup_key=f"release-done-{merged_sha[:8]}",
+                    )
+                    self.notify_issue_lifecycle(
+                        task,
+                        "done",
+                        detail=str(rel_res.data.get("release_note") or ""),
+                        pr_url=task.pr_url,
+                        dedup_key=f"done-{task_id}",
                     )
                     try:
                         schedule_idle_reload(

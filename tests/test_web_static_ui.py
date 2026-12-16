@@ -909,7 +909,19 @@ def test_github_issues_ui_hooks_and_safe_link_rendering():
     js_path = STATIC / "app.js"
     js = js_path.read_text(encoding="utf-8")
     css = (STATIC / "styles.css").read_text(encoding="utf-8")
-    for hook in ("data-sync-issues", "/sync-issues", "gi_enabled", "gi_labels", "gi_title_prefix", "issue-link"):
+    for hook in (
+        "data-sync-issues",
+        "data-resync-issues",
+        "data-resync-task",
+        "/sync-issues",
+        "/resync-issue",
+        "gi_enabled",
+        "gi_labels",
+        "gi_title_prefix",
+        "gi_comment_on_issue",
+        "issue-link",
+        "drawer-terminal-bar",
+    ):
         assert hook in js or hook in css
 
     script = r'''
@@ -942,12 +954,65 @@ const html = boardTasksHtml(
       updated_at: "2026-12-16T01:00:00Z",
     },
   ],
-  [],
-  0
+  [
+    {
+      id: "DF-1216-103",
+      display_title: "Cancelled <script>xss</script> issue",
+      status: "CANCELLED",
+      project_id: "ai_factory",
+      issue_number: 44,
+      issue_url: "https://github.com/RookieToExpert/AI_Factory/issues/44",
+      can_resync_issue: true,
+      finished_at: "2026-12-16T01:05:00Z",
+    },
+    {
+      id: "DF-1216-104",
+      display_title: "Done issue",
+      status: "DONE",
+      project_id: "ai_factory",
+      issue_number: 45,
+      can_resync_issue: false,
+      finished_at: "2026-12-16T01:06:00Z",
+    },
+  ],
+  2
 );
 assert.ok(html.includes('href="https://github.com/RookieToExpert/AI_Factory/issues/42"'));
 assert.ok(html.includes("Issue #42"));
 assert.ok(html.includes("Issue #43"));
 assert.ok(!html.includes("javascript:alert(1)"));
+assert.ok(html.includes('data-resync-task="DF-1216-103"'));
+assert.ok(!html.includes('data-resync-task="DF-1216-104"'));
+assert.ok(!html.includes("<script>xss</script>"));
+assert.ok(html.includes("&lt;script&gt;xss&lt;/script&gt;"));
+
+// Verify drawer terminal action renders resync button only when can_resync_issue=true and escapes error_message
+const box = { innerHTML: "" };
+const btnStub = {};
+const $ = (sel) => (sel === "#drawer-actions" ? box : (sel === "#act-resync-issue" ? btnStub : null));
+const withBusy = (_btn, fn) => fn();
+const resyncTaskIssue = () => {};
+eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexOf("async function resyncTaskIssue(")));
+
+renderDrawerActions({
+  id: "DF-1216-103",
+  status: "CANCELLED",
+  issue_number: 44,
+  can_resync_issue: true,
+  error_message: "<img src=x onerror=alert(1)>",
+});
+assert.ok(box.innerHTML.includes('id="act-resync-issue"'));
+assert.ok(box.innerHTML.includes("重新同步 Issue #44"));
+assert.ok(!box.innerHTML.includes("<img src=x"));
+assert.ok(box.innerHTML.includes("&lt;img src=x"));
+
+renderDrawerActions({
+  id: "DF-1216-104",
+  status: "DONE",
+  issue_number: 45,
+  can_resync_issue: false,
+  error_message: "",
+});
+assert.ok(!box.innerHTML.includes('id="act-resync-issue"'));
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)

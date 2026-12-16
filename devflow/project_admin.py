@@ -78,6 +78,7 @@ def _validate_github_issues(raw: Any) -> dict[str, Any]:
 
     require_approval = bool(raw.get("require_approval", True))
     auto_close = bool(raw.get("auto_close", True))
+    comment_on_issue = bool(raw.get("comment_on_issue", True))
 
     if enabled and not labels and not title_prefix:
         raise ValueError("开启 GitHub Issues 同步时，labels 与 title_prefix 至少需填写一项")
@@ -91,6 +92,7 @@ def _validate_github_issues(raw: Any) -> dict[str, Any]:
         "poll_interval_sec": poll_interval_sec,
         "require_approval": require_approval,
         "auto_close": auto_close,
+        "comment_on_issue": comment_on_issue,
     }
 
 
