@@ -903,3 +903,51 @@ assert.equal(hashListeners.length, 1);
 })();
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_github_issues_ui_hooks_and_safe_link_rendering():
+    js_path = STATIC / "app.js"
+    js = js_path.read_text(encoding="utf-8")
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    for hook in ("data-sync-issues", "/sync-issues", "gi_enabled", "gi_labels", "gi_title_prefix", "issue-link"):
+        assert hook in js or hook in css
+
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+eval(source.slice(source.indexOf("const STATUS_META"), source.indexOf("function parseHash")));
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("function fmtTime("), source.indexOf("let toastTimer")));
+eval(source.slice(source.indexOf("function boardTasksHtml("), source.indexOf("function bindTaskCards")));
+
+const html = boardTasksHtml(
+  [
+    {
+      id: "DF-1216-101",
+      display_title: "Safe issue",
+      status: "AWAITING_GO",
+      project_id: "ai_factory",
+      issue_number: 42,
+      issue_url: "https://github.com/RookieToExpert/AI_Factory/issues/42",
+      updated_at: "2026-12-16T01:00:00Z",
+    },
+    {
+      id: "DF-1216-102",
+      display_title: "Unsafe url issue",
+      status: "AWAITING_GO",
+      project_id: "ai_factory",
+      issue_number: 43,
+      issue_url: "javascript:alert(1)",
+      updated_at: "2026-12-16T01:00:00Z",
+    },
+  ],
+  [],
+  0
+);
+assert.ok(html.includes('href="https://github.com/RookieToExpert/AI_Factory/issues/42"'));
+assert.ok(html.includes("Issue #42"));
+assert.ok(html.includes("Issue #43"));
+assert.ok(!html.includes("javascript:alert(1)"));
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)

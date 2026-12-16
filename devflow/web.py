@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from .feishu import IncomingMessage
+from .github_issues import IssueSyncRunner
 from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
 from .workflows import save_workflow, delete_workflow
 from .scheduler import ScheduleRunner, validate_cron
@@ -343,7 +344,7 @@ def _workflow_dict(w):
 _BOARD_TASK_KEYS = (
     "id", "title", "display_title", "status", "paused_stage", "project_id",
     "created_at", "updated_at", "finished_at", "request_text", "pr_number",
-    "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
+    "pr_url", "issue_number", "issue_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
     "rework_count", "tier", "tier_reason", "tier_source",
     "total_tokens", "non_cached_tokens", "token_summary",
     "current_stage", "current_step_label", "current_model", "current_cli", "current_effort",
@@ -642,7 +643,8 @@ class WebServerHandle:
     def stop(self): self.server.shutdown(); self.thread.join(timeout=2); self.server.server_close()
 
 
-def make_handler(orch, scheduler):
+def make_handler(orch, scheduler, issue_syncer=None):
+    issue_syncer = issue_syncer or IssueSyncRunner(orch)
     cfg = orch.cfg
     class Handler(BaseHTTPRequestHandler):
         server_version = "DevFlowWeb/1.0"
@@ -917,6 +919,8 @@ def make_handler(orch, scheduler):
                 return
             if path == "/api/projects":
                 result = []
+                synced_counts = orch.store.count_synced_issues_by_project() if hasattr(orch.store, "count_synced_issues_by_project") else {}
+                sync_statuses = issue_syncer.snapshot_status() if issue_syncer else {}
                 for p in orch.cfg.projects.values():
                     mirror = cfg.repos_dir / p.id
                     last_commit = None
@@ -925,7 +929,7 @@ def make_handler(orch, scheduler):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -1004,6 +1008,20 @@ def make_handler(orch, scheduler):
                 try:
                     report = verify_project_baseline(orch.cfg, orch.cfg.projects[pid])
                     return self._send(200, {"id": pid, "passed": report.passed, "summary": report.summary, "output": report.output[-12000:]})
+                except Exception as exc:
+                    return self._send(400, {"error": str(exc)})
+            m = re.fullmatch(r"/api/projects/([^/]+)/sync-issues", path)
+            if m:
+                pid = m.group(1)
+                if pid not in orch.cfg.projects:
+                    return self._send(404, {"error": "project not found"})
+                try:
+                    return self._send(200, issue_syncer.sync_project(pid, async_plan=True))
+                except Exception as exc:
+                    return self._send(400, {"error": str(exc)})
+            if path == "/api/issues/sync":
+                try:
+                    return self._send(200, issue_syncer.sync_all(async_plan=True))
                 except Exception as exc:
                     return self._send(400, {"error": str(exc)})
             m = re.fullmatch(r"/api/projects/([^/]+)/sync", path)
@@ -1102,8 +1120,9 @@ def make_handler(orch, scheduler):
     return Handler
 
 
-def start_web_server(orch, scheduler=None, host=None, port=None):
+def start_web_server(orch, scheduler=None, host=None, port=None, issue_syncer=None):
     scheduler = scheduler or ScheduleRunner(orch)
+    issue_syncer = issue_syncer or IssueSyncRunner(orch)
     host = orch.cfg.web.host if host is None else host
     port = orch.cfg.web.port if port is None else port
-    server=ThreadingHTTPServer((host,port),make_handler(orch,scheduler)); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start(); return WebServerHandle(server,thread)
+    server=ThreadingHTTPServer((host,port),make_handler(orch,scheduler,issue_syncer=issue_syncer)); thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start(); return WebServerHandle(server,thread)

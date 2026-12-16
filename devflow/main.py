@@ -13,6 +13,7 @@ from . import dns_fallback
 from .config import load_config
 from .feishu import IncomingMessage, Notifier, run_supervisor_ws
 from .git_ops import ensure_clean_mirror, verify_project_baseline
+from .github_issues import IssueSyncRunner
 from .pipeline import Orchestrator
 from .runners import build_subprocess_env
 from .store import TaskStore
@@ -131,8 +132,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     orch = Orchestrator(cfg=cfg, store=store, notifier=notifier)
     scheduler = ScheduleRunner(orch).start()
+    issue_syncer = IssueSyncRunner(orch).start()
     if cfg.web.enabled:
-        handle = start_web_server(orch, scheduler)
+        handle = start_web_server(orch, scheduler, issue_syncer=issue_syncer)
         logging.getLogger("devflow.web").info("Web console listening at %s", handle.url)
     run_supervisor_ws(cfg.feishu, orch.handle_incoming, attachments_dir=cfg.attachments_dir)
     return 0
@@ -147,11 +149,13 @@ def cmd_web(args: argparse.Namespace) -> int:
     _setup_logging(cfg.logs_dir)
     orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False))
     scheduler = ScheduleRunner(orch).start()
-    handle = start_web_server(orch, scheduler)
+    issue_syncer = IssueSyncRunner(orch).start()
+    handle = start_web_server(orch, scheduler, issue_syncer=issue_syncer)
     print(handle.url, flush=True)
     try:
         handle.thread.join()
     except KeyboardInterrupt:
+        issue_syncer.stop()
         handle.stop()
     return 0
 

@@ -185,6 +185,16 @@ projects:
     # sensitive_paths:
     #   - "devflow/web.py"
     #   - "**/auth/*"
+    # GitHub Issues 自动同步（默认关闭；开启时 labels 与 title_prefix 至少保留一项）
+    # github_issues:
+    #   enabled: false
+    #   labels: ["devflow"]
+    #   title_prefix: "[devflow]"
+    #   ignore_labels: ["wontfix", "duplicate", "invalid", "hold"]
+    #   allowed_authors: []  # 留空时：打标放行，仅标题前缀仅放行仓库 Owner
+    #   poll_interval_sec: 300
+    #   require_approval: true
+    #   auto_close: true
     deploy:
       type: none
       # Optional post-deploy live verification (supported on all deploy types):

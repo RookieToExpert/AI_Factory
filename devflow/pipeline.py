@@ -1450,7 +1450,12 @@ class Orchestrator:
                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
-            pid = str(plan.get("project_id", "")).strip()
+            if task.issue_number is not None and task.project_id and task.project_id in self.cfg.projects:
+                pid = task.project_id
+                plan = dict(plan)
+                plan["project_id"] = pid
+            else:
+                pid = str(plan.get("project_id", "")).strip()
             if pid not in self.cfg.projects:
                 ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                 self._pause_for_user(
@@ -1588,7 +1593,12 @@ class Orchestrator:
                                 q = revised_plan.get("question") or revised_plan.get("summary") or "总指挥修订方案时需要你补充需求细节。"
                                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                                 return self.store.get_task(task_id)  # type: ignore[return-value]
-                            new_pid = str(revised_plan.get("project_id", "")).strip()
+                            if task.issue_number is not None and task.project_id and task.project_id in self.cfg.projects:
+                                new_pid = task.project_id
+                                revised_plan = dict(revised_plan)
+                                revised_plan["project_id"] = new_pid
+                            else:
+                                new_pid = str(revised_plan.get("project_id", "")).strip()
                             if new_pid not in self.cfg.projects:
                                 ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
                                 self._pause_for_user(
@@ -1623,10 +1633,14 @@ class Orchestrator:
             if review_record is not None:
                 stored_plan["_review"] = review_record
 
+            effective_require_approval = bool(
+                self.cfg.pipeline.require_plan_approval
+                or (task.issue_number is not None and target_project.github_issues.require_approval)
+            )
             plan_update: dict[str, Any] = {
                 "project_id": pid,
                 "plan_json": json.dumps(stored_plan, ensure_ascii=False),
-                "status": "AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
+                "status": "AWAITING_GO" if effective_require_approval else "DEVELOPING",
                 "last_question": None,
             }
             plan_title = re.sub(r"\s+", " ", str(stored_plan.get("title") or "")).strip()[:80]
@@ -1655,11 +1669,11 @@ class Orchestrator:
                 parent_message_id=task.root_message_id,
                 text=plan_card_brief,
                 dedup_key=f"plan-{task.updated_at}",
-                mention_owner=self.cfg.pipeline.require_plan_approval,
+                mention_owner=effective_require_approval,
                 fallback_url=task_web_url(self.cfg, task_id, "plan"),
             )
 
-        if not self.cfg.pipeline.require_plan_approval:
+        if not effective_require_approval:
             return self.run_delivery_stages(task_id)
         return self.store.get_task(task_id)  # type: ignore[return-value]
 
@@ -1950,12 +1964,21 @@ class Orchestrator:
                 # Push & open/update GitHub PR
                 try:
                     self.registry.set_activity(task_id, stage="dev", step_label=f"pr-r{round_num}", activity="推送分支与更新 PR")
+                    issue_section = ""
+                    close_section = ""
+                    if task.issue_number is not None:
+                        issue_ref = task.issue_url or f"#{task.issue_number}"
+                        issue_section = f"**关联 Issue**：{issue_ref}\n\n"
+                        if project.github_issues.auto_close:
+                            close_section = f"\nCloses #{task.issue_number}\n"
                     pr_body = (
                         f"## DevFlow Task `{task_id}`\n\n"
+                        f"{issue_section}"
                         f"**需求**：{task.request_text}\n\n"
                         f"**方案摘要**：{plan.get('summary', '')}\n\n"
                         f"**开发摘要 (r{round_num})**：{last_dev_result.get('summary', '')}\n\n"
                         f"**编排器独立测试**：{test_report.summary}\n"
+                        f"{close_section}"
                     )
                     pr_number, pr_url = push_and_upsert_pr(
                         self.cfg, project, wt_path, branch, f"[{task_id}] {plan.get('title', 'DevFlow PR')}", pr_body
@@ -2509,10 +2532,15 @@ class Orchestrator:
         risk_block = ("\n⚠️ **风险点**：\n" + "\n".join(f"  - {r}" for r in risks)) if risks else ""
         review_block = self._format_plan_review_section(plan, brief=False)
         ro_block = ("\n\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
+        proj_for_card = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        need_approval = bool(
+            self.cfg.pipeline.require_plan_approval
+            or (task.issue_number is not None and proj_for_card and proj_for_card.github_issues.require_approval)
+        )
         footer = (
             "\n\n👉 **请确认**：在本话题回复 `go`（或 `@supervisor go`）开始自动开发→审核→合并发布；"
             "直接回复修改意见可重出 Plan；回复 `cancel` 取消。"
-            if self.cfg.pipeline.require_plan_approval
+            if need_approval
             else ""
         )
         tier_line = self._format_tier_line(task)
@@ -2546,9 +2574,14 @@ class Orchestrator:
         review_block = self._format_plan_review_section(plan, brief=True)
         ro_block = ("\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
         tier_line = self._format_tier_line(task)
+        proj_for_brief = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        need_approval = bool(
+            self.cfg.pipeline.require_plan_approval
+            or (task.issue_number is not None and proj_for_brief and proj_for_brief.github_issues.require_approval)
+        )
         footer = (
             "👉 回复 `go` 开始自动开发→审核→合并发布；直接回复修改意见可修订方案；回复 `cancel` 取消。"
-            if self.cfg.pipeline.require_plan_approval
+            if need_approval
             else ""
         )
         return (
