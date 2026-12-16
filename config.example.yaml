@@ -196,13 +196,59 @@ projects:
     #   require_approval: true
     #   auto_close: true
     #   comment_on_issue: true  # 任务关键生命周期自动向 GitHub Issue 回帖同步进展（仅在配置 web.public_url 时附深链，不泄露局域网 IP）
-    deploy:
-      type: none
-      # Optional post-deploy live verification (supported on all deploy types):
-      # health_checks:
-      #   - {url: "http://127.0.0.1:8787/api/tasks?paged=1", expect_status: 200, expect_json_keys: [items, total]}
-      # Optional deferred daemon reload when no tasks are active:
-      # reload_when_idle_cmd: [launchctl, kickstart, -k, "gui/501/local.devflow"]
+    # 多发布方案（Release Recipes，优先于旧版 deploy；未配置时自动将旧 deploy 映射为 legacy recipe）
+    release:
+      default: merge_only
+      recipes:
+        # 1) 只合并代码，不触发任何远端部署、健康检查或空闲重载
+        merge_only:
+          type: none
+          description: 仅合并代码到主干，不触发远端发布
+        # 2) 远端部署（支持 command / ssh_artifact / rayctl_ssh，方案级 health_checks 与 reload_when_idle_cmd 严格隔离）
+        deploy_remote:
+          type: ssh_artifact
+          description: 构建二进制并通过 SSH 上传到远端主机并执行冒烟与健康检查
+          ssh_host: deploy@example-host
+          ssh_port: 22
+          remote_bin: /usr/local/bin/example-app
+          build_cmd: [go, build, -o, "{output}", .]
+          smoke_cmd: "{remote_bin} --version >/dev/null"
+          # health_checks:
+          #   - {url: "http://127.0.0.1:8787/api/tasks?paged=1", expect_status: 200, expect_json_keys: [items, total]}
+          # reload_when_idle_cmd: [systemctl, restart, example-app]
+        # 3) 触发 GitHub Actions workflow 构建多平台安装包并核验 Release 附件
+        github_release:
+          type: github_workflow
+          description: 触发 GitHub Actions release.yml 构建跨平台安装包并创建 GitHub Release
+          workflow: release.yml
+          # ref 默认取项目 default_branch；推荐在 workflow 中声明 sha 输入并配置 sha_input 以锁定合并提交
+          # 未配置 sha_input 时，编排器会强制校验触发到的 run.headSha == merged_sha
+          sha_input: sha
+          irreversible: true
+          # allow_after_merge: false  # 不可撤回方案默认强制 manual（合并后回复 release 执行）
+          timeout_sec: 1800
+          poll_interval_sec: 15
+          fail_log_lines: 60
+          inputs:
+            version:
+              type: string
+              required: true
+              pattern: "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$"
+              description: 语义化版本号（如 1.2.0）
+            prerelease:
+              type: bool
+              default: false
+              description: 是否标记为预发布版本
+          verify:
+            tag_template: "v{version}"
+            release_assets:
+              - "*macos*.dmg"
+              - "*windows*.exe"
+            # artifacts:
+            #   - "build-checksums*"
+    # 兼容旧版单部署配置（当未配置 release 时自动映射为 release.recipes.legacy）
+    # deploy:
+    #   type: none
 
 workflows:
   standard_delivery:

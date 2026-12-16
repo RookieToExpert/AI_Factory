@@ -211,6 +211,8 @@ def _configured_model_list(cfg) -> list[str]:
 def _classify_intervention_reason(t) -> str | None:
     if t.status == "AWAITING_GO":
         return "待确认方案"
+    if t.status == "AWAITING_RELEASE":
+        return "待确认发布"
     if t.status != "NEEDS_USER":
         return None
     q = str(t.last_question or "").lower()
@@ -242,6 +244,8 @@ def _first_line(text: str | None, max_chars: int = 140) -> str | None:
 def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None, can_resync_issue=False):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
+    d["release_result"] = t.release_result
+    d["release_plan"] = (t.plan or {}).get("release_plan") if isinstance(t.plan, dict) else None
     d["tier_source"] = t.tier_source
     d["display_title"] = t.display_title
     d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
@@ -264,6 +268,12 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     elif t.status == "AWAITING_GO":
         current_stage = "plan"
         current_step_label = "plan"
+    elif t.status == "AWAITING_RELEASE":
+        current_stage = "release"
+        current_step_label = "awaiting_release"
+    elif t.status == "RELEASE_FAILED":
+        current_stage = "release"
+        current_step_label = "release_failed"
     elif t.status == "NEEDS_USER" and t.paused_stage:
         current_stage = canonical_stage(t.paused_stage)
         current_step_label = current_stage
@@ -296,6 +306,12 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     elif t.status == "AWAITING_GO":
         current_activity = "方案已就绪，等待确认开工"
         last_activity_at = hint.get("last_event_at") or t.updated_at
+    elif t.status == "AWAITING_RELEASE":
+        current_activity = "代码已合并，等待人工确认发布"
+        last_activity_at = hint.get("last_event_at") or t.updated_at
+    elif t.status == "RELEASE_FAILED":
+        current_activity = _first_line(t.error_message) or "代码已合并，发布失败（可重试）"
+        last_activity_at = t.finished_at or hint.get("last_event_at") or t.updated_at
     elif t.status == "NEEDS_USER":
         current_activity = _first_line(t.last_question) or "等待人工指示"
         last_activity_at = hint.get("last_event_at") or t.updated_at
@@ -330,7 +346,7 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     d["base_elapsed_sec"] = persisted_dur
     d["elapsed_sec"] = elapsed_sec
     d["live_started_at"] = live_started_at
-    d["needs_intervention"] = t.status in {"AWAITING_GO", "NEEDS_USER"}
+    d["needs_intervention"] = t.status in {"AWAITING_GO", "AWAITING_RELEASE", "NEEDS_USER"}
     d["intervention_reason"] = _classify_intervention_reason(t)
     d["can_resync_issue"] = bool(can_resync_issue)
     return d
@@ -346,6 +362,7 @@ _BOARD_TASK_KEYS = (
     "id", "title", "display_title", "status", "paused_stage", "project_id",
     "created_at", "updated_at", "finished_at", "request_text", "pr_number",
     "pr_url", "issue_number", "issue_url", "can_resync_issue", "has_plan_md", "latest_log_file", "last_question", "error_message",
+    "release_text", "merged_sha", "release_status", "release_plan", "release_result",
     "rework_count", "tier", "tier_reason", "tier_source",
     "total_tokens", "non_cached_tokens", "token_summary",
     "current_stage", "current_step_label", "current_model", "current_cli", "current_effort",
@@ -363,8 +380,8 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     _ensure_token_backfill(orch, cfg)
     counts = orch.store.task_status_counts()
     active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
-    non_terminal_statuses = ("PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER")
-    terminal_statuses = ("DONE", "FAILED", "CANCELLED")
+    non_terminal_statuses = ("PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "AWAITING_RELEASE", "NEEDS_USER")
+    terminal_statuses = ("DONE", "FAILED", "CANCELLED", "RELEASE_FAILED")
     projects = [{"id": p.id, "label": p.label} for p in orch.cfg.projects.values()]
 
     tasks = orch.store.list_tasks(limit, project_id=project_id)
@@ -417,7 +434,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     active_items = [cache[t.id] for t in active_objs]
     recent_terminal = [cache[t.id] for t in recent_term_objs]
     active_tasks = sum(counts.get(s, 0) for s in active_statuses)
-    attention_tasks = counts.get("AWAITING_GO", 0) + counts.get("NEEDS_USER", 0)
+    attention_tasks = counts.get("AWAITING_GO", 0) + counts.get("AWAITING_RELEASE", 0) + counts.get("NEEDS_USER", 0)
 
     summary = {
         "counts": counts,
@@ -623,7 +640,7 @@ def _cleanup_terminal_worktrees(orch) -> list[str]:
     allowed = orch.cfg.worktrees_dir.resolve()
     cleaned: list[str] = []
     for task in orch.store.list_tasks(1000):
-        if task.status not in {"DONE", "FAILED", "CANCELLED"} or not task.worktree_path:
+        if task.status not in TERMINAL_STATES or not task.worktree_path:
             continue
         path = Path(task.worktree_path).resolve()
         if path == allowed or allowed not in path.parents or not path.exists():
@@ -767,13 +784,13 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 scope = qs.get("scope", ["all"])[0]
                 if scope not in {"all", "active", "terminal"}:
                     return self._send(400, {"error": "invalid scope"})
-                known = {"PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER", "DONE", "FAILED", "CANCELLED"}
+                known = {"PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "AWAITING_RELEASE", "NEEDS_USER", "DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"}
                 raw_status = qs.get("status", [None])[0]
                 statuses = [x.strip().upper() for x in raw_status.split(",") if x.strip()] if raw_status else None
                 if statuses and any(x not in known for x in statuses):
                     return self._send(400, {"error": "invalid status"})
-                active = ["PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER"]
-                terminal = ["DONE", "FAILED", "CANCELLED"]
+                active = ["PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "AWAITING_RELEASE", "NEEDS_USER"]
+                terminal = ["DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"]
                 if scope == "active": statuses = [x for x in (statuses or active) if x in active] or ["__NO_MATCH__"]
                 if scope == "terminal": statuses = [x for x in (statuses or terminal) if x in terminal] or ["__NO_MATCH__"]
                 raw_days = qs.get("days", [None])[0]
@@ -939,7 +956,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -979,10 +996,18 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 if project_id and project_id not in orch.cfg.projects:
                     return self._send(400, {"error": "unknown project_id"})
                 preset = str(body.get("preset", "")).strip()
+                release_text = str(body.get("release_text", "") or "").strip()
                 if project_id and not orch.cfg.match_project_hint(request_text):
                     request_text = f"{project_id}: {request_text}"
                 if preset:
                     request_text = f"#{preset} {request_text}"
+                if release_text:
+                    if "\n" in release_text:
+                        request_text = f"{request_text}\n\n## 发布\n{release_text}"
+                    elif re.match(r"^(?:发布(?:方式|方案|说明)?|Release)\s*[:：]", release_text, re.IGNORECASE):
+                        request_text = f"{request_text}\n{release_text}"
+                    else:
+                        request_text = f"{request_text}\n发布：{release_text}"
                 root=f"web-{uuid.uuid4().hex[:12]}"
                 message_id = root
                 if orch.notifier.enabled:
@@ -1002,8 +1027,14 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 if not t: return self._send(404, {"error": "not found"})
                 action = str(body.get("action", "")); text = str(body.get("text", action))
                 if action == "cancel": orch.cancel_task(t.id, reason="Web Console cancel")
-                elif action in {"go", "retry", "reply"}:
-                    msg = IncomingMessage(f"web-{uuid.uuid4().hex[:12]}", t.chat_id, t.root_message_id, t.root_message_id, t.thread_id or t.root_message_id, cfg.feishu.owner_open_id, text, False)
+                elif action in {"go", "retry", "reply", "release", "skip_release"}:
+                    if action == "release":
+                        msg_text = "release"
+                    elif action == "skip_release":
+                        msg_text = "跳过发布"
+                    else:
+                        msg_text = text
+                    msg = IncomingMessage(f"web-{uuid.uuid4().hex[:12]}", t.chat_id, t.root_message_id, t.root_message_id, t.thread_id or t.root_message_id, cfg.feishu.owner_open_id, msg_text, False)
                     threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
                 else: return self._send(400, {"error": "invalid action"})
                 return self._send(202, {"ok": True})

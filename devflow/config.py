@@ -102,6 +102,36 @@ class ProjectConfig:
     shared_links: tuple[dict[str, str], ...] = ()
     sensitive_paths: tuple[str, ...] = ()
     github_issues: GitHubIssuesConfig = field(default_factory=GitHubIssuesConfig)
+    release: dict[str, Any] = field(default_factory=dict)
+    has_explicit_release: bool = False
+
+    def __post_init__(self) -> None:
+        from .release import normalize_project_release_and_deploy
+
+        raw_release = self.release if isinstance(self.release, dict) else {}
+        raw_deploy = self.deploy if isinstance(self.deploy, dict) else {}
+        is_mapped_legacy = (
+            not self.has_explicit_release
+            and isinstance(raw_release, dict)
+            and raw_release.get("default") == "legacy"
+            and isinstance(raw_release.get("recipes"), dict)
+            and set(raw_release["recipes"].keys()) == {"legacy"}
+        )
+        if is_mapped_legacy:
+            legacy_deploy = dict(raw_deploy) if raw_deploy else dict(raw_release["recipes"]["legacy"])
+            legacy_deploy.setdefault("type", "none")
+            norm_release = {"default": "legacy", "recipes": {"legacy": dict(legacy_deploy)}}
+            object.__setattr__(self, "release", norm_release)
+            object.__setattr__(self, "deploy", legacy_deploy)
+            object.__setattr__(self, "has_explicit_release", False)
+            return
+        norm_release, compat_deploy, has_explicit = normalize_project_release_and_deploy(
+            raw_release if raw_release else None,
+            raw_deploy if raw_deploy else None,
+        )
+        object.__setattr__(self, "release", norm_release)
+        object.__setattr__(self, "deploy", compat_deploy)
+        object.__setattr__(self, "has_explicit_release", bool(has_explicit or self.has_explicit_release))
 
 
 @dataclass(frozen=True)
@@ -466,7 +496,9 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 for x in (p.get("sensitive_paths") or [])
                 if str(x).strip()
             ),
-            deploy=dict(p.get("deploy", {"type": "none"})),
+            deploy=dict(p.get("deploy", {"type": "none"})) if p.get("deploy") is not None else {"type": "none"},
+            release=dict(p.get("release")) if isinstance(p.get("release"), dict) else {},
+            has_explicit_release=bool(isinstance(p.get("release"), dict) and p["release"].get("recipes")),
             default_workflow=str(p.get("default_workflow", "standard_delivery")),
             github_issues=_parse_github_issues_config(pid, p.get("github_issues")),
         )

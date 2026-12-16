@@ -66,7 +66,8 @@ const ICONS = {
 function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`; }
 const STATUS_META = {
   PLANNING: ["规划中", "run"], DEVELOPING: ["开发中", "run"], AUDITING: ["审计中", "run"], RELEASING: ["发布中", "run"],
-  AWAITING_GO: ["等待批准", "signal"], NEEDS_USER: ["需要介入", "signal"], DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], CANCELLED: ["已取消", "idle"],
+  AWAITING_GO: ["等待批准", "signal"], AWAITING_RELEASE: ["待发布", "signal"], NEEDS_USER: ["需要介入", "signal"],
+  DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], RELEASE_FAILED: ["发布失败", "danger"], CANCELLED: ["已取消", "idle"],
 };
 function statusBadge(status) { const [label, tone] = STATUS_META[status] || [status, "idle"]; return `<span class="badge" data-tone="${tone}" title="${esc(status)}">${esc(label)}</span>`; }
 
@@ -116,12 +117,14 @@ const TAB_TITLES = {
 const STATUS_BADGE = {
   PLANNING: "badge-accent",
   AWAITING_GO: "badge-warn",
+  AWAITING_RELEASE: "badge-warn",
   DEVELOPING: "badge-accent",
   AUDITING: "badge-accent",
   RELEASING: "badge-accent",
   NEEDS_USER: "badge-warn",
   DONE: "badge-ok",
   FAILED: "badge-danger",
+  RELEASE_FAILED: "badge-danger",
   CANCELLED: "badge-danger",
 };
 
@@ -748,10 +751,22 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
   };
 
   const items = Array.isArray(activeItems) ? activeItems : [];
-  const attentionItems = items.filter((t) => t.status === "AWAITING_GO" || t.status === "NEEDS_USER");
+  const attentionItems = items.filter((t) => t.status === "AWAITING_GO" || t.status === "AWAITING_RELEASE" || t.status === "NEEDS_USER");
   const runningItems = items.filter((t) => ["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(t.status));
   const recentItems = (Array.isArray(recentTerminal) ? recentTerminal : []).slice(0, 5);
   const totalTerm = Math.max(recentItems.length, Number(terminalTotal || 0));
+
+  const releasePillOf = (t) => {
+    const rp = t && t.release_plan && typeof t.release_plan === "object" ? t.release_plan : null;
+    const rr = t && t.release_result && typeof t.release_result === "object" ? t.release_result : null;
+    const recipe = (rr && rr.recipe) || (rp && rp.recipe) || "";
+    if (!recipe || recipe === "legacy") return "";
+    const verify = rr && rr.verify && typeof rr.verify === "object" ? rr.verify : null;
+    const verifyTag = verify
+      ? (verify.passed ? ` <span class="badge" data-tone="ok">核验通过</span>` : ` <span class="badge" data-tone="danger">核验失败</span>`)
+      : "";
+    return `<span class="badge release-pill mono" title="发布方案">${esc(recipe)}</span>${verifyTag}`;
+  };
 
   const renderAgentCard = (t, isAttention) => {
     const title = titleOf(t);
@@ -764,7 +779,10 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
     const elapsedText = fmtDur(t.elapsed_sec);
     const tokTotal = Number(t.total_tokens || 0);
     const needFlag = Boolean(t.needs_intervention || isAttention);
-    const reasonText = t.intervention_reason || (t.status === "AWAITING_GO" ? "待确认方案" : (t.status === "NEEDS_USER" ? "需要人工介入" : ""));
+    const reasonText = t.intervention_reason || (
+      t.status === "AWAITING_GO" ? "待确认方案"
+        : (t.status === "AWAITING_RELEASE" ? "待确认发布" : (t.status === "NEEDS_USER" ? "需要人工介入" : ""))
+    );
     return `<article class="agent-card${needFlag ? " is-attention" : ""}" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(title)}">
       <div class="agent-card-head">
         <div class="agent-title-wrap">
@@ -773,6 +791,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
             <span class="mono">${esc(t.id)}</span>
             ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
             <span class="badge">${esc(t.project_id || "未识别")}</span>
+            ${releasePillOf(t)}
             ${issueBadgeOf(t)}
             ${t.rework_count ? `<span class="muted">返工 ${Number(t.rework_count)}</span>` : ""}
           </div>
@@ -801,6 +820,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
           ${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono" onclick="event.stopPropagation()">PR #${Number(t.pr_number)}</a>` : ""}
         </div>
         <div class="agent-actions">
+          ${t.status === "AWAITING_RELEASE" ? `<button type="button" class="btn btn-sm btn-ok" data-release-task="${esc(t.id)}" data-release-label="执行发布">执行发布</button>` : ""}
           <button type="button" class="btn btn-sm" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
           <button type="button" class="btn btn-sm" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
         </div>
@@ -810,7 +830,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
 
   const renderRecentRow = (t) => {
     const title = titleOf(t);
-    const tone = t.status === "DONE" ? "ok" : (t.status === "FAILED" ? "danger" : "idle");
+    const tone = t.status === "DONE" ? "ok" : ((t.status === "FAILED" || t.status === "RELEASE_FAILED") ? "danger" : "idle");
     const tokTotal = Number(t.total_tokens || 0);
     const doneTime = t.finished_at || t.updated_at;
     return `<div class="recent-row" data-status="${esc(t.status)}" data-task-id="${esc(t.id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(title)}">
@@ -822,6 +842,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
             <span class="mono">${esc(t.id)}</span>
             ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
             <span>${esc(t.project_id || "未识别")}</span>
+            ${releasePillOf(t)}
             ${issueBadgeOf(t)}
             ${t.current_model ? `<span class="mono">${esc(t.current_model)}</span>` : ""}
           </div>
@@ -834,6 +855,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
         ${t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener" class="mono small" onclick="event.stopPropagation()">#${Number(t.pr_number)}</a>` : ""}
         <span class="muted small mono">${esc(fmtTime(doneTime))}</span>
         <span class="recent-actions">
+          ${t.status === "RELEASE_FAILED" ? `<button type="button" class="btn btn-sm btn-ok" data-release-task="${esc(t.id)}" data-release-label="重试发布">重试发布</button>` : ""}
           ${t.can_resync_issue ? `<button type="button" class="btn btn-sm btn-primary" data-resync-task="${esc(t.id)}" data-resync-issue="${Number(t.issue_number || 0)}" title="拉取最新 Issue #${Number(t.issue_number || 0)} 并重新建单">重新同步</button>` : ""}
           <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
           <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
@@ -882,6 +904,16 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
 }
 
 function bindTaskCards() {
+  $$(`[data-release-task]`).forEach((btn) => {
+    btn.onclick = async (event) => {
+      event.stopPropagation();
+      const tid = btn.dataset.releaseTask;
+      const lbl = btn.dataset.releaseLabel || "执行发布";
+      if (await confirmDialog(`确定为任务 ${tid} ${lbl}？`)) {
+        withBusy(btn, () => sendTaskAction(tid, "release", "release"));
+      }
+    };
+  });
   $$(`[data-resync-task]`).forEach((btn) => {
     btn.onclick = (event) => {
       event.stopPropagation();
@@ -939,13 +971,13 @@ async function applyBoardSnapshot(data) {
   const fallbackTasks = Array.isArray(data.tasks) ? data.tasks : [];
   const activeItems = Array.isArray(data.active_items)
     ? data.active_items
-    : fallbackTasks.filter((t) => !["DONE", "FAILED", "CANCELLED"].includes(t.status));
+    : fallbackTasks.filter((t) => !["DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"].includes(t.status));
   const recentTerminal = Array.isArray(data.recent_terminal)
     ? data.recent_terminal.slice(0, 5)
-    : fallbackTasks.filter((t) => ["DONE", "FAILED", "CANCELLED"].includes(t.status)).slice(0, 5);
+    : fallbackTasks.filter((t) => ["DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"].includes(t.status)).slice(0, 5);
   const terminalTotal = Number(
     data.terminal_total ?? (
-      Number(data.counts?.DONE || 0) + Number(data.counts?.FAILED || 0) + Number(data.counts?.CANCELLED || 0)
+      Number(data.counts?.DONE || 0) + Number(data.counts?.FAILED || 0) + Number(data.counts?.CANCELLED || 0) + Number(data.counts?.RELEASE_FAILED || 0)
     )
   );
   const focusedTaskId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.taskId : "";
@@ -979,7 +1011,7 @@ async function renderHistory(container) {
     offset: (pageNum - 1) * state.historyPageSize,
     paged: 1,
     scope: "terminal",
-    status: ["DONE", "FAILED", "CANCELLED"].includes(state.historyStatus) ? state.historyStatus : undefined,
+    status: ["DONE", "FAILED", "RELEASE_FAILED", "CANCELLED"].includes(state.historyStatus) ? state.historyStatus : undefined,
     projectId: state.historyProject || undefined,
     q: state.historyQuery || undefined,
     days: state.historyDays || undefined,
@@ -1041,6 +1073,7 @@ async function renderHistory(container) {
   const statusTabs = [
     ["terminal", "全部终态"],
     ["DONE", "已完成"],
+    ["RELEASE_FAILED", "发布失败"],
     ["FAILED", "失败"],
     ["CANCELLED", "已取消"],
   ];
@@ -1115,7 +1148,15 @@ async function renderHistory(container) {
                   ${histIssueBadge(t)}
                 </div>
               </td>
-              <td>${statusBadge(t.status)}${t.status !== "DONE" && t.error_message ? `<span class="tok-sub" title="${esc(t.error_message)}">${esc(String(t.error_message).slice(0, 28))}</span>` : ""}</td>
+              <td>${statusBadge(t.status)}${(() => {
+                const parts = [];
+                const recipe = (t.release_result && t.release_result.recipe) || (t.release_plan && t.release_plan.recipe) || "";
+                if (recipe && recipe !== "legacy") parts.push(`方案: ${recipe}`);
+                const verify = t.release_result && t.release_result.verify;
+                if (verify && typeof verify === "object") parts.push(verify.passed ? "核验通过" : "核验失败");
+                if (t.status !== "DONE" && t.error_message) parts.push(String(t.error_message).slice(0, 32));
+                return parts.length ? `<span class="tok-sub" title="${esc(t.error_message || parts.join(" · "))}">${esc(parts.join(" · "))}</span>` : "";
+              })()}</td>
               <td>${esc(t.project_id || "—")}</td>
               <td><div>${esc(stgLabel(t.current_stage))}</div><span class="tok-sub mono">${esc(t.current_model || "—")}</span></td>
               <td class="mono small">${esc(fmtDur(t.elapsed_sec))}</td>
@@ -1124,6 +1165,7 @@ async function renderHistory(container) {
               <td class="muted small mono">${esc(fmtTime(doneTime))}</td>
               <td>
                 <div class="agent-actions">
+                  ${t.status === "RELEASE_FAILED" ? `<button type="button" class="btn btn-sm btn-ok" data-release-task="${esc(t.id)}" data-release-label="重试发布">重试发布</button>` : ""}
                   ${t.can_resync_issue ? `<button type="button" class="btn btn-sm btn-primary" data-resync-task="${esc(t.id)}" data-resync-issue="${Number(t.issue_number || 0)}" title="拉取最新 Issue #${Number(t.issue_number || 0)} 并重新建单">重新同步</button>` : ""}
                   <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="plan">详情</button>
                   <button type="button" class="btn btn-sm btn-ghost" data-open-task="${esc(t.id)}" data-open-sub="logs">日志</button>
@@ -1207,6 +1249,16 @@ async function renderHistory(container) {
   const nextBtn = $("#history-next");
   if (nextBtn) nextBtn.onclick = () => { if (state.historyPage < totalPages) { state.historyPage += 1; render(); } };
 
+  $$("[data-release-task]").forEach((btn) => {
+    btn.onclick = async (event) => {
+      event.stopPropagation();
+      const tid = btn.dataset.releaseTask;
+      const lbl = btn.dataset.releaseLabel || "重试发布";
+      if (await confirmDialog(`确定为任务 ${tid} ${lbl}？`)) {
+        withBusy(btn, () => sendTaskAction(tid, "release", "release"));
+      }
+    };
+  });
   $$("[data-resync-task]").forEach((btn) => {
     btn.onclick = (event) => {
       event.stopPropagation();
@@ -1244,6 +1296,7 @@ function openNewTaskModal() {
         <div class="field"><label>思考档位</label><select name="preset"><option value="">默认</option><option value="fast">#fast（轻量）</option><option value="heavy">#heavy（深度）</option></select></div>
       </div>
       <div class="field"><label>需求描述</label><textarea name="request_text" rows="5" placeholder="清楚描述你想改的功能或修的 Bug…" required></textarea></div>
+      <div class="field"><label>发布方式（可选）</label><textarea name="release_text" rows="2" placeholder="例如：使用 github_release 打 v1.9.0，或「这次不发了」；留空则按项目默认方案"></textarea></div>
       <div class="toolbar-group" style="justify-content:flex-end">
         <button type="button" class="btn" id="cancel-new-task">取消</button>
         <button type="submit" class="btn btn-primary">提交给 Supervisor</button>
@@ -1263,6 +1316,7 @@ function openNewTaskModal() {
               project_id: fd.get("project_id") || null,
               preset: fd.get("preset") || "",
               request_text: fd.get("request_text"),
+              release_text: fd.get("release_text") || "",
             }),
           });
           closeModal();
@@ -1315,7 +1369,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity, task.merged_sha, task.release_status].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -1411,7 +1465,7 @@ async function refreshDrawer({ silent = false } = {}) {
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
-  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}`;
+  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
     const actions = $("#drawer-actions");
     actions.dataset.taskId = taskId;
@@ -1474,6 +1528,47 @@ function renderDrawerActions(task) {
     $("#act-reply").onclick = () => {
       const txt = $("#act-text").value.trim();
       if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
+    };
+  } else if (task.status === "AWAITING_RELEASE") {
+    const rp = task.release_plan || {};
+    const shaHint = task.merged_sha ? `（已合入 ${String(task.merged_sha).slice(0, 8)}）` : "";
+    box.innerHTML = `
+      <div class="small" style="color:var(--signal)">代码已合并${esc(shaHint)}，等待人工确认执行发布：方案 <code>${esc(rp.recipe || "-")}</code>${rp.irreversible ? "（不可撤回）" : ""}</div>
+      <div class="toolbar-group">
+        <button id="act-release" class="btn btn-ok">执行发布 (release)</button>
+        <button id="act-skip-release" class="btn">跳过发布并归档</button>
+      </div>
+    `;
+    $("#act-release").onclick = async () => {
+      if (await confirmDialog(`确定执行发布方案 ${rp.recipe || ""}？`)) {
+        withBusy($("#act-release"), () => sendTaskAction(task.id, "release", "release"));
+      }
+    };
+    $("#act-skip-release").onclick = async () => {
+      if (await confirmDialog("确定跳过本次发布并直接归档为完成？（代码已合并，不会回滚）")) {
+        withBusy($("#act-skip-release"), () => sendTaskAction(task.id, "skip_release", "跳过发布"));
+      }
+    };
+  } else if (task.status === "RELEASE_FAILED") {
+    const shaHint = task.merged_sha ? `（已合入 ${String(task.merged_sha).slice(0, 8)}，不回滚）` : "";
+    box.innerHTML = `
+      <div class="drawer-terminal-bar">
+        <div class="small" style="color:var(--danger)">发布失败${esc(shaHint)}${task.error_message ? `：${esc(String(task.error_message).slice(0, 180))}` : ""}</div>
+        <div class="toolbar-group">
+          <button id="act-release" class="btn btn-ok btn-sm">重试发布 (release)</button>
+          <button id="act-skip-release" class="btn btn-sm">跳过发布并归档</button>
+        </div>
+      </div>
+    `;
+    $("#act-release").onclick = async () => {
+      if (await confirmDialog("确定基于已合并代码原地重试发布？")) {
+        withBusy($("#act-release"), () => sendTaskAction(task.id, "release", "release"));
+      }
+    };
+    $("#act-skip-release").onclick = async () => {
+      if (await confirmDialog("确定跳过发布并归档为完成？")) {
+        withBusy($("#act-skip-release"), () => sendTaskAction(task.id, "skip_release", "跳过发布"));
+      }
     };
   } else if (task.status === "NEEDS_USER") {
     box.innerHTML = `
@@ -1603,11 +1698,71 @@ async function renderDrawerBody(task) {
       <div class="tok-legend">${legend}</div>
     </div>`;
   };
+  const renderReleaseSectionHtml = (task) => {
+    const rp = task.release_plan && typeof task.release_plan === "object" ? task.release_plan : null;
+    const rr = task.release_result && typeof task.release_result === "object" ? task.release_result : null;
+    const rtext = String(task.release_text || "").trim();
+    if (!rp && !rr && !rtext && !task.merged_sha) return "";
+    const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u.trim()) ? u.trim() : "");
+    const triggerMap = {
+      after_merge: "合并后自动执行 (after_merge)",
+      manual: "合并后人工触发 (manual)",
+      none: "仅合并，不触发发布 (none)",
+    };
+    const relStatusMap = {
+      awaiting: ["待发布", "signal"],
+      running: ["发布中", "run"],
+      legacy_running: ["部署中", "run"],
+      succeeded: ["发布成功", "ok"],
+      failed: ["发布失败", "danger"],
+      skipped: ["已跳过", "idle"],
+    };
+    const [stLbl, stTone] = relStatusMap[task.release_status] || [task.release_status || "", "idle"];
+    const runUrl = safeUrl(rr?.run_url);
+    const releaseUrl = safeUrl(rr?.release_url);
+    const verify = rr && rr.verify && typeof rr.verify === "object" ? rr.verify : null;
+    let verifyHtml = "";
+    if (verify) {
+      const vBadge = verify.passed
+        ? `<span class="badge" data-tone="ok">产物核验通过</span>`
+        : `<span class="badge" data-tone="danger">产物核验失败</span>`;
+      const parts = [];
+      const ra = verify.release_assets;
+      if (ra && Array.isArray(ra.expected) && ra.expected.length) {
+        parts.push(`Release 附件：匹配 ${(ra.matched || []).join(", ") || "无"}${(ra.missing || []).length ? ` · 缺失 ${ra.missing.join(", ")}` : ""}`);
+      }
+      const art = verify.artifacts;
+      if (art && Array.isArray(art.expected) && art.expected.length) {
+        parts.push(`Run 产物：匹配 ${(art.matched || []).join(", ") || "无"}${(art.missing || []).length ? ` · 缺失 ${art.missing.join(", ")}` : ""}`);
+      }
+      if (Array.isArray(verify.errors) && verify.errors.length) {
+        parts.push(verify.errors.join("；"));
+      }
+      verifyHtml = `<div class="release-row">${vBadge} <span class="small">${esc(parts.join(" | ") || "")}</span></div>`;
+    }
+    return `<div class="release-card">
+      <div class="release-card-head">
+        <strong>发布计划与执行结果</strong>
+        ${stLbl ? `<span class="badge" data-tone="${stTone}">${esc(stLbl)}</span>` : ""}
+      </div>
+      ${rtext ? `<div class="release-row small"><span class="muted">发布说明：</span>${esc(rtext)}</div>` : ""}
+      ${rp ? `<div class="release-row small"><span class="muted">方案：</span><code>${esc(rp.recipe || "-")}</code> · <span class="muted">触发：</span>${esc(triggerMap[rp.trigger] || rp.trigger || "-")}${rp.irreversible ? ` · <span class="badge" data-tone="signal">不可撤回</span>` : ""}${rp.forced_manual ? ` <span class="muted">（已默认保护为手动）</span>` : ""}</div>` : ""}
+      ${rp && rp.params && Object.keys(rp.params).length ? `<div class="release-row small"><span class="muted">参数：</span><code>${esc(JSON.stringify(rp.params))}</code></div>` : ""}
+      ${task.merged_sha ? `<div class="release-row small"><span class="muted">合并 SHA：</span><code>${esc(String(task.merged_sha).slice(0, 12))}</code></div>` : ""}
+      ${rr && rr.summary ? `<div class="release-row small"><span class="muted">执行摘要：</span>${esc(rr.summary)}</div>` : ""}
+      ${rr && rr.error ? `<div class="release-row small" style="color:var(--danger)"><span class="muted">失败原因：</span>${esc(rr.error)}</div>` : ""}
+      ${(runUrl || releaseUrl) ? `<div class="release-row small">${runUrl ? `<a href="${esc(runUrl)}" target="_blank" rel="noopener">查看 Workflow Run #${Number(rr.run_id || 0)}</a>` : ""}${runUrl && releaseUrl ? " · " : ""}${releaseUrl ? `<a href="${esc(releaseUrl)}" target="_blank" rel="noopener">查看 Release ${esc(rr.release_tag || "")}</a>` : ""}</div>` : ""}
+      ${verifyHtml}
+      ${rr && rr.failed_log_tail ? `<div class="release-row"><div class="small muted">失败日志末尾：</div><pre class="plan-box release-log-tail">${esc(rr.failed_log_tail)}</pre></div>` : ""}
+    </div>`;
+  };
   if (state.drawerSub === "plan") {
     const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : "尚未生成方案。");
     const stageStrip = renderStageBarHtml(task.token_usage, true);
+    const releaseCard = renderReleaseSectionHtml(task);
     body.innerHTML = `
       ${stageStrip}
+      ${releaseCard}
       <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
       <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>
       ${task.last_review ? `<div class="field"><label>最近一次审计结论</label><div class="plan-box">${esc(JSON.stringify(task.last_review, null, 2))}</div></div>` : ""}
@@ -1800,7 +1955,20 @@ async function renderProjects(container) {
             ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
             ${(p.sensitive_paths || []).length ? `<div class="small"><strong>敏感路径：</strong><code>${esc(p.sensitive_paths.join(" · "))}</code></div>` : ""}
             <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
-            <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
+            ${(() => {
+              const rel = p.release && typeof p.release === "object" ? p.release : null;
+              const recipes = rel && rel.recipes && typeof rel.recipes === "object" ? rel.recipes : null;
+              if (p.has_explicit_release && recipes && Object.keys(recipes).length) {
+                const items = Object.entries(recipes).map(([name, r]) => {
+                  const isDef = name === rel.default;
+                  const rtype = (r && r.type) || "none";
+                  const irrev = r && r.irreversible ? " · 不可撤回" : "";
+                  return `<span class="badge release-pill mono" title="${esc((r && r.description) || "")}">${esc(name)}${isDef ? "*" : ""} (${esc(rtype)}${esc(irrev)})</span>`;
+                }).join(" ");
+                return `<div class="small release-recipes-list"><strong>发布方案：</strong>${items}</div>`;
+              }
+              return `<div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>`;
+            })()}
             ${(() => {
               const gi = p.github_issues || {};
               if (!gi.enabled) {
@@ -1949,7 +2117,11 @@ function openProjectModal(proj) {
       <div class="field"><label>初始化命令（setup_commands，每行一条，空格分隔参数）</label><textarea name="setup_commands" rows="3">${esc((p.setup_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
-      <div class="field"><label>发布配置（JSON）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
+      <div class="field">
+        <label>发布方案配置（release JSON，优先于下方旧 deploy；留空则沿用旧 deploy 或保留既有 recipes）</label>
+        <textarea name="release" rows="6" placeholder='{"default":"merge_only","recipes":{"merge_only":{"type":"none","description":"只合并代码"}}}' class="mono">${esc(p.has_explicit_release && p.release ? JSON.stringify(p.release, null, 2) : "")}</textarea>
+      </div>
+      <div class="field"><label>旧版发布配置（deploy JSON，仅在未配置 release 时生效）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
       <div class="issue-sync-box">
         <div class="form-section-title">GitHub Issues 自动同步</div>
         <label class="checkbox-row"><input type="checkbox" name="gi_enabled" ${gi.enabled ? "checked" : ""}><span>开启 GitHub Issues 自动同步（仅同步命中下方触发标识的 Open Issues）</span></label>
@@ -2006,6 +2178,18 @@ function openProjectModal(proj) {
           const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
           const sharedLinks = JSON.parse(form.shared_links.value || '[]');
           const sensitivePaths = form.sensitive_paths.value.split("\n").map((l) => l.trim()).filter(Boolean);
+          const rawReleaseText = (form.release?.value || "").trim();
+          const parsedRelease = rawReleaseText ? JSON.parse(rawReleaseText) : null;
+          if (parsedRelease !== null) {
+            if (!parsedRelease || typeof parsedRelease !== "object" || Array.isArray(parsedRelease) || !parsedRelease.recipes || typeof parsedRelease.recipes !== "object") {
+              toast("release JSON 必须包含 default 与 recipes 对象", "error");
+              return;
+            }
+            if (!parsedRelease.default || !Object.prototype.hasOwnProperty.call(parsedRelease.recipes, parsedRelease.default)) {
+              toast("release.default 必须存在于 release.recipes 中", "error");
+              return;
+            }
+          }
           const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
           const giEnabled = Boolean(form.gi_enabled?.checked);
           const giLabels = (form.gi_labels?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
@@ -2030,7 +2214,7 @@ function openProjectModal(proj) {
             setup_commands: setupCommands,
             shared_links: sharedLinks,
             sensitive_paths: sensitivePaths,
-            deploy,
+            ...(parsedRelease ? { release: parsedRelease } : { deploy }),
             github_issues: {
               enabled: giEnabled,
               labels: giLabels,
@@ -2403,11 +2587,18 @@ async function renderModels(container) {
     }
     const rows = (tokenData.top_tasks || []).map((t) => {
       const isSchedule = String(t.task_id || "").startsWith("schedule-");
+      const relParts = [];
+      if (t.release_recipe && t.release_recipe !== "legacy") relParts.push(t.release_recipe);
+      if (t.release_status) relParts.push(t.release_status);
+      const verifyBadge = t.release_verify_passed === true
+        ? ` <span class="badge" data-tone="ok">核验通过</span>`
+        : (t.release_verify_passed === false ? ` <span class="badge" data-tone="danger">核验失败</span>` : "");
       return `
         <tr ${isSchedule ? "" : `class="clickable" data-top-task-id="${esc(t.task_id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.task_id)} Token 明细"`}>
           <td><strong>${esc(t.task_id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}">${esc(t.tier)}</span>` : ""}${t.has_estimated ? ` <span class="badge tok-est-badge">估算</span>` : ""}</td>
           <td>${statusBadge(t.status || "UNKNOWN")}</td>
           <td>${esc(t.project_id || "-")}</td>
+          <td class="small">${relParts.length ? `<span class="mono">${esc(relParts.join(" · "))}</span>` : `<span class="muted">—</span>`}${verifyBadge}</td>
           <td class="mono">${t.calls || 0}</td>
           <td class="mono">${esc(fmtTokens(t.total_tokens))}</td>
           <td class="mono">${esc(fmtTokens(t.non_cached_tokens))}</td>
@@ -2417,8 +2608,8 @@ async function renderModels(container) {
       `;
     }).join("");
     return `<div class="table-wrap"><table>
-      <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>轮次</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>需求摘要</th></tr></thead>
-      <tbody>${rows || `<tr><td colspan="8" class="muted">当前时间范围内暂无任务消耗记录</td></tr>`}</tbody>
+      <thead><tr><th>任务 ID</th><th>状态</th><th>项目</th><th>发布 / 核验</th><th>轮次</th><th>总 Tokens（含缓存）</th><th>非缓存 Tokens</th><th>缓存命中率</th><th>需求摘要</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="9" class="muted">当前时间范围内暂无任务消耗记录</td></tr>`}</tbody>
     </table></div>`;
   };
 

@@ -14,6 +14,7 @@ from typing import Any, Callable
 import uuid
 
 from .config import AppConfig, ProjectConfig
+from .release import extract_release_instruction
 from .runners import build_subprocess_env
 
 log = logging.getLogger("devflow.github_issues")
@@ -253,6 +254,20 @@ def format_issue_lifecycle_comment(
         if safe_detail:
             lines.append(f"- 原因：{safe_detail}")
         lines.append("- 如需重新处理，可在 DevFlow 控制台点击「重新同步」拉取最新 Issue 重新建单。")
+    elif event == "awaiting_release":
+        lines.append(f"📦 **代码已合并，等待人工确认发布**（任务 `{task_id}` · `AWAITING_RELEASE`）")
+        if safe_pr:
+            lines.append(f"- 关联 PR：{safe_pr}")
+        if safe_detail:
+            lines.append(f"- 发布计划：{safe_detail}")
+        lines.append("- 下一步：请在 DevFlow 控制台点击「执行发布」或在飞书话题回复 `release`。")
+    elif event == "release_failed":
+        lines.append(f"⚠️ **代码已合并，但发布失败**（任务 `{task_id}` · `RELEASE_FAILED`）")
+        if safe_pr:
+            lines.append(f"- 关联 PR：{safe_pr}")
+        if safe_detail:
+            lines.append(f"- 原因：{safe_detail}")
+        lines.append("- 代码保留已合并状态不回滚；修复外部环境或核实后，可在控制台点击「重试发布」或在飞书回复 `release`。")
     elif event == "done":
         lines.append(f"✅ **任务已完成并合并交付**（任务 `{task_id}` · `DONE`）")
         if safe_pr:
@@ -589,6 +604,7 @@ class IssueSyncRunner:
     ):
         issue_number = int(issue["number"])
         clean_title, request_text, preset, manual_tier, safe_url = build_issue_task_payload(project, issue)
+        release_text = extract_release_instruction(str(issue.get("body") or "")) or None
         local_root = f"gh-{project.id}-{issue_number}-{uuid.uuid4().hex[:8]}"
         root_message_id = local_root
         if self.orch.notifier.enabled:
@@ -630,6 +646,7 @@ class IssueSyncRunner:
                 issue_title=str(issue.get("title") or ""),
                 title=clean_title,
                 allow_resync=allow_resync,
+                release_text=release_text,
             )
 
         try:
@@ -720,9 +737,16 @@ class IssueSyncRunner:
                 raise IssueResyncRejectedError(_REJECT_REASON_ZH["sync_disabled"])
 
             prev_tasks = self.orch.store.get_issue_tasks(project.id, num)
-            blocking = [t for t in prev_tasks if t.status not in {"CANCELLED", "FAILED"}]
+            blocking = [
+                t for t in prev_tasks
+                if t.status not in {"CANCELLED", "FAILED"} or bool(t.merged_sha and str(t.merged_sha).strip())
+            ]
             if blocking:
                 b = blocking[0]
+                if b.merged_sha and str(b.merged_sha).strip():
+                    raise IssueResyncConflictError(
+                        f"Issue #{num} 关联任务 {b.id} 代码已合并（{b.merged_sha[:8]}），禁止重新同步"
+                    )
                 raise IssueResyncConflictError(
                     f"Issue #{num} 已存在状态为 {b.status} 的关联任务 {b.id}，无法重复同步"
                 )

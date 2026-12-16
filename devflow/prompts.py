@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .config import AppConfig, ProjectConfig
+from .release import format_recipes_for_prompt
 
 
 TRIAGE_SCHEMA: dict[str, Any] = {
@@ -40,6 +41,29 @@ PLAN_SCHEMA: dict[str, Any] = {
         "risks": {"type": "array", "items": {"type": "string"}},
         "question": {"type": "string"},
         "review_responses": {"type": "array", "items": {"type": "string"}},
+        "release_plan": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "recipe": {"type": "string"},
+                "trigger": {"type": "string", "enum": ["after_merge", "manual", "none"]},
+                "params": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "key": {"type": "string"},
+                            "value": {"type": "string"},
+                        },
+                        "required": ["key", "value"],
+                    },
+                },
+                "source_text": {"type": "string"},
+                "confidence": {"type": "string", "enum": ["high", "low"]},
+            },
+            "required": ["recipe", "trigger", "params", "source_text", "confidence"],
+        },
     },
     "required": [
         "status",
@@ -53,6 +77,7 @@ PLAN_SCHEMA: dict[str, Any] = {
         "risks",
         "question",
         "review_responses",
+        "release_plan",
     ],
 }
 
@@ -312,6 +337,7 @@ def build_plan_prompt(
     custom_system_prompt: str = "",
     host_capabilities: str = "",
     attachments: list[str] | None = None,
+    release_text: str = "",
 ) -> str:
     proj_lines = []
     for pid, p in cfg.projects.items():
@@ -329,6 +355,13 @@ def build_plan_prompt(
 
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
+    recipes_md = format_recipes_for_prompt(cfg, project_hint)
+    recipes_block = f"\n\n## 已登记项目发布方案（Release Recipes）\n{recipes_md}" if recipes_md else ""
+    release_text_block = (
+        f"\n\n## 用户发布说明（请据此生成结构化 release_plan）\n{release_text.strip()}"
+        if str(release_text or "").strip()
+        else ""
+    )
     attach_block = ""
     if attachments:
         attach_lines = "\n".join(f"- `{p}`" for p in attachments)
@@ -347,16 +380,22 @@ def build_plan_prompt(
 {hint_line}
 
 ## 用户需求
-{request_text}{notes_block}{attach_block}{memory_block}{host_block}
+{request_text}{release_text_block}{notes_block}{attach_block}{recipes_block}{memory_block}{host_block}
 
 ## 硬性纪律
 1. 只读分析代码，**严禁修改任何文件或提交代码**。
 2. 如果需求存在重大歧义、无法判断属于哪个项目、缺少关键业务/接口契约，请直接返回 `status: "needs_user"`，并在 `question` 中用简洁中文列出需要用户拍板的具体问题和建议选项。不要瞎猜。
 3. 如果需求清晰，返回 `status: "ok"`，`project_id` 必须是 `{" | ".join(cfg.projects.keys())}` 之一，`title` 不超过 60 字，`implementation_steps` 和 `acceptance_criteria` 必须具体、可验证。
 4. **Plan 范围限制**：`implementation_steps` 只写代码实现与单元测试步骤；**严禁**写入本机安装覆盖 `~/.local/libexec`、SSH 部署开发机、`git push`、创建/合并 PR 或 GitHub Release 步骤（即使目标仓库的 `AGENTS.md` 里写了安装/部署说明，这些均由外层发布阶段自动执行）。
-5. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
-6. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`；`review_responses` 仅在根据交叉复核意见修订方案时填写逐条处理说明，初次规划填 `[]`。
-7. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
+5. **发布计划（`release_plan`）约束**：
+   - 必须从目标项目已登记的 Release Recipes 中选择 `recipe`，**严禁编造可执行 shell 命令或未登记脚本**；
+   - `params` 必须是 `[{{"key": "<参数名>", "value": "<字符串值>"}}]` 数组（无参数填 `[]`），参数名与格式须严格符合所选 recipe 的 `inputs` 定义；
+   - 若用户未指定发布方式，选择项目默认 recipe，并根据其属性设置 `trigger`（`irreversible=true` 默认设为 `"manual"`，其余设为 `"after_merge"`）；
+   - 若用户说明或补充意见要求「只合并」/「这次不发了」/「跳过发布」，设置 `trigger: "none"`、`params: []`；
+   - 若用户发布说明含糊、缺必填参数或存在歧义，将 `confidence` 设为 `"low"`（编排器会自动追问用户，绝不瞎猜）；若现有 recipes 无法覆盖用户发布诉求，如实填写未知方案名或设 `confidence: "low"`。
+6. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
+7. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`；`review_responses` 仅在根据交叉复核意见修订方案时填写逐条处理说明，初次规划填 `[]`。
+8. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
 """
 
 
