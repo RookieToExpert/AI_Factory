@@ -19,7 +19,17 @@ cp config.example.yaml config.yaml
 - `projects` 定义仓库、测试命令、默认工作流和部署驱动。
 - `workflows` 定义由 agent、测试、人审、合并和部署步骤组成的可复用链路。
 - `pipeline` 控制审批、分诊与复核：启用交叉复核需同时配置 `plan_review: true` 与 `plan_reviewer` 角色；启用分诊需 `triage: true` 与 `triage` 角色；按默认分档，交叉复核只在 L 档执行，可用 `pipeline.tiers.M.plan_review: true` 让 M 档也复核。
-- `none`、`command`、`ssh_artifact` 提供无部署、命令部署和通用构建上传部署能力。
+- `none`、`command`、`ssh_artifact`、`github_workflow` 提供无部署、命令部署、通用构建上传部署以及 GitHub Actions 发布编排能力。
+
+## 发布方案（Release Recipes）
+
+每个项目可以在 `projects.<id>.release` 下登记多个命名发布方案（`recipes`）与默认方案（`default`）：
+
+- **向后兼容**：仅配置旧版 `deploy:` 的项目会自动映射为 `release: {default: legacy, recipes: {legacy: <原 deploy>}}`，既有行为与部署流程完全不变；同时存在时以 `release` 为唯一权威配置，且旧表单/API 仅提交 `deploy` 时不会覆盖已有 `release.recipes`。
+- **方案类型**：支持 `none`（只合并）、`command`、`ssh_artifact`、`rayctl_ssh` 与 `github_workflow`。每个方案的 `health_checks` 与 `reload_when_idle_cmd` 严格绑定到本次实际执行的方案，选择 `merge_only` 或跳过发布时绝不会误触默认方案的健康检查或空闲重载。
+- **`github_workflow` 驱动**：默认以 `--ref <default_branch>` 调用 `gh workflow run`；建议在 workflow 中声明提交 SHA 输入并配置 `sha_input`（如 `sha_input: sha`）锁定本次合并提交。未配置 `sha_input` 时，编排器会强制校验定位到的 run `headSha == merged_sha`，不一致即拦截中止以防发错版本。运行完成后可按 `verify.release_assets`（`gh release view`）与 `verify.artifacts`（`gh api .../artifacts`）自动核验产物。
+- **三端自然语言发布说明**：在飞书消息（如 `发布：使用 github_release 打 1.2.0`）、GitHub Issue 正文（支持 `发布：…` / `Release: …` / `## 发布` 段落，自动跳过 fenced 代码块）或 Web 新建任务弹窗的「发布方式」中填写发布诉求后，规划阶段会产出结构化 `release_plan` 并做确定性参数校验（缺必填参、正则/类型/枚举不符、多余参数、`confidence="low"` 或未登记 recipe 均会暂停 `NEEDS_USER` 追问，绝不瞎猜或由模型编造可执行命令）。若在方案确认阶段回复「这次不发了」或「只合并」，将切换为 `trigger: "none"`。
+- **不可撤回保护、并发防重与失败重试**：标记 `irreversible: true` 的方案（如公开 GitHub Release）默认强制 `trigger: "manual"`（除非显式配置 `allow_after_merge: true`）。代码锁定 SHA 合并后会立即释放项目合并锁，进入 `AWAITING_RELEASE`（「待发布」），待负责人在飞书回复 `release` 或在 Web 控制台点击「执行发布」后通过原子 CAS 抢占与项目级发布锁执行（并发重复触发绝不重复执行）。若发布或产物核验失败，任务记为 `RELEASE_FAILED`（「发布失败」，**不回滚已合并代码**、禁止 Issue 重同步），排查后可直接回复 `release` 或点击「重试发布」原地重试。
 
 ## 常用命令
 

@@ -19,6 +19,7 @@ from .config import (
 )
 from .runners import build_subprocess_env
 from .git_ops import ensure_clean_mirror
+from .release import normalize_project_release_and_deploy, validate_release_config_dict
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
@@ -127,14 +128,32 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     if not isinstance(sensitive_paths, list) or not all(isinstance(x, str) for x in sensitive_paths):
         raise ValueError("invalid sensitive_paths")
     normalized_sensitive_paths = [x.strip() for x in sensitive_paths if x.strip()]
-    deploy = payload.get("deploy", {"type": "none"})
-    if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str): raise ValueError("invalid deploy")
     raw = _raw(cfg_path)
     existing = raw.get("projects", {}).get(project_id, {}) or {}
-    item = {"label": str(payload.get("label", project_id)), "aliases": aliases, "repository": repo,
-            "default_branch": str(payload.get("default_branch", "main")), "stack": str(payload.get("stack", "")),
-            "description": str(payload.get("description", "")), "test_commands": commands,
-            "deploy": {**deploy, "type": deploy.get("type", "none")}, "default_workflow": str(payload.get("default_workflow", "standard_delivery"))}
+    item: dict[str, Any] = {
+        "label": str(payload.get("label", project_id)),
+        "aliases": aliases,
+        "repository": repo,
+        "default_branch": str(payload.get("default_branch", "main")),
+        "stack": str(payload.get("stack", "")),
+        "description": str(payload.get("description", "")),
+        "test_commands": commands,
+        "default_workflow": str(payload.get("default_workflow", "standard_delivery")),
+    }
+    has_payload_release = "release" in payload and payload["release"] is not None
+    existing_release = existing.get("release") if isinstance(existing.get("release"), dict) and existing["release"].get("recipes") else None
+    if has_payload_release:
+        validated_release = validate_release_config_dict(payload["release"])
+        item["release"] = validated_release
+        # When `release` is provided, it is the single source of truth; ignore `deploy`.
+    elif existing_release is not None:
+        # Preserve existing release recipes when legacy callers/forms only submit `deploy`.
+        item["release"] = existing_release
+    else:
+        deploy = payload.get("deploy", {"type": "none"})
+        if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str):
+            raise ValueError("invalid deploy")
+        item["deploy"] = {**deploy, "type": deploy.get("type", "none")}
     if "setup_commands" in payload or setup_commands:
         item["setup_commands"] = setup_commands
     elif "setup_commands" in existing:
@@ -152,9 +171,16 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     elif "github_issues" in existing:
         item["github_issues"] = existing["github_issues"]
     raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
+    norm_release, compat_deploy, has_explicit = normalize_project_release_and_deploy(
+        item.get("release"),
+        item.get("deploy"),
+    )
     return {
         "id": project_id,
         **item,
+        "deploy": compat_deploy,
+        "release": norm_release,
+        "has_explicit_release": has_explicit,
         "setup_commands": item.get("setup_commands", []),
         "shared_links": item.get("shared_links", []),
         "sensitive_paths": item.get("sensitive_paths", []),
@@ -214,6 +240,8 @@ def reload_config_into(orch, cfg_path: Path) -> AppConfig:
             orch.notifier._bots = {role: BotSender(bot) for role, bot in new_cfg.feishu.bots.items()}
     for pid in new_cfg.projects:
         orch._project_locks.setdefault(pid, __import__("threading").Lock())
+        if hasattr(orch, "_release_locks"):
+            orch._release_locks.setdefault(pid, __import__("threading").Lock())
     if hasattr(orch, "memory"):
         from .memory import MemoryStore
         orch.memory = MemoryStore(new_cfg.memory_dir, new_cfg.repos_dir)

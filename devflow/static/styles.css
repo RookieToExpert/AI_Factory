@@ -232,3 +232,9 @@ a{color:var(--signal)}
 .form-section-title{font-size:13px;font-weight:600;margin-bottom:10px;color:var(--text)}
 .checkbox-row{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;margin-bottom:8px}
 .checkbox-row input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
+.release-card{margin-bottom:14px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-panel);background:var(--surface-1)}
+.release-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.release-row{margin-top:6px;line-height:1.5;overflow-wrap:anywhere}
+.release-log-tail{max-height:220px;overflow:auto;font-family:'IBM Plex Mono','SFMono-Regular',monospace;font-size:12px;margin-top:4px}
+.release-pill{border-color:var(--line-strong);color:var(--text-2)}
+.release-recipes-list{margin-top:4px;display:flex;flex-wrap:wrap;align-items:center;gap:4px}

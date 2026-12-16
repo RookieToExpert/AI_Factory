@@ -20,9 +20,23 @@ import time
 from typing import Any, Callable
 
 from .config import AppConfig, ProjectConfig, RoleConfig, TierOverrideConfig, resolve_tier_policy
-from .deploy import run_post_merge_deploy, schedule_idle_reload
+from .deploy import (
+    ReleaseExecutionError,
+    run_github_workflow_release,
+    run_post_deploy_checks,
+    run_post_merge_deploy,
+    schedule_idle_reload,
+)
 from .feishu import IncomingMessage, Notifier
 from .github_issues import format_issue_lifecycle_comment, post_issue_comment
+from .release import (
+    extract_release_instruction,
+    format_recipes_for_prompt,
+    format_release_plan_markdown,
+    get_project_release_config,
+    resolve_effective_release_plan,
+    validate_release_plan,
+)
 from .web import task_web_url
 from .git_ops import (
     DiffStats,
@@ -80,6 +94,8 @@ log = logging.getLogger("devflow.pipeline")
 
 _APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意", "开工", "开始", "干", "approve", "lgtm"})
 _CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
+_RELEASE_WORDS = frozenset({"release", "发布", "确认发布", "执行发布", "重试发布"})
+_SKIP_RELEASE_WORDS = frozenset({"skip_release", "skip-release", "跳过发布", "不发了", "这次不发了", "只合并"})
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
 _TRIVIAL_ACK_WORDS = frozenset({
@@ -239,8 +255,12 @@ class Orchestrator:
             if hasattr(self.runner, "usage_recorder") and getattr(self.runner, "usage_recorder", None) is None:
                 self.runner.usage_recorder = self._record_token_usage
         self.memory = MemoryStore(cfg.memory_dir, cfg.repos_dir)
-        # Per-project merge queue lock (serializes RELEASING merge + deploy only; dev & audit run in parallel!)
+        # Per-project merge queue lock (serializes RELEASING rebase + acceptance + PR merge)
         self._project_locks: dict[str, threading.Lock] = {
+            pid: threading.Lock() for pid in cfg.projects
+        }
+        # Separate per-project post-merge release lock so long workflow polls never block PR merges
+        self._release_locks: dict[str, threading.Lock] = {
             pid: threading.Lock() for pid in cfg.projects
         }
         # Short-lived per-project mirror lock (protects repos/<pid> git fetch/worktree add/remove)
@@ -306,6 +326,10 @@ class Orchestrator:
     def _merge_lock(self, project_id: str) -> threading.Lock:
         with self._task_locks_guard:
             return self._project_locks.setdefault(project_id, threading.Lock())
+
+    def _release_lock(self, project_id: str) -> threading.Lock:
+        with self._task_locks_guard:
+            return self._release_locks.setdefault(project_id, threading.Lock())
 
     def _mirror_lock(self, project_id: str) -> threading.Lock:
         with self._task_locks_guard:
@@ -403,6 +427,8 @@ class Orchestrator:
             self._reply_help(msg.message_id)
             return
 
+        # Extract release instruction from raw multi-line text BEFORE extract_preset compresses whitespace
+        release_text = extract_release_instruction(msg.text) or None
         preset, clean_text = extract_preset(msg.text)
         manual_tier, clean_text = extract_tier(clean_text)
         if not clean_text:
@@ -416,6 +442,7 @@ class Orchestrator:
             project_id=project_hint,
             request_text=clean_text,
             preset=preset,
+            release_text=release_text,
         )
         self.store.log_event(task.id, "PLANNING", "created", f"收到需求: {clean_text[:120]}")
         tier_tag_label = f" [档位: #{manual_tier}]" if manual_tier else (f" [档位: #{preset}]" if preset else "")
@@ -457,6 +484,45 @@ class Orchestrator:
             )
             return
 
+        # Handle AWAITING_RELEASE and RELEASE_FAILED BEFORE TERMINAL_STATES reopen branch
+        if task.status == "AWAITING_RELEASE":
+            if normalized in _RELEASE_WORDS:
+                self.run_post_merge_release(task.id, trigger_msg_id=msg.message_id)
+                return
+            if normalized in _SKIP_RELEASE_WORDS:
+                self.skip_post_merge_release(task.id, reason="用户回复跳过发布")
+                return
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"`{task.id}` 代码已合并，正在等待发布确认。"
+                    "请回复 `release` 执行发布，或回复 `跳过发布` 归档任务。"
+                ),
+                dedup_key=f"await-rel-hint-{msg.message_id}",
+            )
+            return
+
+        if task.status == "RELEASE_FAILED":
+            if normalized in _RELEASE_WORDS or normalized in {"retry", "重试"}:
+                self.run_post_merge_release(task.id, trigger_msg_id=msg.message_id)
+                return
+            if normalized in _SKIP_RELEASE_WORDS:
+                self.skip_post_merge_release(task.id, reason="用户回复跳过发布")
+                return
+            if not msg.text.strip() or normalized in _TRIVIAL_ACK_WORDS:
+                return
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"`{task.id}` 代码已合并（`{(task.merged_sha or '')[:8]}`）但发布失败。"
+                    "请回复 `release` 原地重试发布，或回复 `跳过发布` 归档任务。"
+                ),
+                dedup_key=f"rel-failed-hint-{msg.message_id}",
+            )
+            return
+
         if task.status in TERMINAL_STATES:
             feedback = msg.text.strip()
             if not feedback or normalized in _TRIVIAL_ACK_WORDS:
@@ -477,6 +543,9 @@ class Orchestrator:
                 worktree_path=None,
                 base_sha=None,
                 head_sha=None,
+                merged_sha=None,
+                release_status=None,
+                release_result_json=None,
                 pr_number=None,
                 pr_url=None,
                 rework_count=0,
@@ -509,6 +578,14 @@ class Orchestrator:
             return
 
         if task.status in ACTIVE_STATES:
+            if task.status == "RELEASING" and normalized in _RELEASE_WORDS:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=f"`{task.id}` 发布正在执行中，请勿重复触发。",
+                    dedup_key=f"busy-rel-{msg.message_id}",
+                )
+                return
             self.notifier.post(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
@@ -561,6 +638,19 @@ class Orchestrator:
 
         if task.status == "NEEDS_USER":
             stage = task.paused_stage or "PLANNING"
+            # Legacy deploy post-merge retry: code is already merged, only re-run deploy!
+            if stage == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
+                if normalized in _SKIP_RELEASE_WORDS:
+                    self.skip_post_merge_release(task.id, reason="用户回复跳过部署")
+                    return
+                if normalized not in {"retry", "继续", "resume"} and normalized not in _RELEASE_WORDS:
+                    self.store.append_user_note(task.id, "RELEASING", msg.text.strip())
+                self.run_post_merge_release(
+                    task.id,
+                    trigger_msg_id=msg.message_id,
+                    allow_legacy_needs_user=True,
+                )
+                return
             cmd_tier, rest_text = extract_tier_command(msg.text)
             if cmd_tier is not None:
                 allow_down = stage == "PLANNING"
@@ -1534,24 +1624,35 @@ class Orchestrator:
                 if attach_paths and self.cfg.attachments_dir.is_dir():
                     add_dirs.append(self.cfg.attachments_dir)
                 resume_sid = task.plan_session_id if role_cfg.cli == "agy" else None
+                recipes_md = format_recipes_for_prompt(self.cfg, task.project_id)
+                release_hint_block = (
+                    f"\n\n## 当前项目已登记发布方案（Release Recipes）\n{recipes_md}"
+                    if recipes_md
+                    else ""
+                )
+                if task.release_text:
+                    release_hint_block += f"\n\n## 原始发布说明\n{task.release_text}"
                 if resume_sid:
                     latest_note = task.user_notes[-1]["text"] if task.user_notes else ""
                     if latest_note:
                         prompt = (
                             f"请结合用户最新补充/修订意见，直接基于前面已查到的代码与线上事实更新方案并输出严格 JSON：\n"
                             f"用户补充：{latest_note}\n"
-                            f"（不要重复之前已经做过的探查，除非绝对必要。）"
+                            f"（不要重复之前已经做过的探查，除非绝对必要。若用户修改了发布方式，如「这次不发了」/「只合并」，请同步更新 `release_plan`。）"
+                            f"{release_hint_block}"
                         )
                     else:
                         prompt = (
                             "刚才会话因上限暂停。请直接基于前面已经查到的所有代码和线上探查事实，"
                             "不要重复之前的探查，直接收敛并输出最终严格 JSON Plan。"
+                            f"{release_hint_block}"
                         )
                 else:
                     prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
                                                memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt,
                                                host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
-                                               attachments=[str(p) for p in attach_paths])
+                                               attachments=[str(p) for p in attach_paths],
+                                               release_text=task.release_text or "")
 
                 extra_plan_kwargs: dict[str, Any] = {"images": attach_paths} if attach_paths else {}
                 res = self.runner.run_structured(
@@ -1690,6 +1791,7 @@ class Orchestrator:
                                 custom_system_prompt=role_cfg.system_prompt,
                                 host_capabilities=host_caps,
                                 attachments=[str(p) for p in attach_paths],
+                                release_text=task.release_text or "",
                             )
                             revise_prompt = build_plan_revision_prompt(
                                 review_data=review_data,
@@ -1774,7 +1876,27 @@ class Orchestrator:
             elif tier_active:
                 review_record = {"status": "skipped", "reason": f"{task.effective_tier} 档不需要复核"}
 
+            target_project = self.cfg.projects[pid]
+            validation = validate_release_plan(
+                target_project,
+                plan.get("release_plan"),
+                release_text=task.release_text or "",
+            )
+            if not validation.ok:
+                self.store.update_task(task_id, project_id=pid)
+                self.store.log_event(
+                    task_id,
+                    "PLANNING",
+                    "release_plan_invalid",
+                    validation.reason or "release_plan validation failed",
+                    {"raw_release_plan": plan.get("release_plan"), "reason": validation.reason},
+                )
+                ro_suffix = ("\n" + "\n".join(plan_ro_warnings)) if plan_ro_warnings else ""
+                self._pause_for_user(task_id, "PLANNING", "supervisor", f"{validation.question}{ro_suffix}")
+                return self.store.get_task(task_id)  # type: ignore[return-value]
+
             stored_plan = dict(plan)
+            stored_plan["release_plan"] = validation.release_plan
             stored_plan.pop("review_responses", None)
             if review_record is not None:
                 stored_plan["_review"] = review_record
@@ -1851,6 +1973,16 @@ class Orchestrator:
         task = self.store.get_task(task_id)
         assert task is not None
         plan = task.plan or {}
+
+        # If code is already merged, never recreate worktree or re-run pre-merge acceptance/merge
+        if start_stage == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
+            release_plan = resolve_effective_release_plan(project, task.plan)
+            return self._execute_post_merge_release(
+                task_id,
+                project,
+                str(task.merged_sha).strip(),
+                release_plan,
+            )
 
         # Prepare or reuse isolated worktree (short mirror lock avoids git index.lock contention)
         wt_path: Path | None = Path(task.worktree_path) if task.worktree_path else None
@@ -2313,6 +2445,7 @@ class Orchestrator:
                     )
                     merge_lock.acquire()
                 bounce_to_dev = False
+                post_merge_ctx: tuple[str, dict[str, Any], Any, list[str]] | None = None
                 try:
                     task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
                     assert task.head_sha and task.pr_number and task.pr_url
@@ -2517,47 +2650,487 @@ class Orchestrator:
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
                     try:
-                        self.registry.set_activity(task_id, stage="release", step_label="merge-deploy", activity="合并 PR 与执行发布")
+                        self.registry.set_activity(task_id, stage="release", step_label="merge", activity="锁定 SHA 合并 PR")
                         with self._mirror_lock(project.id):
                             merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
-                        deploy_summary = run_post_merge_deploy(
-                            self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
-                        )
                     except Exception as exc:
                         self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
                     with self._mirror_lock(project.id):
                         remove_worktree(self.cfg, project, wt_path)
-                    task = self.store.update_task(task_id, status="DONE", worktree_path=None, head_sha=merged_sha)
-                    release_payload = dict(rel_res.data)
-                    release_payload["_meta"] = _result_meta(rel_res)
-                    self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
-                    self._log_tier_outcome(task_id, "DONE")
-                    checks_line = (
-                        f"\n- 实测验收：{'；'.join(acceptance_checks[:3])}"
-                        if acceptance_checks
-                        else ""
+                    release_plan = resolve_effective_release_plan(project, task.plan)
+                    task = self.store.update_task(
+                        task_id,
+                        worktree_path=None,
+                        head_sha=merged_sha,
+                        merged_sha=merged_sha,
                     )
-                    self.notifier.post(
-                        role="release",
-                        parent_message_id=task.root_message_id,
-                        text=(
-                            f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
-                            f"- PR：{task.pr_url}\n"
-                            f"- 说明：{rel_res.data.get('release_note', '')}{checks_line}\n"
-                            f"- 结果：{deploy_summary}"
-                        ),
-                        dedup_key=f"release-done-{merged_sha[:8]}",
+                    post_merge_ctx = (merged_sha, release_plan, rel_res, acceptance_checks)
+                finally:
+                    merge_lock.release()
+
+                if bounce_to_dev or post_merge_ctx is None:
+                    continue
+                merged_sha, release_plan, rel_res, acceptance_checks = post_merge_ctx
+                return self._handle_post_merge_transition(
+                    task_id,
+                    project,
+                    merged_sha,
+                    release_plan,
+                    rel_res=rel_res,
+                    acceptance_checks=acceptance_checks,
+                )
+
+        return self.store.get_task(task_id)  # type: ignore[return-value]
+
+    def _handle_post_merge_transition(
+        self,
+        task_id: str,
+        project: ProjectConfig,
+        merged_sha: str,
+        release_plan: dict[str, Any],
+        *,
+        rel_res: Any = None,
+        acceptance_checks: list[str] | None = None,
+    ) -> Task:
+        """Route post-merge execution AFTER merge_lock has been released."""
+        trigger = str(release_plan.get("trigger") or "after_merge").strip().lower()
+        recipe_name = str(release_plan.get("recipe") or "").strip()
+        checks = list(acceptance_checks or [])
+        checks_line = f"\n- 实测验收：{'；'.join(checks[:3])}" if checks else ""
+        rel_note = str(rel_res.data.get("release_note") or "") if rel_res is not None else ""
+
+        if trigger == "none":
+            deploy_summary = f"已合入 `{project.default_branch}` (`{merged_sha[:8]}`)，本次按发布计划跳过发布。"
+            rel_result = {
+                "ok": True,
+                "driver": "none",
+                "recipe": recipe_name,
+                "trigger": "none",
+                "params": {},
+                "merged_sha": merged_sha,
+                "summary": deploy_summary,
+            }
+            task = self.store.update_task(
+                task_id,
+                status="DONE",
+                paused_stage=None,
+                worktree_path=None,
+                head_sha=merged_sha,
+                merged_sha=merged_sha,
+                release_status="skipped",
+                release_result_json=json.dumps(rel_result, ensure_ascii=False),
+                error_message=None,
+            )
+            event_payload: dict[str, Any] = dict(rel_res.data) if rel_res is not None else {}
+            if rel_res is not None:
+                event_payload["_meta"] = _result_meta(rel_res)
+            event_payload["release_plan"] = release_plan
+            event_payload["release_result"] = rel_result
+            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, event_payload)
+            self._log_tier_outcome(task_id, "DONE")
+            self.notifier.post(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"🚀 合并完成（跳过发布 · `{task_id}` · `{project.id}`）\n"
+                    f"- PR：{task.pr_url}\n"
+                    f"- 说明：{rel_note}{checks_line}\n"
+                    f"- 结果：{deploy_summary}"
+                ),
+                dedup_key=f"release-done-{merged_sha[:8]}",
+            )
+            self.notify_issue_lifecycle(
+                task,
+                "done",
+                detail=rel_note or deploy_summary,
+                pr_url=task.pr_url,
+                dedup_key=f"done-{task_id}",
+            )
+            return task
+
+        if trigger == "manual":
+            task = self.store.update_task(
+                task_id,
+                status="AWAITING_RELEASE",
+                paused_stage=None,
+                worktree_path=None,
+                head_sha=merged_sha,
+                merged_sha=merged_sha,
+                release_status="awaiting",
+                error_message=None,
+            )
+            event_payload = dict(rel_res.data) if rel_res is not None else {}
+            if rel_res is not None:
+                event_payload["_meta"] = _result_meta(rel_res)
+            event_payload["release_plan"] = release_plan
+            event_payload["merged_sha"] = merged_sha
+            self.store.log_event(
+                task_id,
+                "RELEASING",
+                "awaiting_release",
+                f"代码已合入 {project.default_branch} ({merged_sha[:8]})，等待人工确认执行发布 ({recipe_name})",
+                event_payload,
+            )
+            plan_brief = format_release_plan_markdown(project, release_plan, brief=True)
+            self._post_notification(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"📦 代码已合并，等待人工确认发布 (`{task_id}` · `{project.id}`)\n"
+                    f"- PR：{task.pr_url}\n"
+                    f"- Commit：`{merged_sha[:8]}`{checks_line}"
+                    f"{plan_brief}\n\n"
+                    "👉 请在当前话题回复 `release` 执行发布（或在 Web 控制台点击「执行发布」），"
+                    "或回复 `跳过发布` 直接归档。"
+                ),
+                dedup_key=f"awaiting-release-{merged_sha[:8]}",
+                mention_owner=True,
+                fallback_url=task_web_url(self.cfg, task_id, "plan"),
+            )
+            self.notify_issue_lifecycle(
+                task,
+                "awaiting_release",
+                detail=f"方案 `{recipe_name}`，参数 `{json.dumps(release_plan.get('params') or {}, ensure_ascii=False)}`",
+                pr_url=task.pr_url,
+                dedup_key=f"awaiting-release-{task_id}-{merged_sha[:8]}",
+            )
+            return task
+
+        # trigger == "after_merge"
+        rel_status_tag = "legacy_running" if not project.has_explicit_release else "running"
+        self.store.update_task(task_id, status="RELEASING", release_status=rel_status_tag)
+        return self._execute_post_merge_release(
+            task_id,
+            project,
+            merged_sha,
+            release_plan,
+            rel_res=rel_res,
+            acceptance_checks=checks,
+        )
+
+    def run_post_merge_release(
+        self,
+        task_id: str,
+        *,
+        trigger_msg_id: str = "",
+        allow_legacy_needs_user: bool = False,
+    ) -> Task | None:
+        """Atomically claim and execute post-merge release for AWAITING_RELEASE or RELEASE_FAILED tasks."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            return None
+        project = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        if project is None:
+            return task
+        rel_status_tag = "legacy_running" if not project.has_explicit_release else "running"
+        claimed = self.store.claim_task_release(
+            task_id,
+            allow_legacy_needs_user=allow_legacy_needs_user,
+            release_status=rel_status_tag,
+        )
+        if claimed is None:
+            self.notifier.post(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=f"`{task_id}` 发布正在执行中或当前状态不可触发发布，已忽略重复请求。",
+                dedup_key=f"release-busy-{trigger_msg_id or task_id}",
+            )
+            return self.store.get_task(task_id)
+
+        merged_sha = str(claimed.merged_sha or claimed.head_sha or "").strip()
+        if not merged_sha:
+            err = "缺少已合并的 Commit SHA（merged_sha），无法执行发布。"
+            updated = self.store.update_task(
+                task_id,
+                status="RELEASE_FAILED",
+                release_status="failed",
+                error_message=err,
+            )
+            self.store.log_event(task_id, "RELEASING", "release_failed", err)
+            return updated
+
+        release_plan = resolve_effective_release_plan(project, claimed.plan)
+        recipe_name = str(release_plan.get("recipe") or "")
+        self.notifier.post(
+            role="release",
+            parent_message_id=claimed.root_message_id,
+            text=f"🚀 `{task_id}` 开始执行发布（方案：`{recipe_name}` · Commit `{merged_sha[:8]}`）...",
+            dedup_key=f"release-start-{trigger_msg_id or claimed.updated_at}",
+        )
+        try:
+            return self._execute_post_merge_release(
+                task_id,
+                project,
+                merged_sha,
+                release_plan,
+            )
+        finally:
+            self.registry.clear_activity(task_id)
+
+    def skip_post_merge_release(self, task_id: str, *, reason: str = "跳过发布") -> Task | None:
+        """Archive an AWAITING_RELEASE / RELEASE_FAILED / legacy post-merge task as DONE without releasing."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            return None
+        if task.status not in {"AWAITING_RELEASE", "RELEASE_FAILED"} and not (
+            task.status == "NEEDS_USER" and task.paused_stage == "RELEASING" and task.merged_sha
+        ):
+            return task
+        merged_sha = str(task.merged_sha or task.head_sha or "")
+        rel_result = {
+            "ok": True,
+            "driver": "none",
+            "skipped": True,
+            "merged_sha": merged_sha,
+            "summary": f"代码已合并（`{merged_sha[:8]}`），{reason}。",
+        }
+        updated = self.store.update_task(
+            task_id,
+            status="DONE",
+            paused_stage=None,
+            release_status="skipped",
+            release_result_json=json.dumps(rel_result, ensure_ascii=False),
+            error_message=None,
+            last_question=None,
+        )
+        self.store.log_event(task_id, "RELEASING", "release_skipped", rel_result["summary"], {"release_result": rel_result})
+        self._log_tier_outcome(task_id, "DONE")
+        self.notifier.post(
+            role="release",
+            parent_message_id=updated.root_message_id,
+            text=f"✅ `{task_id}` 已跳过发布并归档为完成（代码保留已合并状态 `{merged_sha[:8]}`）。",
+            dedup_key=f"release-skip-{task_id}-{updated.updated_at}",
+        )
+        self.notify_issue_lifecycle(
+            updated,
+            "done",
+            detail=rel_result["summary"],
+            pr_url=updated.pr_url,
+            dedup_key=f"done-{task_id}",
+        )
+        return updated
+
+    def _execute_post_merge_release(
+        self,
+        task_id: str,
+        project: ProjectConfig,
+        merged_sha: str,
+        release_plan: dict[str, Any],
+        *,
+        rel_res: Any = None,
+        acceptance_checks: list[str] | None = None,
+    ) -> Task:
+        """Execute post-merge release under per-project _release_lock (separate from _merge_lock)."""
+        recipe_name = str(release_plan.get("recipe") or "").strip()
+        params = dict(release_plan.get("params") or {})
+        checks = list(acceptance_checks or [])
+        checks_line = f"\n- 实测验收：{'；'.join(checks[:3])}" if checks else ""
+        rel_note = str(rel_res.data.get("release_note") or "") if rel_res is not None else ""
+
+        with self._release_lock(project.id):
+            self.registry.set_activity(
+                task_id,
+                stage="release",
+                step_label="post-merge-release",
+                activity=f"执行发布 ({recipe_name or 'default'})",
+            )
+            should_schedule_reload = False
+            reload_deploy_cfg: dict[str, Any] | None = None
+            reload_recipe_name: str | None = None
+            rel_result: dict[str, Any]
+            deploy_summary = ""
+
+            try:
+                if not project.has_explicit_release and recipe_name in {"", "legacy"}:
+                    # Legacy deploy mode: preserve exact 4-positional-argument call contract for all existing mocks
+                    deploy_summary = run_post_merge_deploy(
+                        self.cfg, project, self.cfg.repos_dir / project.id, merged_sha
                     )
-                    self.notify_issue_lifecycle(
-                        task,
-                        "done",
-                        detail=str(rel_res.data.get("release_note") or ""),
-                        pr_url=task.pr_url,
-                        dedup_key=f"done-{task_id}",
+                    rel_result = {
+                        "ok": True,
+                        "driver": str((project.deploy or {}).get("type", "none")),
+                        "recipe": "legacy",
+                        "params": {},
+                        "merged_sha": merged_sha,
+                        "summary": deploy_summary,
+                    }
+                    should_schedule_reload = True
+                else:
+                    rel_cfg = get_project_release_config(project)
+                    recipe_obj = rel_cfg.get_recipe(recipe_name)
+                    if recipe_obj is None:
+                        raise ReleaseExecutionError(
+                            f"项目 `{project.id}` 未找到已登记的发布方案 `{recipe_name}`",
+                            {"ok": False, "recipe": recipe_name, "merged_sha": merged_sha},
+                        )
+                    if recipe_obj.type == "none":
+                        deploy_summary = (
+                            f"已合入 `{project.default_branch}` (`{merged_sha[:8]}`)，"
+                            f"方案 `{recipe_name}` 仅合并代码，无需额外发布。"
+                        )
+                        rel_result = {
+                            "ok": True,
+                            "driver": "none",
+                            "recipe": recipe_name,
+                            "params": params,
+                            "merged_sha": merged_sha,
+                            "summary": deploy_summary,
+                        }
+                        should_schedule_reload = False
+                    elif recipe_obj.type == "github_workflow":
+                        rel_result = run_github_workflow_release(
+                            self.cfg,
+                            project,
+                            recipe_obj.raw,
+                            merged_sha,
+                            params=params,
+                            recipe_name=recipe_name,
+                        )
+                        deploy_summary = str(rel_result.get("summary") or "")
+                        if recipe_obj.raw.get("health_checks") and not recipe_obj.raw.get("reload_when_idle_cmd"):
+                            hc_summary = run_post_deploy_checks(
+                                self.cfg,
+                                project,
+                                self.cfg.repos_dir / project.id,
+                                merged_sha,
+                                deploy_cfg=recipe_obj.raw,
+                                params=params,
+                            )
+                            if hc_summary:
+                                deploy_summary = f"{deploy_summary} {hc_summary}"
+                                rel_result["summary"] = deploy_summary
+                        if recipe_obj.raw.get("reload_when_idle_cmd"):
+                            should_schedule_reload = True
+                            reload_deploy_cfg = recipe_obj.raw
+                            reload_recipe_name = recipe_name
+                    else:
+                        deploy_summary = run_post_merge_deploy(
+                            self.cfg,
+                            project,
+                            self.cfg.repos_dir / project.id,
+                            merged_sha,
+                            recipe=recipe_obj.raw,
+                            params=params,
+                        )
+                        rel_result = {
+                            "ok": True,
+                            "driver": recipe_obj.type,
+                            "recipe": recipe_name,
+                            "params": params,
+                            "merged_sha": merged_sha,
+                            "summary": deploy_summary,
+                        }
+                        if recipe_obj.raw.get("reload_when_idle_cmd"):
+                            should_schedule_reload = True
+                            reload_deploy_cfg = recipe_obj.raw
+                            reload_recipe_name = recipe_name
+            except Exception as exc:
+                err_msg = str(exc)
+                err_result = (
+                    dict(exc.result)
+                    if isinstance(exc, ReleaseExecutionError)
+                    else {
+                        "ok": False,
+                        "recipe": recipe_name,
+                        "params": params,
+                        "merged_sha": merged_sha,
+                        "error": err_msg,
+                    }
+                )
+                err_result.setdefault("ok", False)
+                err_result.setdefault("recipe", recipe_name)
+                err_result.setdefault("merged_sha", merged_sha)
+                err_result.setdefault("error", err_msg)
+
+                if not project.has_explicit_release:
+                    self.store.update_task(
+                        task_id,
+                        release_status="failed",
+                        release_result_json=json.dumps(err_result, ensure_ascii=False),
                     )
-                    try:
+                    self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{err_msg}")
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+                task = self.store.update_task(
+                    task_id,
+                    status="RELEASE_FAILED",
+                    paused_stage=None,
+                    release_status="failed",
+                    release_result_json=json.dumps(err_result, ensure_ascii=False),
+                    error_message=err_msg,
+                )
+                self.store.log_event(
+                    task_id,
+                    "RELEASING",
+                    "release_failed",
+                    err_msg[:300],
+                    {"release_plan": release_plan, "release_result": err_result},
+                )
+                self._log_tier_outcome(task_id, "RELEASE_FAILED")
+                self._post_notification(
+                    role="release",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"❌ 发布失败 (`{task_id}` · `{project.id}` · 方案 `{recipe_name}`)\n"
+                        f"- 代码已合并至 `{project.default_branch}` (`{merged_sha[:8]}`)，**不会回滚代码**\n"
+                        f"- 失败原因：{err_msg}\n\n"
+                        "👉 排查修复后可在当前话题回复 `release`（或在控制台点击「重试发布」）原地重试，"
+                        "或回复 `跳过发布` 归档。"
+                    ),
+                    dedup_key=f"release-failed-{task_id}-{task.updated_at}",
+                    mention_owner=True,
+                    fallback_url=task_web_url(self.cfg, task_id, "events"),
+                )
+                self.notify_issue_lifecycle(
+                    task,
+                    "release_failed",
+                    detail=err_msg[:400],
+                    pr_url=task.pr_url,
+                    dedup_key=f"release-failed-{task_id}-{task.updated_at}",
+                )
+                return task
+
+            task = self.store.update_task(
+                task_id,
+                status="DONE",
+                paused_stage=None,
+                worktree_path=None,
+                head_sha=merged_sha,
+                merged_sha=merged_sha,
+                release_status="succeeded",
+                release_result_json=json.dumps(rel_result, ensure_ascii=False),
+                error_message=None,
+            )
+            release_payload: dict[str, Any] = dict(rel_res.data) if rel_res is not None else {}
+            if rel_res is not None:
+                release_payload["_meta"] = _result_meta(rel_res)
+            release_payload["release_plan"] = release_plan
+            release_payload["release_result"] = rel_result
+            self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
+            self._log_tier_outcome(task_id, "DONE")
+            self.notifier.post(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=(
+                    f"🚀 发布完成 (`{task_id}` · `{project.id}`)\n"
+                    f"- PR：{task.pr_url}\n"
+                    f"- 说明：{rel_note}{checks_line}\n"
+                    f"- 结果：{deploy_summary}"
+                ),
+                dedup_key=f"release-done-{merged_sha[:8]}",
+            )
+            self.notify_issue_lifecycle(
+                task,
+                "done",
+                detail=rel_note or deploy_summary,
+                pr_url=task.pr_url,
+                dedup_key=f"done-{task_id}",
+            )
+            if should_schedule_reload:
+                try:
+                    if reload_deploy_cfg is None and reload_recipe_name is None:
                         schedule_idle_reload(
                             self.cfg,
                             project,
@@ -2565,13 +3138,20 @@ class Orchestrator:
                             root_message_id=task.root_message_id,
                             merged_sha=merged_sha,
                         )
-                    except Exception:
-                        log.exception("Failed to schedule idle reload for %s", task_id)
-                    return task
-                finally:
-                    merge_lock.release()
-
-        return self.store.get_task(task_id)  # type: ignore[return-value]
+                    else:
+                        schedule_idle_reload(
+                            self.cfg,
+                            project,
+                            task_id=task_id,
+                            root_message_id=task.root_message_id,
+                            merged_sha=merged_sha,
+                            deploy_cfg=reload_deploy_cfg,
+                            recipe_name=reload_recipe_name,
+                            params=params,
+                        )
+                except Exception:
+                    log.exception("Failed to schedule idle reload for %s", task_id)
+            return task
 
     # ------------------------------------------------------------------
     # Message formatters
@@ -2693,6 +3273,7 @@ class Orchestrator:
         review_block = self._format_plan_review_section(plan, brief=False)
         ro_block = ("\n\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
         proj_for_card = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        release_block = format_release_plan_markdown(proj_for_card, plan.get("release_plan"), brief=False)
         need_approval = bool(
             self.cfg.pipeline.require_plan_approval
             or (task.issue_number is not None and proj_for_card and proj_for_card.github_issues.require_approval)
@@ -2712,7 +3293,7 @@ class Orchestrator:
             f"🏗 **架构说明**：{plan.get('architecture_notes', '')}\n\n"
             f"📁 **预计改动文件**：\n{files}\n\n"
             f"📝 **实施步骤**：\n{steps}\n\n"
-            f"🎯 **验收标准**：\n{criteria}{risk_block}{review_block}{ro_block}{footer}"
+            f"🎯 **验收标准**：\n{criteria}{risk_block}{release_block}{review_block}{ro_block}{footer}"
         )
 
     def _format_plan_card_brief(
@@ -2735,6 +3316,7 @@ class Orchestrator:
         ro_block = ("\n" + "\n".join(readonly_warnings)) if readonly_warnings else ""
         tier_line = self._format_tier_line(task)
         proj_for_brief = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        release_block = format_release_plan_markdown(proj_for_brief, plan.get("release_plan"), brief=True)
         need_approval = bool(
             self.cfg.pipeline.require_plan_approval
             or (task.issue_number is not None and proj_for_brief and proj_for_brief.github_issues.require_approval)
@@ -2749,7 +3331,7 @@ class Orchestrator:
             f"{tier_line}"
             f"**标题**：{title}\n"
             f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准"
-            f"{review_block}{ro_block}\n"
+            f"{release_block}{review_block}{ro_block}\n"
             f"🔗 **查看完整方案**：[点击在 Web 控制台查看完整 Plan]({plan_url})\n"
             f"本地文件：`logs/{task.id}/plan.md`\n\n"
             f"{footer}"

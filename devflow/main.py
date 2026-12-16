@@ -20,6 +20,7 @@ from .store import TaskStore
 from .scheduler import ScheduleRunner
 from .web import start_web_server
 from .project_admin import probe_github_repo, save_project
+from .release import get_project_release_config
 from .export_static import DEFAULT_TASK_LIMIT, run_export_cli
 
 
@@ -55,12 +56,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("  " + (gh.stdout or gh.stderr).strip().replace("\n", "\n  "))
 
     legacy_ssh_type = "ray" + "ctl_ssh"
-    ssh_projects = [(p.id, p.deploy) for p in cfg.projects.values() if p.deploy.get("type") in {"ssh_artifact", legacy_ssh_type}]
-    if ssh_projects:
+    ssh_targets: list[tuple[str, dict]] = []
+    for p in cfg.projects.values():
+        rel_cfg = get_project_release_config(p)
+        for rname, recipe in rel_cfg.recipes.items():
+            if recipe.type in {"ssh_artifact", legacy_ssh_type} and recipe.raw.get("ssh_host"):
+                label = p.id if rel_cfg.is_legacy else f"{p.id}/{rname}"
+                ssh_targets.append((label, recipe.raw))
+    if ssh_targets:
         print("\n=== 4. SSH Deploy Targets ===")
-        for pid, deploy in ssh_projects:
+        for target_label, deploy in ssh_targets:
             ssh = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-p", str(deploy.get("ssh_port", 22)), str(deploy["ssh_host"]), "hostname && uname -m && sudo -n true && echo SUDO_OK"], env=env, text=True, capture_output=True, timeout=15)
-            print(f"  {pid}: " + (("OK: " if ssh.returncode == 0 else "ERROR: ") + (ssh.stdout if ssh.returncode == 0 else (ssh.stderr or ssh.stdout)).strip()))
+            print(f"  {target_label}: " + (("OK: " if ssh.returncode == 0 else "ERROR: ") + (ssh.stdout if ssh.returncode == 0 else (ssh.stderr or ssh.stdout)).strip()))
     else:
         print("\n=== 4. SSH Deploy Targets ===\n  No SSH deploy targets configured.")
 
@@ -122,10 +129,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Hard safety: never silently auto-retry tasks interrupted by crash/reboot
     recovered = store.recover_interrupted_on_boot()
     for t in recovered:
+        if t.status == "RELEASE_FAILED":
+            text = (
+                f"⏸ 服务刚重启，`{t.id}` 在合并后发布阶段中断（状态已标记为 `RELEASE_FAILED`）。"
+                "请先核实远端是否已触发发布，再决定是否回复 `release` 重试。"
+            )
+        else:
+            text = f"⏸ 服务刚重启，`{t.id}` 在 `{t.paused_stage}` 阶段中断，已暂停。回复 `retry` 继续或 `cancel` 终止。"
         notifier.post(
             role="supervisor",
             parent_message_id=t.root_message_id,
-            text=f"⏸ 服务刚重启，`{t.id}` 在 `{t.paused_stage}` 阶段中断，已暂停。回复 `retry` 继续或 `cancel` 终止。",
+            text=text,
             dedup_key=f"boot-recover-{t.id}-{t.updated_at}",
             mention_owner=True,
         )
@@ -219,8 +233,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     task = store.find_by_thread_or_root(thread_id=root_id, root_id=root_id, parent_id=None)
     if not task:
         return 1
-    while task.status in ("AWAITING_GO", "NEEDS_USER"):
-        reply = input(f"\n[{task.id} | {task.status}] 输入回复 (go / 修改意见 / cancel): ").strip()
+    while task.status in ("AWAITING_GO", "AWAITING_RELEASE", "NEEDS_USER"):
+        reply = input(f"\n[{task.id} | {task.status}] 输入回复 (go / release / 修改意见 / cancel): ").strip()
         if not reply:
             continue
         orch.handle_incoming(

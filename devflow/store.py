@@ -12,7 +12,7 @@ import threading
 from typing import Any, Iterator
 
 
-TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED"})
+TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"})
 ACTIVE_STATES = frozenset({"PLANNING", "DEVELOPING", "AUDITING", "RELEASING"})
 RESYNCABLE_TERMINAL_STATES = frozenset({"CANCELLED", "FAILED"})
 
@@ -182,6 +182,20 @@ class Task:
     finished_at: str | None = None
     issue_number: int | None = None
     issue_url: str | None = None
+    release_text: str | None = None
+    merged_sha: str | None = None
+    release_status: str | None = None
+    release_result_json: str | None = None
+
+    @property
+    def release_result(self) -> dict[str, Any] | None:
+        if not self.release_result_json:
+            return None
+        try:
+            parsed = json.loads(self.release_result_json)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
 
     @property
     def plan(self) -> dict[str, Any] | None:
@@ -372,6 +386,10 @@ class TaskStore:
                 "title",
                 "finished_at",
                 "issue_url",
+                "release_text",
+                "merged_sha",
+                "release_status",
+                "release_result_json",
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
@@ -398,7 +416,7 @@ class TaskStore:
                         conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (plan_title, row["id"]))
             conn.execute(
                 "UPDATE tasks SET finished_at = updated_at "
-                "WHERE status IN ('DONE', 'FAILED', 'CANCELLED') AND (finished_at IS NULL OR trim(finished_at) = '')"
+                "WHERE status IN ('DONE', 'FAILED', 'CANCELLED', 'RELEASE_FAILED') AND (finished_at IS NULL OR trim(finished_at) = '')"
             )
 
     def mark_message_seen(self, message_id: str) -> bool:
@@ -434,18 +452,20 @@ class TaskStore:
         project_id: str | None,
         request_text: str,
         preset: str | None,
+        release_text: str | None = None,
     ) -> Task:
         now = _utc_now()
+        clean_release = (str(release_text).strip() or None) if release_text is not None else None
         with self._lock, self._connect() as conn:
             task_id = self._next_task_id_in_conn(conn)
             conn.execute(
                 """
                 INSERT INTO tasks (
                     id, chat_id, root_message_id, thread_id, project_id,
-                    request_text, preset, status, user_notes_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?)
+                    request_text, preset, status, user_notes_json, release_text, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?, ?)
                 """,
-                (task_id, chat_id, root_message_id, thread_id, project_id, request_text, preset, now, now),
+                (task_id, chat_id, root_message_id, thread_id, project_id, request_text, preset, clean_release, now, now),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row)  # type: ignore[return-value]
@@ -477,15 +497,19 @@ class TaskStore:
             return [Task(**dict(r)) for r in rows]
 
     def can_resync_issue(self, project_id: str, issue_number: int) -> bool:
-        """Return True iff `(project_id, issue_number)` has no active/paused/DONE tasks and was previously synced."""
+        """Return True iff `(project_id, issue_number)` has no active/paused/DONE/merged tasks and was previously synced."""
         num = int(issue_number)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT status FROM tasks WHERE project_id = ? AND issue_number = ?",
+                "SELECT status, merged_sha FROM tasks WHERE project_id = ? AND issue_number = ?",
                 (project_id, num),
             ).fetchall()
             if rows:
-                return all(str(r["status"]) in RESYNCABLE_TERMINAL_STATES for r in rows)
+                return all(
+                    str(r["status"]) in RESYNCABLE_TERMINAL_STATES
+                    and not (r["merged_sha"] and str(r["merged_sha"]).strip())
+                    for r in rows
+                )
             synced = conn.execute(
                 "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
                 (project_id, num),
@@ -496,19 +520,19 @@ class TaskStore:
         """Batch-compute resyncable latest task IDs and per-project resyncable issue counts in one SQL query.
 
         Returns `(resyncable_task_ids, resyncable_counts_by_project)`.
-        Only the latest task of an issue whose tasks are ALL in `CANCELLED`/`FAILED` is marked resyncable.
+        Only the latest task of an issue whose tasks are ALL in `CANCELLED`/`FAILED` and unmerged is marked resyncable.
         """
         with self._lock, self._connect() as conn:
             if project_id:
                 rows = conn.execute(
-                    "SELECT id, project_id, issue_number, status FROM tasks "
+                    "SELECT id, project_id, issue_number, status, merged_sha FROM tasks "
                     "WHERE project_id = ? AND issue_number IS NOT NULL "
                     "ORDER BY created_at DESC, id DESC",
                     (project_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, project_id, issue_number, status FROM tasks "
+                    "SELECT id, project_id, issue_number, status, merged_sha FROM tasks "
                     "WHERE project_id IS NOT NULL AND issue_number IS NOT NULL "
                     "ORDER BY created_at DESC, id DESC"
                 ).fetchall()
@@ -520,7 +544,8 @@ class TaskStore:
             key = (pid, num)
             if key not in latest_by_issue:
                 latest_by_issue[key] = str(row["id"])
-            if str(row["status"]) not in RESYNCABLE_TERMINAL_STATES:
+            has_merged = bool(row["merged_sha"] and str(row["merged_sha"]).strip())
+            if str(row["status"]) not in RESYNCABLE_TERMINAL_STATES or has_merged:
                 blocked_issues.add(key)
 
         resyncable_task_ids: set[str] = set()
@@ -547,14 +572,14 @@ class TaskStore:
         issue_title: str | None = None,
         title: str | None = None,
         allow_resync: bool = False,
+        release_text: str | None = None,
         initial_status: str = "PLANNING",
     ) -> Task | None:
         """Atomically claim (project_id, issue_number) and insert/update both tasks and synced_issues rows.
 
         When `allow_resync=False` (default for background polling), returns None if this issue was ever synced.
         When `allow_resync=True` (explicit user resync), succeeds if all existing tasks for this issue are in
-        `CANCELLED`/`FAILED` (no active, paused, awaiting, or `DONE` tasks), creating a new task while preserving
-        prior task records and events.
+        `CANCELLED`/`FAILED` and unmerged, creating a new task while preserving prior task records and events.
         """
         status_val = str(initial_status or "PLANNING").strip().upper()
         if status_val not in {"QUEUED", "PLANNING"}:
@@ -563,6 +588,7 @@ class TaskStore:
         now = _utc_now()
         clean_title = (str(title or "").strip()[:80]) or None
         clean_issue_title = str(issue_title or title or "").strip()[:200] or None
+        clean_release = (str(release_text).strip() or None) if release_text is not None else None
         with self._lock, self._connect() as conn:
             if not allow_resync:
                 exists_sync = conn.execute(
@@ -588,7 +614,7 @@ class TaskStore:
             else:
                 blocking = conn.execute(
                     "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? "
-                    "AND status NOT IN ('CANCELLED', 'FAILED') LIMIT 1",
+                    "AND (status NOT IN ('CANCELLED', 'FAILED') OR (merged_sha IS NOT NULL AND trim(merged_sha) != '')) LIMIT 1",
                     (project_id, num),
                 ).fetchone()
                 if blocking is not None:
@@ -599,8 +625,8 @@ class TaskStore:
                 INSERT INTO tasks (
                     id, chat_id, root_message_id, thread_id, project_id,
                     request_text, preset, status, user_notes_json, title,
-                    issue_number, issue_url, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)
+                    issue_number, issue_url, release_text, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -614,6 +640,7 @@ class TaskStore:
                     clean_title,
                     num,
                     issue_url,
+                    clean_release,
                     now,
                     now,
                 ),
@@ -831,6 +858,40 @@ class TaskStore:
                 ),
             )
 
+    def claim_task_release(
+        self,
+        task_id: str,
+        *,
+        allow_legacy_needs_user: bool = False,
+        release_status: str = "running",
+    ) -> Task | None:
+        """Atomically transition a merged task into RELEASING + running to prevent duplicate releases."""
+        now = _utc_now()
+        where_status = "status IN ('AWAITING_RELEASE', 'RELEASE_FAILED')"
+        if allow_legacy_needs_user:
+            where_status = (
+                "(status IN ('AWAITING_RELEASE', 'RELEASE_FAILED') "
+                "OR (status = 'NEEDS_USER' AND paused_stage = 'RELEASING' AND merged_sha IS NOT NULL AND trim(merged_sha) != ''))"
+            )
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE tasks
+                SET status = 'RELEASING',
+                    paused_stage = NULL,
+                    release_status = ?,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND {where_status}
+                """,
+                (release_status, now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
     def list_queued_issue_tasks(self) -> list[Task]:
         """Return all GitHub Issue tasks waiting in QUEUED state without a generated plan, FIFO order."""
         with self._lock, self._connect() as conn:
@@ -922,12 +983,14 @@ class TaskStore:
         return tier if tier in {"S", "M", "L"} else None
 
     def recover_interrupted_on_boot(self) -> list[Task]:
-        """Mark tasks left mid-flight before daemon crash as NEEDS_USER (never auto-retry!).
+        """Recover tasks interrupted by daemon crash/reboot without auto-retrying.
 
         Tasks in `QUEUED` are intentionally left untouched so `IssueSyncRunner.start()` can
         re-enqueue them. Legacy or edge-case Issue tasks still in `PLANNING` that never actually
         started planning (no plan_json/plan_session_id/tier and no plan_started/triaged/triage_skipped
         events) are normalized back to `QUEUED` instead of being paused as `NEEDS_USER`.
+        Merged tasks interrupted during post-merge release are marked `RELEASE_FAILED` (or
+        `NEEDS_USER(RELEASING)` for legacy deploy) so operators verify remote state first.
         """
         recovered: list[Task] = []
         with self._lock, self._connect() as conn:
@@ -936,6 +999,31 @@ class TaskStore:
             ).fetchall()
             for row in rows:
                 task = Task(**dict(row))
+                if task.status == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
+                    if task.release_status == "legacy_running":
+                        updated = self.update_task(
+                            task.id,
+                            status="NEEDS_USER",
+                            paused_stage="RELEASING",
+                            release_status="failed",
+                            last_question=(
+                                f"服务重启时合并后部署中断（代码已合并至 `{task.merged_sha[:8]}`）。"
+                                "请先核实远端是否已完成部署，再回复 `retry` 仅重新执行部署，或 `cancel` 终止。"
+                            ),
+                        )
+                    else:
+                        updated = self.update_task(
+                            task.id,
+                            status="RELEASE_FAILED",
+                            paused_stage=None,
+                            release_status="failed",
+                            error_message=(
+                                f"服务重启时合并后发布中断（代码已合并至 `{task.merged_sha[:8]}`）。"
+                                "请先核实远端是否已触发发布，再决定是否回复 `release` 重试。"
+                            ),
+                        )
+                    recovered.append(updated)
+                    continue
                 if (
                     task.status == "PLANNING"
                     and task.issue_number is not None
@@ -1519,6 +1607,10 @@ class TaskStore:
                     t.request_text AS request_text,
                     t.pr_number AS pr_number,
                     t.updated_at AS updated_at,
+                    t.release_status AS release_status,
+                    t.release_result_json AS release_result_json,
+                    t.merged_sha AS merged_sha,
+                    t.plan_json AS plan_json,
                     COUNT(*) AS calls,
                     SUM(tu.input_tokens) AS input_tokens,
                     SUM(tu.uncached_input_tokens) AS uncached_input_tokens,
@@ -1674,6 +1766,24 @@ class TaskStore:
         for row in top_task_rows:
             inp = int(row["input_tokens"] or 0)
             cached = int(row["cached_input_tokens"] or 0)
+            rel_res: dict[str, Any] = {}
+            if row["release_result_json"]:
+                try:
+                    parsed_rr = json.loads(row["release_result_json"])
+                    if isinstance(parsed_rr, dict):
+                        rel_res = parsed_rr
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+            plan_rp: dict[str, Any] = {}
+            if row["plan_json"]:
+                try:
+                    parsed_pl = json.loads(row["plan_json"])
+                    if isinstance(parsed_pl, dict) and isinstance(parsed_pl.get("release_plan"), dict):
+                        plan_rp = parsed_pl["release_plan"]
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+            verify_obj = rel_res.get("verify") if isinstance(rel_res.get("verify"), dict) else None
+            verify_passed = verify_obj.get("passed") if verify_obj is not None else None
             top_tasks.append({
                 "task_id": str(row["task_id"]),
                 "project_id": str(row["project_id"] or ""),
@@ -1682,6 +1792,11 @@ class TaskStore:
                 "request_text": str(row["request_text"] or ""),
                 "pr_number": row["pr_number"],
                 "updated_at": row["updated_at"],
+                "merged_sha": row["merged_sha"],
+                "release_status": row["release_status"],
+                "release_recipe": rel_res.get("recipe") or plan_rp.get("recipe") or None,
+                "release_verify_passed": verify_passed,
+                "release_summary": str(rel_res.get("summary") or rel_res.get("error") or "")[:200] or None,
                 "calls": int(row["calls"] or 0),
                 "input_tokens": inp,
                 "uncached_input_tokens": int(row["uncached_input_tokens"] or 0),
