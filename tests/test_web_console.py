@@ -665,3 +665,108 @@ def test_history_query_filters_sorting_worktree_cleanup_and_live_telemetry(tmp_p
             assert code == 400, f"expected 400 for {bad_qs}, got {code}"
     finally:
         handle.stop()
+
+
+def test_web_github_issues_config_and_manual_sync(tmp_path: Path):
+    from unittest.mock import patch
+    from devflow.github_issues import IssueSyncRunner
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    fake_issues = [
+        {
+            "number": 42,
+            "title": "Fix timeout bug",
+            "body": "Repro steps",
+            "labels": [{"name": "devflow"}],
+            "author": {"login": "contributor"},
+            "url": "https://github.com/RookieToExpert/rayctl/issues/42",
+        },
+        {
+            "number": 43,
+            "title": "Just a memo note",
+            "body": "No trigger label",
+            "labels": [],
+            "author": {"login": "RookieToExpert"},
+            "url": "https://github.com/RookieToExpert/rayctl/issues/43",
+        },
+    ]
+    syncer = IssueSyncRunner(orch, fetcher=lambda _cfg, _proj: fake_issues)
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0, issue_syncer=syncer)
+    base = handle.url
+    try:
+        # 1. Reject enabling sync with empty labels and empty title_prefix
+        code, err, _ = _http_json(
+            f"{base}/api/projects/rayctl",
+            method="PUT",
+            body={
+                "label": "rayctl",
+                "repository": "RookieToExpert/rayctl",
+                "default_branch": "main",
+                "aliases": ["rayctl"],
+                "test_commands": [["go", "test", "./..."]],
+                "deploy": {"type": "none"},
+                "github_issues": {"enabled": True, "labels": [], "title_prefix": ""},
+            },
+        )
+        assert code == 400 and "labels" in err["error"]
+
+        # 2. Enable github_issues via PUT and verify hot reload in GET /api/projects
+        code, saved, _ = _http_json(
+            f"{base}/api/projects/rayctl",
+            method="PUT",
+            body={
+                "label": "rayctl",
+                "repository": "RookieToExpert/rayctl",
+                "default_branch": "main",
+                "aliases": ["rayctl"],
+                "test_commands": [["go", "test", "./..."]],
+                "deploy": {"type": "none"},
+                "github_issues": {
+                    "enabled": True,
+                    "labels": ["devflow"],
+                    "title_prefix": "[devflow]",
+                    "ignore_labels": ["hold"],
+                    "poll_interval_sec": 120,
+                    "require_approval": True,
+                    "auto_close": True,
+                },
+            },
+        )
+        assert code == 200 and saved["github_issues"]["enabled"] is True
+
+        code, projects, _ = _http_json(f"{base}/api/projects")
+        assert code == 200
+        proj = next(p for p in projects if p["id"] == "rayctl")
+        assert proj["github_issues"]["enabled"] is True
+        assert proj["synced_issue_count"] == 0
+
+        # 3. Trigger manual sync via POST /api/projects/rayctl/sync-issues
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            code, sync_res, _ = _http_json(f"{base}/api/projects/rayctl/sync-issues", method="POST", body={})
+        assert code == 200
+        assert sync_res["scanned"] == 2
+        assert sync_res["matched"] == 1
+        assert sync_res["created"] == 1
+        assert sync_res["skipped_filtered"] == 1
+        assert sync_res["created_tasks"][0]["issue_number"] == 42
+
+        # 4. Second manual sync is idempotent (0 new tasks)
+        code, sync_res2, _ = _http_json(f"{base}/api/issues/sync", method="POST", body={})
+        assert code == 200
+        assert sync_res2["created"] == 0
+        assert sync_res2["skipped_existing"] == 1
+
+        # 5. Board exposes issue_number and issue_url
+        code, board, _ = _http_json(f"{base}/api/board")
+        assert code == 200
+        task_item = next(t for t in board["tasks"] if t["issue_number"] == 42)
+        assert task_item["issue_url"] == "https://github.com/RookieToExpert/rayctl/issues/42"
+
+        # 6. Unknown project returns 404
+        code, _, _ = _http_json(f"{base}/api/projects/nonexistent/sync-issues", method="POST", body={})
+        assert code == 404
+    finally:
+        syncer.stop()
+        handle.stop()

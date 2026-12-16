@@ -727,6 +727,15 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
     return typeof stageLabel === "function" ? stageLabel(s) : String(s);
   };
   const titleOf = (t) => (typeof taskDisplayTitle === "function" ? taskDisplayTitle(t) : String(t?.display_title || t?.title || t?.request_text || t?.id || ""));
+  const issueBadgeOf = (t) => {
+    const num = Number(t?.issue_number);
+    if (!Number.isInteger(num) || num <= 0) return "";
+    const rawUrl = typeof t?.issue_url === "string" ? t.issue_url.trim() : "";
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return `<a href="${esc(rawUrl)}" target="_blank" rel="noopener" class="badge issue-link mono" onclick="event.stopPropagation()" title="打开 GitHub Issue #${num}">Issue #${num}</a>`;
+    }
+    return `<span class="badge issue-link mono">Issue #${num}</span>`;
+  };
   const tokTitle = (t) => {
     const s = (t && t.token_summary) || {};
     const tot = Number(t?.total_tokens ?? s.total_tokens ?? 0);
@@ -764,6 +773,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
             <span class="mono">${esc(t.id)}</span>
             ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
             <span class="badge">${esc(t.project_id || "未识别")}</span>
+            ${issueBadgeOf(t)}
             ${t.rework_count ? `<span class="muted">返工 ${Number(t.rework_count)}</span>` : ""}
           </div>
         </div>
@@ -812,6 +822,7 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
             <span class="mono">${esc(t.id)}</span>
             ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(tierTitle(t))}">${esc(t.tier)}</span>` : ""}
             <span>${esc(t.project_id || "未识别")}</span>
+            ${issueBadgeOf(t)}
             ${t.current_model ? `<span class="mono">${esc(t.current_model)}</span>` : ""}
           </div>
         </div>
@@ -999,6 +1010,15 @@ async function renderHistory(container) {
   const fmtDur = (sec) => (typeof fmtDuration === "function" ? fmtDuration(sec) : (sec == null ? "—" : `${Math.round(Number(sec))}s`));
   const stgLabel = (s) => (s ? (typeof stageLabel === "function" ? stageLabel(s) : String(s)) : "—");
   const titleOf = (t) => (typeof taskDisplayTitle === "function" ? taskDisplayTitle(t) : String(t?.display_title || t?.title || t?.request_text || t?.id || ""));
+  const histIssueBadge = (t) => {
+    const num = Number(t?.issue_number);
+    if (!Number.isInteger(num) || num <= 0) return "";
+    const rawUrl = typeof t?.issue_url === "string" ? t.issue_url.trim() : "";
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return `<a href="${esc(rawUrl)}" target="_blank" rel="noopener" class="badge issue-link mono" onclick="event.stopPropagation()" title="打开 GitHub Issue #${num}">Issue #${num}</a>`;
+    }
+    return `<span class="badge issue-link mono">Issue #${num}</span>`;
+  };
   const histTokTitle = (t) => {
     const s = (t && t.token_summary) || {};
     const tot = Number(t?.total_tokens ?? s.total_tokens ?? 0);
@@ -1083,6 +1103,7 @@ async function renderHistory(container) {
                 <div class="history-task-id">
                   <span class="mono">${esc(t.id)}</span>
                   ${t.tier ? `<span class="badge tier-badge" data-tier="${esc(t.tier)}" title="${esc(histTierTitle(t))}">${esc(t.tier)}</span>` : ""}
+                  ${histIssueBadge(t)}
                 </div>
               </td>
               <td>${statusBadge(t.status)}${t.status !== "DONE" && t.error_message ? `<span class="tok-sub" title="${esc(t.error_message)}">${esc(String(t.error_message).slice(0, 28))}</span>` : ""}</td>
@@ -1362,8 +1383,15 @@ async function refreshDrawer({ silent = false } = {}) {
   const drawerHeading = String(task.display_title || task.title || task.plan?.title || task.id || "");
   const drawerStageText = task.current_stage ? (typeof stageLabel === "function" ? stageLabel(task.current_stage) : String(task.current_stage)) : "";
   const drawerStageModel = [drawerStageText, task.current_model || ""].filter(Boolean).join(" · ");
+  const drawerIssueNum = Number(task.issue_number);
+  const drawerIssueUrl = typeof task.issue_url === "string" ? task.issue_url.trim() : "";
+  const drawerIssueHtml = Number.isInteger(drawerIssueNum) && drawerIssueNum > 0
+    ? (/^https?:\/\//i.test(drawerIssueUrl)
+      ? ` · <a href="${esc(drawerIssueUrl)}" target="_blank" rel="noopener" class="badge issue-link mono">Issue #${drawerIssueNum}</a>`
+      : ` · <span class="badge issue-link mono">Issue #${drawerIssueNum}</span>`)
+    : "";
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
-  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
+  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
@@ -1723,9 +1751,24 @@ async function renderProjects(container) {
             ${(p.sensitive_paths || []).length ? `<div class="small"><strong>敏感路径：</strong><code>${esc(p.sensitive_paths.join(" · "))}</code></div>` : ""}
             <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
             <div class="small"><strong>发布：</strong>${esc((p.deploy || {}).type || "none")}</div>
+            ${(() => {
+              const gi = p.github_issues || {};
+              if (!gi.enabled) {
+                return `<div class="small muted"><strong>Issues 同步：</strong>未开启</div>`;
+              }
+              const triggers = [];
+              if (Array.isArray(gi.labels) && gi.labels.length) triggers.push(`标签: ${gi.labels.join(", ")}`);
+              if (gi.title_prefix) triggers.push(`前缀: ${gi.title_prefix}`);
+              const lastSync = p.last_issue_sync;
+              const lastHint = lastSync?.error
+                ? ` · 上次失败: ${lastSync.error}`
+                : (lastSync?.synced_at ? ` · 最近同步: ${fmtTime(lastSync.synced_at)}` : "");
+              return `<div class="small issue-sync-summary"><strong>Issues 同步：</strong><span class="badge badge-ok">已开启</span> <code>${esc(triggers.join(" / ") || "-")}</code> · 已同步 ${Number(p.synced_issue_count || 0)} 条${esc(lastHint)}</div>`;
+            })()}
           </div>
           <div class="card-actions">
             <button class="btn btn-sm" data-sync="${esc(p.id)}">同步镜像</button>
+            ${p.github_issues?.enabled ? `<button class="btn btn-sm" data-sync-issues="${esc(p.id)}">同步 Issues</button>` : ""}
             <button class="btn btn-sm" data-test-check="${esc(p.id)}">预检测试</button>
             <button class="btn btn-sm" data-edit="${esc(p.id)}">编辑</button>
             <button class="btn btn-sm btn-danger" data-del="${esc(p.id)}">删除</button>
@@ -1744,6 +1787,18 @@ async function renderProjects(container) {
         render();
       } catch (err) {
         toast("同步失败：" + err.message, "error");
+      }
+    });
+  });
+  $$("[data-sync-issues]").forEach((btn) => {
+    btn.onclick = () => withBusy(btn, async () => {
+      const pid = btn.dataset.syncIssues;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(pid)}/sync-issues`, { method: "POST", body: JSON.stringify({}) });
+        toast(`Issues 同步完成（${pid}）：扫描 ${Number(res.scanned || 0)} 条，命中 ${Number(res.matched || 0)} 条，新建 ${Number(res.created || 0)} 个任务`);
+        render();
+      } catch (err) {
+        toast("Issues 同步失败：" + err.message, "error");
       }
     });
   });
@@ -1787,6 +1842,16 @@ async function renderProjects(container) {
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
   const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], deploy: { type: "none" } };
+  const gi = p.github_issues || {
+    enabled: false,
+    labels: ["devflow"],
+    title_prefix: "[devflow]",
+    ignore_labels: ["wontfix", "duplicate", "invalid", "hold"],
+    allowed_authors: [],
+    poll_interval_sec: 300,
+    require_approval: true,
+    auto_close: true,
+  };
   openModal(isEdit ? `编辑项目：${p.id}` : "添加新项目（支持自动探测）", `
     <form id="proj-form">
       <div class="field">
@@ -1812,6 +1877,23 @@ function openProjectModal(proj) {
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
       <div class="field"><label>发布配置（JSON）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
+      <div class="issue-sync-box">
+        <div class="form-section-title">GitHub Issues 自动同步</div>
+        <label class="checkbox-row"><input type="checkbox" name="gi_enabled" ${gi.enabled ? "checked" : ""}><span>开启 GitHub Issues 自动同步（仅同步命中下方触发标识的 Open Issues）</span></label>
+        <div class="field-row">
+          <div class="field"><label>触发标签白名单（逗号分隔）</label><input name="gi_labels" value="${esc((gi.labels || []).join(", "))}" placeholder="devflow"></div>
+          <div class="field"><label>标题触发前缀（留空则仅认标签）</label><input name="gi_title_prefix" value="${esc(gi.title_prefix ?? "[devflow]")}" placeholder="[devflow]"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>排除标签黑名单（逗号分隔）</label><input name="gi_ignore_labels" value="${esc((gi.ignore_labels || []).join(", "))}" placeholder="wontfix, duplicate, invalid, hold"></div>
+          <div class="field"><label>轮询间隔（秒，最小 30）</label><input type="number" min="30" name="gi_poll_interval_sec" value="${Number(gi.poll_interval_sec || 300)}"></div>
+        </div>
+        <div class="field"><label>允许作者白名单（逗号分隔；留空时打标放行，纯标题前缀仅放行仓库 Owner）</label><input name="gi_allowed_authors" value="${esc((gi.allowed_authors || []).join(", "))}" placeholder="留空默认安全模式"></div>
+        <div class="field-row">
+          <label class="checkbox-row"><input type="checkbox" name="gi_require_approval" ${gi.require_approval !== false ? "checked" : ""}><span>同步任务强制等待人工确认（AWAITING_GO）</span></label>
+          <label class="checkbox-row"><input type="checkbox" name="gi_auto_close" ${gi.auto_close !== false ? "checked" : ""}><span>PR 合并后自动关闭关联 Issue（Closes #N）</span></label>
+        </div>
+      </div>
       <div class="toolbar-group" style="justify-content:flex-end">
         <button type="button" class="btn" id="proj-cancel">取消</button>
         <button type="submit" class="btn btn-primary">保存并热生效</button>
@@ -1851,6 +1933,16 @@ function openProjectModal(proj) {
           const sharedLinks = JSON.parse(form.shared_links.value || '[]');
           const sensitivePaths = form.sensitive_paths.value.split("\n").map((l) => l.trim()).filter(Boolean);
           const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
+          const giEnabled = Boolean(form.gi_enabled?.checked);
+          const giLabels = (form.gi_labels?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          const giTitlePrefix = (form.gi_title_prefix?.value || "").trim();
+          const giIgnoreLabels = (form.gi_ignore_labels?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          const giAllowedAuthors = (form.gi_allowed_authors?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          const giPollInterval = Math.max(30, Number(form.gi_poll_interval_sec?.value || 300) || 300);
+          if (giEnabled && giLabels.length === 0 && !giTitlePrefix) {
+            toast("开启 GitHub Issues 同步时，触发标签与标题前缀至少需填写一项", "error");
+            return;
+          }
           const payload = {
             id: form.id.value.trim(),
             label: form.label.value.trim(),
@@ -1865,6 +1957,16 @@ function openProjectModal(proj) {
             shared_links: sharedLinks,
             sensitive_paths: sensitivePaths,
             deploy,
+            github_issues: {
+              enabled: giEnabled,
+              labels: giLabels,
+              title_prefix: giTitlePrefix,
+              ignore_labels: giIgnoreLabels,
+              allowed_authors: giAllowedAuthors,
+              poll_interval_sec: giPollInterval,
+              require_approval: Boolean(form.gi_require_approval?.checked),
+              auto_close: Boolean(form.gi_auto_close?.checked),
+            },
           };
           if (isEdit) {
             await api(`/api/projects/${encodeURIComponent(p.id)}`, { method: "PUT", body: JSON.stringify(payload) });

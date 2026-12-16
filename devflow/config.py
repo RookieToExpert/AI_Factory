@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from pathlib import Path
 from typing import Any
 import yaml
+
+log = logging.getLogger("devflow.config")
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,35 @@ class RoleConfig:
         return self.name or self.role
 
 
+DEFAULT_ISSUE_LABELS: tuple[str, ...] = ("devflow",)
+DEFAULT_ISSUE_TITLE_PREFIX: str = "[devflow]"
+DEFAULT_ISSUE_IGNORE_LABELS: tuple[str, ...] = ("wontfix", "duplicate", "invalid", "hold")
+
+
+@dataclass(frozen=True)
+class GitHubIssuesConfig:
+    enabled: bool = False
+    labels: tuple[str, ...] = DEFAULT_ISSUE_LABELS
+    title_prefix: str = DEFAULT_ISSUE_TITLE_PREFIX
+    ignore_labels: tuple[str, ...] = DEFAULT_ISSUE_IGNORE_LABELS
+    allowed_authors: tuple[str, ...] = ()
+    poll_interval_sec: int = 300
+    require_approval: bool = True
+    auto_close: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "labels": list(self.labels),
+            "title_prefix": self.title_prefix,
+            "ignore_labels": list(self.ignore_labels),
+            "allowed_authors": list(self.allowed_authors),
+            "poll_interval_sec": self.poll_interval_sec,
+            "require_approval": self.require_approval,
+            "auto_close": self.auto_close,
+        }
+
+
 @dataclass(frozen=True)
 class ProjectConfig:
     id: str
@@ -67,6 +99,7 @@ class ProjectConfig:
     setup_commands: tuple[tuple[str, ...], ...] = ()
     shared_links: tuple[dict[str, str], ...] = ()
     sensitive_paths: tuple[str, ...] = ()
+    github_issues: GitHubIssuesConfig = field(default_factory=GitHubIssuesConfig)
 
 
 @dataclass(frozen=True)
@@ -262,6 +295,54 @@ def resolve_tier_policy(cfg: AppConfig, tier: str) -> TierOverrideConfig:
     )
 
 
+def _parse_github_issues_config(pid: str, raw_gi: Any) -> GitHubIssuesConfig:
+    if not isinstance(raw_gi, dict):
+        return GitHubIssuesConfig()
+
+    def _str_tuple(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+        if key not in raw_gi or raw_gi[key] is None:
+            return default
+        val = raw_gi[key]
+        if isinstance(val, (list, tuple)):
+            return tuple(str(x).strip() for x in val if str(x).strip())
+        if isinstance(val, str):
+            return tuple(x.strip() for x in val.split(",") if x.strip())
+        return default
+
+    labels = _str_tuple("labels", DEFAULT_ISSUE_LABELS)
+    ignore_labels = _str_tuple("ignore_labels", DEFAULT_ISSUE_IGNORE_LABELS)
+    allowed_authors = _str_tuple("allowed_authors", ())
+    if "title_prefix" in raw_gi and raw_gi["title_prefix"] is not None:
+        title_prefix = str(raw_gi["title_prefix"]).strip()
+    else:
+        title_prefix = DEFAULT_ISSUE_TITLE_PREFIX
+
+    try:
+        poll_interval_sec = max(30, int(raw_gi.get("poll_interval_sec", 300)))
+    except (TypeError, ValueError):
+        poll_interval_sec = 300
+
+    enabled = bool(raw_gi.get("enabled", False))
+    if enabled and not labels and not title_prefix:
+        log.warning(
+            "Project '%s' has github_issues.enabled=true but both labels and title_prefix are empty; "
+            "disabling GitHub Issues sync for safety.",
+            pid,
+        )
+        enabled = False
+
+    return GitHubIssuesConfig(
+        enabled=enabled,
+        labels=labels,
+        title_prefix=title_prefix,
+        ignore_labels=ignore_labels,
+        allowed_authors=allowed_authors,
+        poll_interval_sec=poll_interval_sec,
+        require_approval=bool(raw_gi.get("require_approval", True)),
+        auto_close=bool(raw_gi.get("auto_close", True)),
+    )
+
+
 def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
     cfg_path = _expand(str(path))
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
@@ -384,6 +465,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             ),
             deploy=dict(p.get("deploy", {"type": "none"})),
             default_workflow=str(p.get("default_workflow", "standard_delivery")),
+            github_issues=_parse_github_issues_config(pid, p.get("github_issues")),
         )
         for pid, p in raw["projects"].items()
     }

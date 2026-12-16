@@ -9,7 +9,14 @@ import subprocess
 from typing import Any
 import yaml
 
-from .config import AppConfig, load_config
+from .config import (
+    AppConfig,
+    DEFAULT_ISSUE_IGNORE_LABELS,
+    DEFAULT_ISSUE_LABELS,
+    DEFAULT_ISSUE_TITLE_PREFIX,
+    GitHubIssuesConfig,
+    load_config,
+)
 from .runners import build_subprocess_env
 from .git_ops import ensure_clean_mirror
 
@@ -30,6 +37,61 @@ def _raw(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("config must be a mapping")
     return data
+
+
+def _validate_github_issues(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid github_issues")
+
+    def _norm_str_list(key: str, default: tuple[str, ...]) -> list[str]:
+        if key not in raw or raw[key] is None:
+            return list(default)
+        val = raw[key]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError(f"invalid github_issues.{key}")
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in val:
+            s = item.strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+        return out
+
+    enabled = bool(raw.get("enabled", False))
+    labels = _norm_str_list("labels", DEFAULT_ISSUE_LABELS)
+    ignore_labels = _norm_str_list("ignore_labels", DEFAULT_ISSUE_IGNORE_LABELS)
+    allowed_authors = _norm_str_list("allowed_authors", ())
+    if "title_prefix" in raw and raw["title_prefix"] is not None:
+        if not isinstance(raw["title_prefix"], str):
+            raise ValueError("invalid github_issues.title_prefix")
+        title_prefix = raw["title_prefix"].strip()
+    else:
+        title_prefix = DEFAULT_ISSUE_TITLE_PREFIX
+
+    try:
+        poll_interval_sec = int(raw.get("poll_interval_sec", 300))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid github_issues.poll_interval_sec") from exc
+    if poll_interval_sec < 30:
+        raise ValueError("github_issues.poll_interval_sec must be >= 30")
+
+    require_approval = bool(raw.get("require_approval", True))
+    auto_close = bool(raw.get("auto_close", True))
+
+    if enabled and not labels and not title_prefix:
+        raise ValueError("开启 GitHub Issues 同步时，labels 与 title_prefix 至少需填写一项")
+
+    return {
+        "enabled": enabled,
+        "labels": labels,
+        "title_prefix": title_prefix,
+        "ignore_labels": ignore_labels,
+        "allowed_authors": allowed_authors,
+        "poll_interval_sec": poll_interval_sec,
+        "require_approval": require_approval,
+        "auto_close": auto_close,
+    }
 
 
 def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +145,10 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
         item["sensitive_paths"] = normalized_sensitive_paths
     elif "sensitive_paths" in existing:
         item["sensitive_paths"] = existing["sensitive_paths"]
+    if "github_issues" in payload and payload["github_issues"] is not None:
+        item["github_issues"] = _validate_github_issues(payload["github_issues"])
+    elif "github_issues" in existing:
+        item["github_issues"] = existing["github_issues"]
     raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
     return {
         "id": project_id,
@@ -90,6 +156,7 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
         "setup_commands": item.get("setup_commands", []),
         "shared_links": item.get("shared_links", []),
         "sensitive_paths": item.get("sensitive_paths", []),
+        "github_issues": item.get("github_issues", GitHubIssuesConfig().to_dict()),
     }
 
 

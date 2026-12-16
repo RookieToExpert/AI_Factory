@@ -179,6 +179,8 @@ class Task:
     tier_history: str | None = None
     title: str | None = None
     finished_at: str | None = None
+    issue_number: int | None = None
+    issue_url: str | None = None
 
     @property
     def plan(self) -> dict[str, Any] | None:
@@ -315,6 +317,16 @@ class TaskStore:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS synced_issues (
+                    project_id TEXT NOT NULL,
+                    issue_number INTEGER NOT NULL,
+                    issue_url TEXT,
+                    issue_title TEXT,
+                    task_id TEXT,
+                    synced_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, issue_number)
+                );
+
                 CREATE TABLE IF NOT EXISTS token_usage (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL,
@@ -358,12 +370,16 @@ class TaskStore:
                 "tier_history",
                 "title",
                 "finished_at",
+                "issue_url",
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
             if "dev_round" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN dev_round INTEGER NOT NULL DEFAULT 0")
+            if "issue_number" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN issue_number INTEGER")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_finished_at ON tasks(finished_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_issue ON tasks(project_id, issue_number)")
 
             # Idempotent backfill for legacy rows: title from plan_json, finished_at from terminal updated_at
             plan_rows = conn.execute(
@@ -393,17 +409,20 @@ class TaskStore:
             )
             return cur.rowcount == 1
 
-    def next_task_id(self) -> str:
+    def _next_task_id_in_conn(self, conn: sqlite3.Connection) -> str:
         prefix = datetime.now().strftime("DF-%m%d-")
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE id LIKE ? ORDER BY id DESC LIMIT 1",
+            (prefix + "%",),
+        ).fetchall()
+        if not rows:
+            return f"{prefix}001"
+        last_num = int(rows[0]["id"].rsplit("-", 1)[-1])
+        return f"{prefix}{last_num + 1:03d}"
+
+    def next_task_id(self) -> str:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id FROM tasks WHERE id LIKE ? ORDER BY id DESC LIMIT 1",
-                (prefix + "%",),
-            ).fetchall()
-            if not rows:
-                return f"{prefix}001"
-            last_num = int(rows[0]["id"].rsplit("-", 1)[-1])
-            return f"{prefix}{last_num + 1:03d}"
+            return self._next_task_id_in_conn(conn)
 
     def create_task(
         self,
@@ -417,7 +436,7 @@ class TaskStore:
     ) -> Task:
         now = _utc_now()
         with self._lock, self._connect() as conn:
-            task_id = self.next_task_id()
+            task_id = self._next_task_id_in_conn(conn)
             conn.execute(
                 """
                 INSERT INTO tasks (
@@ -427,7 +446,118 @@ class TaskStore:
                 """,
                 (task_id, chat_id, root_message_id, thread_id, project_id, request_text, preset, now, now),
             )
-        return self.get_task(task_id)  # type: ignore[return-value]
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)  # type: ignore[return-value]
+
+    def is_issue_synced(self, project_id: str, issue_number: int) -> bool:
+        num = int(issue_number)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                (project_id, num),
+            ).fetchone()
+            if row is not None:
+                return True
+            row2 = conn.execute(
+                "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                (project_id, num),
+            ).fetchone()
+            return row2 is not None
+
+    def create_issue_task(
+        self,
+        *,
+        chat_id: str,
+        root_message_id: str,
+        thread_id: str | None,
+        project_id: str,
+        request_text: str,
+        preset: str | None,
+        issue_number: int,
+        issue_url: str | None,
+        issue_title: str | None = None,
+        title: str | None = None,
+    ) -> Task | None:
+        """Atomically claim (project_id, issue_number) and insert both tasks and synced_issues rows.
+
+        Returns the created Task, or None if this issue was already claimed/synced.
+        """
+        num = int(issue_number)
+        now = _utc_now()
+        clean_title = (str(title or "").strip()[:80]) or None
+        clean_issue_title = str(issue_title or title or "").strip()[:200] or None
+        with self._lock, self._connect() as conn:
+            exists_sync = conn.execute(
+                "SELECT 1 FROM synced_issues WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                (project_id, num),
+            ).fetchone()
+            if exists_sync is not None:
+                return None
+            exists_task = conn.execute(
+                "SELECT 1 FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1",
+                (project_id, num),
+            ).fetchone()
+            if exists_task is not None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO synced_issues(project_id, issue_number, issue_url, issue_title, task_id, synced_at)
+                    SELECT project_id, issue_number, COALESCE(issue_url, ?), ?, id, ?
+                    FROM tasks WHERE project_id = ? AND issue_number = ? LIMIT 1
+                    """,
+                    (issue_url, clean_issue_title, now, project_id, num),
+                )
+                return None
+            task_id = self._next_task_id_in_conn(conn)
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, chat_id, root_message_id, thread_id, project_id,
+                    request_text, preset, status, user_notes_json, title,
+                    issue_number, issue_url, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    chat_id,
+                    root_message_id,
+                    thread_id,
+                    project_id,
+                    request_text,
+                    preset,
+                    clean_title,
+                    num,
+                    issue_url,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO synced_issues (
+                    project_id, issue_number, issue_url, issue_title, task_id, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (project_id, num, issue_url, clean_issue_title, task_id, now),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def count_synced_issues_by_project(self) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            return {
+                str(r["project_id"]): int(r["count"])
+                for r in conn.execute(
+                    "SELECT project_id, COUNT(*) AS count FROM synced_issues GROUP BY project_id"
+                )
+            }
+
+    def count_synced_issues(self, project_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM synced_issues WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
 
     def _row_to_task(self, row: sqlite3.Row | None) -> Task | None:
         if row is None:
@@ -512,9 +642,10 @@ class TaskStore:
             clauses += [
                 "(instr(lower(id), ?) > 0 OR instr(lower(coalesce(title, '')), ?) > 0 "
                 "OR instr(lower(request_text), ?) > 0 OR instr(lower(coalesce(project_id, '')), ?) > 0 "
-                "OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"
+                "OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0 "
+                "OR instr(lower(coalesce(cast(issue_number AS TEXT), '')), ?) > 0)"
             ]
-            params += [q_low] * 5
+            params += [q_low] * 6
         if days is not None:
             days_int = int(days)
             if days_int <= 0:

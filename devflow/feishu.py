@@ -211,7 +211,11 @@ class Notifier:
     ) -> None:
         prefix = f'<at user_id="{self.cfg.owner_open_id}"></at> ' if mention_owner else ""
         full_text = prefix + text
-        if not self.enabled or not parent_message_id or parent_message_id.startswith("cli-"):
+        if (
+            not self.enabled
+            or not parent_message_id
+            or parent_message_id.startswith(("cli-", "gh-", "web-", "schedule-"))
+        ):
             label = self.cfg.bots[role].name if role in self.cfg.bots else role
             print(f"\n[{label}] {text}\n", flush=True)
             return
