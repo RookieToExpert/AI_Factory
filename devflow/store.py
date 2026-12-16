@@ -547,6 +547,7 @@ class TaskStore:
         issue_title: str | None = None,
         title: str | None = None,
         allow_resync: bool = False,
+        initial_status: str = "PLANNING",
     ) -> Task | None:
         """Atomically claim (project_id, issue_number) and insert/update both tasks and synced_issues rows.
 
@@ -555,6 +556,9 @@ class TaskStore:
         `CANCELLED`/`FAILED` (no active, paused, awaiting, or `DONE` tasks), creating a new task while preserving
         prior task records and events.
         """
+        status_val = str(initial_status or "PLANNING").strip().upper()
+        if status_val not in {"QUEUED", "PLANNING"}:
+            raise ValueError(f"invalid initial_status: {initial_status!r}")
         num = int(issue_number)
         now = _utc_now()
         clean_title = (str(title or "").strip()[:80]) or None
@@ -596,7 +600,7 @@ class TaskStore:
                     id, chat_id, root_message_id, thread_id, project_id,
                     request_text, preset, status, user_notes_json, title,
                     issue_number, issue_url, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -606,6 +610,7 @@ class TaskStore:
                     project_id,
                     request_text,
                     preset,
+                    status_val,
                     clean_title,
                     num,
                     issue_url,
@@ -826,8 +831,104 @@ class TaskStore:
                 ),
             )
 
+    def list_queued_issue_tasks(self) -> list[Task]:
+        """Return all GitHub Issue tasks waiting in QUEUED state without a generated plan, FIFO order."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE issue_number IS NOT NULL
+                  AND status = 'QUEUED'
+                  AND (plan_json IS NULL OR trim(plan_json) = '')
+                ORDER BY created_at ASC, id ASC
+                """
+            ).fetchall()
+            return [Task(**dict(r)) for r in rows]
+
+    def claim_queued_task(self, task_id: str) -> Task | None:
+        """Atomically transition a `QUEUED` task to `PLANNING` and record `plan_started`.
+
+        Uses a conditional SQLite UPDATE (`WHERE id = ? AND status = 'QUEUED'`) in a single
+        transaction so concurrent workers (including multiple instances sharing the same
+        `state.db`) can claim a queued task at most once and never resurrect a cancelled task.
+        """
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'PLANNING',
+                    paused_stage = NULL,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'QUEUED'
+                """,
+                (now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            conn.execute(
+                """
+                INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                VALUES (?, 'PLANNING', 'plan_started', ?, NULL, ?)
+                """,
+                (task_id, "已获取规划并发槽位，开始分诊与方案规划", now),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def cancel_claimed_plan_if_planning(self, task_id: str) -> Task | None:
+        """Ensure a task cancelled concurrently with `claim_queued_task` stays `CANCELLED`.
+
+        Conditionally updates only when `status = 'PLANNING'` so an already-committed
+        `cancel_task` write (with its `error_message` / `finished_at`) is preserved untouched.
+        """
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'CANCELLED',
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND status = 'PLANNING'
+                """,
+                (now, now, task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def get_issue_task_manual_tier(self, task_id: str) -> str | None:
+        """Read persisted `manual_tier` from the task's `issue_synced`/`issue_resynced` event payload."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_json FROM events
+                WHERE task_id = ? AND kind IN ('issue_synced', 'issue_resynced')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        if not row or not row["payload_json"]:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        tier = str(payload.get("manual_tier") or "").strip().upper()
+        return tier if tier in {"S", "M", "L"} else None
+
     def recover_interrupted_on_boot(self) -> list[Task]:
-        """Mark tasks left mid-flight before daemon crash as NEEDS_USER (never auto-retry!)."""
+        """Mark tasks left mid-flight before daemon crash as NEEDS_USER (never auto-retry!).
+
+        Tasks in `QUEUED` are intentionally left untouched so `IssueSyncRunner.start()` can
+        re-enqueue them. Legacy or edge-case Issue tasks still in `PLANNING` that never actually
+        started planning (no plan_json/plan_session_id/tier and no plan_started/triaged/triage_skipped
+        events) are normalized back to `QUEUED` instead of being paused as `NEEDS_USER`.
+        """
         recovered: list[Task] = []
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -835,6 +936,20 @@ class TaskStore:
             ).fetchall()
             for row in rows:
                 task = Task(**dict(row))
+                if (
+                    task.status == "PLANNING"
+                    and task.issue_number is not None
+                    and not (task.plan_json or "").strip()
+                    and not (task.plan_session_id or "").strip()
+                    and not (task.tier or "").strip()
+                ):
+                    started = conn.execute(
+                        "SELECT 1 FROM events WHERE task_id = ? AND kind IN ('plan_started', 'triaged', 'triage_skipped') LIMIT 1",
+                        (task.id,),
+                    ).fetchone()
+                    if started is None:
+                        self.update_task(task.id, status="QUEUED", paused_stage=None)
+                        continue
                 updated = self.update_task(
                     task.id,
                     status="NEEDS_USER",
