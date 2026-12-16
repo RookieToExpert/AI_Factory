@@ -781,6 +781,7 @@ class Orchestrator:
 
         risk_flags: list[str] = []
         meta: dict[str, Any] | None = None
+        triage_title = ""
 
         if m_tier is not None:
             final_tier = m_tier
@@ -833,6 +834,9 @@ class Orchestrator:
                         raw_tier = str(data.get("tier") or "M").strip().upper()
                         base_tier = raw_tier if raw_tier in _TIER_RANK else "M"
                         base_reason = str(data.get("reason") or "").strip() or f"模型分诊判定 {base_tier}"
+                        raw_title = re.sub(r"\s+", " ", str(data.get("title") or "")).strip()[:80]
+                        if raw_title:
+                            triage_title = raw_title
                         risk_flags = [str(x).strip() for x in (data.get("risk_flags") or []) if str(x).strip()]
                         base_source = "model"
                         meta = _result_meta(triage_res)
@@ -862,18 +866,22 @@ class Orchestrator:
             "source": source,
             "at": _utc_now(),
         }
-        updated = self.store.update_task(
-            task.id,
-            tier=final_tier,
-            tier_reason=final_reason,
-            tier_history=json.dumps([entry], ensure_ascii=False),
-        )
+        update_fields: dict[str, Any] = {
+            "tier": final_tier,
+            "tier_reason": final_reason,
+            "tier_history": json.dumps([entry], ensure_ascii=False),
+        }
+        if triage_title and not (task.title or "").strip():
+            update_fields["title"] = triage_title
+        updated = self.store.update_task(task.id, **update_fields)
         payload: dict[str, Any] = {
             "tier": final_tier,
             "reason": final_reason,
             "source": source,
             "risk_flags": risk_flags,
         }
+        if triage_title:
+            payload["title"] = triage_title
         if meta is not None:
             payload["_meta"] = meta
         self.store.log_event(task.id, "PLANNING", "triaged", f"档位 {final_tier}：{final_reason}"[:240], payload)
@@ -1324,6 +1332,7 @@ class Orchestrator:
         )
 
     def _pause_for_user(self, task_id: str, stage: str, role: str, question: str) -> None:
+        self.registry.clear_activity(task_id)
         task = self.store.update_task(
             task_id,
             status="NEEDS_USER",
@@ -1360,6 +1369,7 @@ class Orchestrator:
                 add_dirs: list[Path] = []
                 mirror_dir: Path | None = None
                 if task.project_id and task.project_id in self.cfg.projects:
+                    self.registry.set_activity(task_id, stage="plan", step_label="mirror", activity="同步代码镜像")
                     with self._mirror_lock(task.project_id):
                         mirror = ensure_clean_mirror(self.cfg, self.cfg.projects[task.project_id])
                     mirror_dir = mirror
@@ -1603,13 +1613,18 @@ class Orchestrator:
             if review_record is not None:
                 stored_plan["_review"] = review_record
 
-            task = self.store.update_task(
-                task_id,
-                project_id=pid,
-                plan_json=json.dumps(stored_plan, ensure_ascii=False),
-                status="AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
-                last_question=None,
-            )
+            plan_update: dict[str, Any] = {
+                "project_id": pid,
+                "plan_json": json.dumps(stored_plan, ensure_ascii=False),
+                "status": "AWAITING_GO" if self.cfg.pipeline.require_plan_approval else "DEVELOPING",
+                "last_question": None,
+            }
+            plan_title = re.sub(r"\s+", " ", str(stored_plan.get("title") or "")).strip()[:80]
+            if plan_title and (not (task.title or "").strip() or bool(task.user_notes)):
+                plan_update["title"] = plan_title
+
+            self.registry.clear_activity(task_id)
+            task = self.store.update_task(task_id, **plan_update)
             plan_payload = dict(stored_plan)
             plan_payload["_meta"] = _result_meta(res)
             self.store.log_event(task_id, "PLANNING", "plan_ready", stored_plan.get("title", ""), plan_payload)
@@ -1650,7 +1665,10 @@ class Orchestrator:
         # Dev, tests, and Audit run in parallel across isolated worktrees (even within the same project).
         # Only mirror mutations use the short _mirror_lock, and RELEASING uses the per-project _merge_lock.
         with self._task_lock(task_id):
-            return self._run_delivery_locked(task_id, project, start_stage)
+            try:
+                return self._run_delivery_locked(task_id, project, start_stage)
+            finally:
+                self.registry.clear_activity(task_id)
 
     def _run_delivery_locked(self, task_id: str, project: ProjectConfig, start_stage: str) -> Task:
         task = self.store.get_task(task_id)
@@ -1663,6 +1681,7 @@ class Orchestrator:
         base_sha = task.base_sha
         if not wt_path or not wt_path.exists() or not branch or not base_sha:
             try:
+                self.registry.set_activity(task_id, stage="dev", step_label="worktree", activity="创建隔离 Worktree")
                 with self._mirror_lock(project.id):
                     wt_path, branch, base_sha = create_worktree(
                         self.cfg, project, task_id, plan.get("title", "task")
@@ -1869,6 +1888,7 @@ class Orchestrator:
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
                 # Independently run project tests (never trust model self-reports)
+                self.registry.set_activity(task_id, stage="dev", step_label=f"test-r{round_num}", activity="执行编排器独立测试")
                 test_report = run_project_tests(self.cfg, project, wt_path)
                 last_diff_text = diff_text
                 last_test_report_text = test_report.output or test_report.summary
@@ -1919,6 +1939,7 @@ class Orchestrator:
 
                 # Push & open/update GitHub PR
                 try:
+                    self.registry.set_activity(task_id, stage="dev", step_label=f"pr-r{round_num}", activity="推送分支与更新 PR")
                     pr_body = (
                         f"## DevFlow Task `{task_id}`\n\n"
                         f"**需求**：{task.request_text}\n\n"
@@ -2097,6 +2118,7 @@ class Orchestrator:
             if stage == "RELEASING":
                 merge_lock = self._merge_lock(project.id)
                 if not merge_lock.acquire(blocking=False):
+                    self.registry.set_activity(task_id, stage="release", step_label="merge-queue", activity="等待项目合并队列")
                     self._post_notification(
                         role="release",
                         parent_message_id=task.root_message_id,
@@ -2309,6 +2331,7 @@ class Orchestrator:
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
                     try:
+                        self.registry.set_activity(task_id, stage="release", step_label="merge-deploy", activity="合并 PR 与执行发布")
                         with self._mirror_lock(project.id):
                             merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
                         deploy_summary = run_post_merge_deploy(

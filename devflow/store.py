@@ -104,6 +104,45 @@ def _cache_hit_rate(cached_input: int, total_input: int) -> float:
     return round(cached_input / total_input, 4) if total_input > 0 else 0.0
 
 
+_IMG_TAG_RE = re.compile(r"\[图片:\s*[^\]]+\]")
+_REQ_TAG_RE = re.compile(r"(?:^|[\s。，！!?,;；])#(?:fast|heavy|[SML])(?=[\s。，！!?,;；]|$)", re.IGNORECASE)
+_PROJ_PREFIX_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,40}\s*[:：]\s*")
+
+
+def derive_fallback_title(request_text: str | None, *, max_chars: int = 48) -> str:
+    """Derive a clean single-line title summary from raw request_text."""
+    raw = str(request_text or "")
+    cleaned = _IMG_TAG_RE.sub(" ", raw)
+    cleaned = _REQ_TAG_RE.sub(" ", cleaned)
+    first_line = ""
+    for line in cleaned.splitlines():
+        s = re.sub(r"\s+", " ", line).strip()
+        if s:
+            first_line = s
+            break
+    if not first_line:
+        first_line = re.sub(r"\s+", " ", cleaned).strip()
+    first_line = _PROJ_PREFIX_RE.sub("", first_line).strip()
+    if not first_line:
+        return ""
+    m_sent = re.search(r"[。！？!?；;]", first_line)
+    if m_sent and m_sent.start() >= 4:
+        candidate = first_line[: m_sent.start()].strip()
+    else:
+        candidate = first_line
+    if len(candidate) > max_chars:
+        return candidate[: max_chars - 1].rstrip() + "…"
+    return candidate
+
+
+_ALLOWED_TASK_SORTS: dict[str, str] = {
+    "created_at": "created_at",
+    "finished_at": "COALESCE(finished_at, updated_at)",
+    "updated_at": "updated_at",
+}
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 @dataclass
 class Task:
     id: str
@@ -138,10 +177,29 @@ class Task:
     tier: str | None = None
     tier_reason: str | None = None
     tier_history: str | None = None
+    title: str | None = None
+    finished_at: str | None = None
 
     @property
     def plan(self) -> dict[str, Any] | None:
         return json.loads(self.plan_json) if self.plan_json else None
+
+    @property
+    def display_title(self) -> str:
+        t = str(self.title or "").strip()
+        if t:
+            return t
+        if self.plan_json:
+            try:
+                p = json.loads(self.plan_json)
+                if isinstance(p, dict):
+                    pt = str(p.get("title") or "").strip()
+                    if pt:
+                        return pt
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        fallback = derive_fallback_title(self.request_text)
+        return fallback or self.id
 
     @property
     def last_review(self) -> dict[str, Any] | None:
@@ -298,11 +356,33 @@ class TaskStore:
                 "tier",
                 "tier_reason",
                 "tier_history",
+                "title",
+                "finished_at",
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
             if "dev_round" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN dev_round INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_finished_at ON tasks(finished_at)")
+
+            # Idempotent backfill for legacy rows: title from plan_json, finished_at from terminal updated_at
+            plan_rows = conn.execute(
+                "SELECT id, plan_json FROM tasks "
+                "WHERE (title IS NULL OR trim(title) = '') AND plan_json IS NOT NULL AND trim(plan_json) != ''"
+            ).fetchall()
+            for row in plan_rows:
+                try:
+                    plan_obj = json.loads(row["plan_json"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(plan_obj, dict):
+                    plan_title = str(plan_obj.get("title") or "").strip()[:80]
+                    if plan_title:
+                        conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (plan_title, row["id"]))
+            conn.execute(
+                "UPDATE tasks SET finished_at = updated_at "
+                "WHERE status IN ('DONE', 'FAILED', 'CANCELLED') AND (finished_at IS NULL OR trim(finished_at) = '')"
+            )
 
     def mark_message_seen(self, message_id: str) -> bool:
         """Returns True if this message_id is new, False if duplicate."""
@@ -398,7 +478,28 @@ class TaskStore:
         with self._lock, self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM tasks WHERE worktree_path IS NOT NULL AND worktree_path != ''").fetchone()[0])
 
-    def query_tasks(self, *, project_id=None, statuses=None, exclude_statuses=None, q=None, limit=50, offset=0):
+    def query_tasks(
+        self,
+        *,
+        project_id=None,
+        statuses=None,
+        exclude_statuses=None,
+        q=None,
+        days: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        sort: str = "created_at",
+        order: str = "desc",
+        limit=50,
+        offset=0,
+    ):
+        sort_key = str(sort or "created_at").strip().lower()
+        if sort_key not in _ALLOWED_TASK_SORTS:
+            raise ValueError("invalid sort")
+        order_key = str(order or "desc").strip().lower()
+        if order_key not in {"asc", "desc"}:
+            raise ValueError("invalid order")
+
         clauses, params = [], []
         if project_id:
             clauses += ["project_id = ?"]; params += [project_id]
@@ -407,19 +508,68 @@ class TaskStore:
         if exclude_statuses:
             clauses += ["status NOT IN (" + ",".join("?" for _ in exclude_statuses) + ")"]; params += list(exclude_statuses)
         if q:
-            clauses += ["(instr(lower(id), ?) > 0 OR instr(lower(request_text), ?) > 0 OR instr(lower(project_id), ?) > 0 OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"]; params += [q.lower()] * 4
+            q_low = str(q).lower()
+            clauses += [
+                "(instr(lower(id), ?) > 0 OR instr(lower(coalesce(title, '')), ?) > 0 "
+                "OR instr(lower(request_text), ?) > 0 OR instr(lower(coalesce(project_id, '')), ?) > 0 "
+                "OR instr(lower(coalesce(cast(pr_number AS TEXT), '')), ?) > 0)"
+            ]
+            params += [q_low] * 5
+        if days is not None:
+            days_int = int(days)
+            if days_int <= 0:
+                raise ValueError("invalid days")
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days_int)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clauses += ["COALESCE(finished_at, updated_at) >= ?"]
+            params += [cutoff]
+        if date_from:
+            df = str(date_from).strip()
+            if not _DATE_RE.fullmatch(df):
+                raise ValueError("invalid date_from")
+            try:
+                datetime.strptime(df, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError("invalid date_from") from exc
+            clauses += ["COALESCE(finished_at, updated_at) >= ?"]
+            params += [f"{df}T00:00:00Z"]
+        if date_to:
+            dt = str(date_to).strip()
+            if not _DATE_RE.fullmatch(dt):
+                raise ValueError("invalid date_to")
+            try:
+                datetime.strptime(dt, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError("invalid date_to") from exc
+            clauses += ["COALESCE(finished_at, updated_at) <= ?"]
+            params += [f"{dt}T23:59:59Z"]
+
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        sort_expr = _ALLOWED_TASK_SORTS[sort_key]
+        order_dir = "ASC" if order_key == "asc" else "DESC"
         with self._lock, self._connect() as conn:
             total = int(conn.execute("SELECT COUNT(*) FROM tasks" + where, params).fetchone()[0])
-            rows = conn.execute("SELECT * FROM tasks" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", [*params, max(1, int(limit)), max(0, int(offset))]).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM tasks{where} ORDER BY {sort_expr} {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
+                [*params, max(1, int(limit)), max(0, int(offset))],
+            ).fetchall()
             return [Task(**dict(r)) for r in rows], total
 
-    def update_task(self, task_id: str, **fields: Any) -> Task:
+    def update_task(self, task_id: str, *, touch_updated_at: bool = True, **fields: Any) -> Task:
         if not fields:
             t = self.get_task(task_id)
             assert t is not None
             return t
-        fields["updated_at"] = _utc_now()
+        now = _utc_now()
+        if touch_updated_at:
+            fields["updated_at"] = now
+        if "status" in fields:
+            new_status = str(fields["status"] or "")
+            if new_status in TERMINAL_STATES:
+                if "finished_at" not in fields:
+                    fields["finished_at"] = now
+            else:
+                if "finished_at" not in fields:
+                    fields["finished_at"] = None
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [task_id]
         with self._lock, self._connect() as conn:
@@ -693,6 +843,106 @@ class TaskStore:
                     "cache_hit_rate": _cache_hit_rate(cached, inp),
                     "has_estimated": bool(row["has_estimated"]),
                 }
+        return out
+
+    def get_tasks_latest_runtime_hints(self, task_ids: list[str] | tuple[str, ...]) -> dict[str, dict[str, Any]]:
+        """Batch-fetch latest persisted model/stage/event/duration hints for tasks in 2 SQL queries."""
+        ids = [str(tid) for tid in task_ids if tid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        out: dict[str, dict[str, Any]] = {
+            tid: {
+                "stage": None,
+                "step_label": None,
+                "cli": None,
+                "model": None,
+                "effort": None,
+                "last_event_stage": None,
+                "last_event_kind": None,
+                "last_event_summary": None,
+                "last_event_at": None,
+                "event_duration_sec": 0.0,
+            }
+            for tid in ids
+        }
+        has_tu_model: set[str] = set()
+        with self._lock, self._connect() as conn:
+            tu_rows = conn.execute(
+                f"""
+                SELECT tu.task_id, tu.stage, tu.step_label, tu.cli, tu.model, tu.effort
+                FROM token_usage tu
+                INNER JOIN (
+                    SELECT task_id, MAX(id) AS max_id
+                    FROM token_usage
+                    WHERE task_id IN ({placeholders})
+                    GROUP BY task_id
+                ) latest ON tu.id = latest.max_id
+                """,
+                ids,
+            ).fetchall()
+            for row in tu_rows:
+                tid = str(row["task_id"])
+                h = out.get(tid)
+                if h is None:
+                    continue
+                h["stage"] = canonical_stage(row["stage"])
+                h["step_label"] = str(row["step_label"] or row["stage"] or "") or None
+                h["cli"] = str(row["cli"] or "") or None
+                h["model"] = str(row["model"] or "") or None
+                h["effort"] = str(row["effort"] or "") or None
+                if h["model"]:
+                    has_tu_model.add(tid)
+
+            ev_rows = conn.execute(
+                f"""
+                SELECT task_id, stage, kind, summary, payload_json, created_at
+                FROM events
+                WHERE task_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                ids,
+            ).fetchall()
+            for row in ev_rows:
+                tid = str(row["task_id"])
+                h = out.get(tid)
+                if h is None:
+                    continue
+                kind = str(row["kind"] or "")
+                stage = str(row["stage"] or "")
+                summary = str(row["summary"] or "").strip()
+                created_at = str(row["created_at"] or "")
+                if kind != "tier_outcome":
+                    h["last_event_stage"] = stage or None
+                    h["last_event_kind"] = kind or None
+                    h["last_event_summary"] = summary or None
+                    h["last_event_at"] = created_at or None
+                raw_p = row["payload_json"]
+                if not raw_p:
+                    continue
+                try:
+                    parsed = json.loads(raw_p)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                meta = parsed.get("_meta")
+                if not isinstance(meta, dict):
+                    continue
+                dur = meta.get("duration_sec")
+                if isinstance(dur, (int, float)) and dur > 0:
+                    h["event_duration_sec"] = round(float(h["event_duration_sec"]) + float(dur), 1)
+                # Keep latest event _meta as fallback when token_usage has no model for this task
+                if tid not in has_tu_model and meta.get("model"):
+                    h["model"] = str(meta.get("model") or "") or None
+                    h["cli"] = str(meta.get("cli") or "") or h["cli"]
+                    h["effort"] = str(meta.get("effort") or "") or h["effort"]
+                    ev_stage = (
+                        "plan_review" if kind == "plan_review"
+                        else ("triage" if kind == "triaged" else canonical_stage(stage))
+                    )
+                    h["stage"] = ev_stage
+                    h["step_label"] = ev_stage
         return out
 
     def get_task_token_usage(self, task_id: str) -> dict[str, Any]:

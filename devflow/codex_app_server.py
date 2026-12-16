@@ -112,10 +112,16 @@ def classify_app_server_error(
 class _TurnTracker:
     """Thread-safe collector for a single active turn on a Codex thread."""
 
-    def __init__(self, thread_id: str, live_log: Path) -> None:
+    def __init__(
+        self,
+        thread_id: str,
+        live_log: Path,
+        on_activity: Callable[[str], None] | None = None,
+    ) -> None:
         self.thread_id = thread_id
         self.turn_id: str | None = None
         self.live_log = live_log
+        self._on_activity = on_activity
         self.lock = threading.Lock()
         self.done_event = threading.Event()
         self.started_at = time.monotonic()
@@ -151,7 +157,9 @@ class _TurnTracker:
 
     def handle_notification(self, method: str, params: dict[str, Any]) -> None:
         now = time.monotonic()
+        notify_label: str | None = None
         with self.lock:
+            prev_label = self.label
             self.last_at = now
             if method == "turn/started":
                 turn = params.get("turn") or {}
@@ -159,31 +167,23 @@ class _TurnTracker:
                     self.turn_id = str(turn["id"])
                 self.label = "开始执行"
                 self._write_locked("EVT", f"turn/started id={self.turn_id or '-'}")
-                return
-
-            if method == "item/agentMessage/delta":
+            elif method == "item/agentMessage/delta":
                 delta = str(params.get("delta") or "")
                 if delta:
                     self.agent_deltas.append(delta)
                     self.had_progress = True
                     self.label = "输出回复"
-                return
-
-            if method == "item/commandExecution/outputDelta":
+            elif method == "item/commandExecution/outputDelta":
                 delta = str(params.get("delta") or "")
                 if delta:
                     self.had_progress = True
                     self._write_locked("CMD", delta)
-                return
-
-            if method == "item/fileChange/outputDelta":
+            elif method == "item/fileChange/outputDelta":
                 delta = str(params.get("delta") or "")
                 if delta:
                     self.had_progress = True
                     self._write_locked("PATCH", delta)
-                return
-
-            if method == "item/started":
+            elif method == "item/started":
                 item = params.get("item") or {}
                 itype = str(item.get("type") or "")
                 if itype == "commandExecution":
@@ -200,9 +200,7 @@ class _TurnTracker:
                     self.label = f"调用工具 {tname}" if tname else "调用 MCP 工具"
                     self.had_progress = True
                     self._write_locked("TOOL", f"mcpToolCall start: {tname}")
-                return
-
-            if method == "item/completed":
+            elif method == "item/completed":
                 item = params.get("item") or {}
                 itype = str(item.get("type") or "")
                 if itype == "agentMessage":
@@ -225,14 +223,10 @@ class _TurnTracker:
                     tname = str(item.get("tool") or "")
                     self.had_progress = True
                     self._write_locked("TOOL", f"mcpToolCall done: {tname}")
-                return
-
-            if method == "thread/tokenUsage/updated":
+            elif method == "thread/tokenUsage/updated":
                 usage = params.get("tokenUsage") or {}
                 self._write_locked("TOK", json.dumps(usage, ensure_ascii=False))
-                return
-
-            if method == "error":
+            elif method == "error":
                 err = params.get("error") or {}
                 will_retry = bool(params.get("willRetry"))
                 info = err.get("codexErrorInfo")
@@ -245,9 +239,7 @@ class _TurnTracker:
                     self.terminal_error = err
                 else:
                     self.label = f"Codex 内部重试中 ({info or 'transient'})"
-                return
-
-            if method == "turn/completed":
+            elif method == "turn/completed":
                 turn = params.get("turn") or {}
                 self.completed_turn = turn
                 status = str(turn.get("status") or "")
@@ -255,7 +247,13 @@ class _TurnTracker:
                     self.terminal_error = turn.get("error")
                 self._write_locked("EVT", f"turn/completed status={status}")
                 self.done_event.set()
-                return
+            if self.label != prev_label:
+                notify_label = self.label
+        if notify_label and self._on_activity is not None:
+            try:
+                self._on_activity(notify_label)
+            except Exception:
+                pass
 
     def _write_locked(self, tag: str, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -596,7 +594,11 @@ class CodexAppServerBackend:
             except Exception:
                 log.exception("on_session_id callback failed")
 
-        tracker = _TurnTracker(thread_id, live_log)
+        tracker = _TurnTracker(
+            thread_id,
+            live_log,
+            on_activity=lambda lbl: self.registry.update_activity(task_id, lbl),
+        )
         tracker.write_log(
             "SYS",
             f"app-server thread={thread_id} model={role_cfg.model} effort={role_cfg.effort} sandbox={sandbox_mode}",

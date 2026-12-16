@@ -23,6 +23,7 @@ from .project_admin import delete_project, probe_github_repo, reload_config_into
 from .workflows import save_workflow, delete_workflow
 from .scheduler import ScheduleRunner, validate_cron
 from .git_ops import verify_project_baseline
+from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _STATIC_TEXT = {
@@ -206,10 +207,42 @@ def _configured_model_list(cfg) -> list[str]:
     return models
 
 
-def _task_dict(t, cfg, *, token_totals=None):
+def _classify_intervention_reason(t) -> str | None:
+    if t.status == "AWAITING_GO":
+        return "待确认方案"
+    if t.status != "NEEDS_USER":
+        return None
+    q = str(t.last_question or "").lower()
+    if "重启" in q or "中断" in q:
+        return "服务重启中断"
+    if any(k in q for k in ("429", "限流", "配额", "满载", "capacity")):
+        return "限流/配额暂停"
+    if "rebase" in q or "冲突" in q:
+        return "合并冲突待处理"
+    if any(k in q for k in ("熔断", "返工上限", "无进展", "重复改动")):
+        return "触发熔断待指示"
+    ps = str(t.paused_stage or "").strip().upper()
+    return {
+        "PLANNING": "规划待澄清",
+        "DEVELOPING": "开发阻塞待确认",
+        "AUDITING": "审计待拍板",
+        "RELEASING": "发布验收待确认",
+    }.get(ps, "需要人工介入")
+
+
+def _first_line(text: str | None, max_chars: int = 140) -> str | None:
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if s:
+            return s[:max_chars] + ("…" if len(s) > max_chars else "")
+    return None
+
+
+def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
     d["tier_source"] = t.tier_source
+    d["display_title"] = t.display_title
     d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
     logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
     d["latest_log_file"] = logs[-1].name if logs else None
@@ -219,6 +252,85 @@ def _task_dict(t, cfg, *, token_totals=None):
     d["total_tokens"] = int(summary["total_tokens"])
     d["non_cached_tokens"] = int(summary["non_cached_tokens"])
     d["token_summary"] = summary
+
+    is_active = t.status in ACTIVE_STATES
+    live = live_activity if (is_active and isinstance(live_activity, dict)) else None
+    hint = runtime_hint if isinstance(runtime_hint, dict) else {}
+
+    if live and live.get("stage"):
+        current_stage = live["stage"]
+        current_step_label = live.get("step_label") or current_stage
+    elif t.status == "AWAITING_GO":
+        current_stage = "plan"
+        current_step_label = "plan"
+    elif t.status == "NEEDS_USER" and t.paused_stage:
+        current_stage = canonical_stage(t.paused_stage)
+        current_step_label = current_stage
+    elif is_active:
+        current_stage = canonical_stage(t.status)
+        current_step_label = current_stage
+    elif hint.get("stage"):
+        current_stage = hint["stage"]
+        current_step_label = hint.get("step_label") or current_stage
+    else:
+        current_stage = None
+        current_step_label = None
+
+    if live and live.get("model"):
+        current_model = live.get("model")
+        current_cli = live.get("cli")
+        current_effort = live.get("effort")
+    elif hint.get("model"):
+        current_model = hint.get("model")
+        current_cli = hint.get("cli")
+        current_effort = hint.get("effort")
+    else:
+        current_model = None
+        current_cli = None
+        current_effort = None
+
+    if live and live.get("activity"):
+        current_activity = str(live["activity"])
+        last_activity_at = live.get("updated_at") or live.get("started_at") or t.updated_at
+    elif t.status == "AWAITING_GO":
+        current_activity = "方案已就绪，等待确认开工"
+        last_activity_at = hint.get("last_event_at") or t.updated_at
+    elif t.status == "NEEDS_USER":
+        current_activity = _first_line(t.last_question) or "等待人工指示"
+        last_activity_at = hint.get("last_event_at") or t.updated_at
+    elif t.status in {"FAILED", "CANCELLED"}:
+        current_activity = _first_line(t.error_message) or hint.get("last_event_summary") or None
+        last_activity_at = t.finished_at or hint.get("last_event_at") or t.updated_at
+    elif t.status == "DONE":
+        current_activity = hint.get("last_event_summary") or "已完成交付"
+        last_activity_at = t.finished_at or hint.get("last_event_at") or t.updated_at
+    else:
+        current_activity = hint.get("last_event_summary") or None
+        last_activity_at = hint.get("last_event_at") or t.updated_at
+
+    tu_dur = float(summary.get("duration_sec") or 0.0)
+    ev_dur = float(hint.get("event_duration_sec") or 0.0)
+    persisted_dur = round(tu_dur if tu_dur > 0 else ev_dur, 1)
+    if live and live.get("started_at"):
+        live_started_at = str(live["started_at"])
+        live_elapsed = float(live.get("elapsed_sec") or 0.0)
+        elapsed_sec: float | None = round(persisted_dur + live_elapsed, 1)
+    else:
+        live_started_at = None
+        elapsed_sec = persisted_dur if persisted_dur > 0 else None
+
+    d["current_stage"] = current_stage
+    d["current_step_label"] = current_step_label
+    d["current_model"] = current_model
+    d["current_cli"] = current_cli
+    d["current_effort"] = current_effort
+    d["current_activity"] = current_activity
+    d["last_activity_at"] = last_activity_at
+    d["base_elapsed_sec"] = persisted_dur
+    d["elapsed_sec"] = elapsed_sec
+    d["live_started_at"] = live_started_at
+    d["needs_intervention"] = t.status in {"AWAITING_GO", "NEEDS_USER"}
+    d["intervention_reason"] = _classify_intervention_reason(t)
     return d
 
 def _bot_dict(bot_id, v, has_binding=False):
@@ -228,33 +340,103 @@ def _workflow_dict(w):
     return {"id": w.id, "name": w.name, "description": w.description, "builtin": w.builtin, "steps": [{"id": s.id, "kind": s.kind, "bot_id": s.bot_id, "description": s.description, "max_loops": s.max_loops, "on_reject": s.on_reject} for s in w.steps]}
 
 
+_BOARD_TASK_KEYS = (
+    "id", "title", "display_title", "status", "paused_stage", "project_id",
+    "created_at", "updated_at", "finished_at", "request_text", "pr_number",
+    "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
+    "rework_count", "tier", "tier_reason", "tier_source",
+    "total_tokens", "non_cached_tokens", "token_summary",
+    "current_stage", "current_step_label", "current_model", "current_cli", "current_effort",
+    "current_activity", "last_activity_at", "base_elapsed_sec", "elapsed_sec", "live_started_at",
+    "needs_intervention", "intervention_reason",
+)
+
+
+def _strip_volatile_elapsed(items: list[dict]) -> list[dict]:
+    """Exclude continuously ticking `elapsed_sec` from version hash so ?since= remains stable."""
+    return [{k: v for k, v in item.items() if k != "elapsed_sec"} for item in items]
+
+
 def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     _ensure_token_backfill(orch, cfg)
     counts = orch.store.task_status_counts()
     active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
+    non_terminal_statuses = ("PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER")
+    terminal_statuses = ("DONE", "FAILED", "CANCELLED")
     projects = [{"id": p.id, "label": p.label} for p in orch.cfg.projects.values()]
+
     tasks = orch.store.list_tasks(limit, project_id=project_id)
-    tok_map = orch.store.get_tasks_token_totals([t.id for t in tasks]) if hasattr(orch.store, "get_tasks_token_totals") else {}
-    task_data = [_task_dict(t, cfg, token_totals=tok_map.get(t.id)) for t in tasks]
+    active_objs, _ = orch.store.query_tasks(
+        project_id=project_id,
+        statuses=list(non_terminal_statuses),
+        sort="updated_at",
+        order="desc",
+        limit=200,
+        offset=0,
+    )
+    recent_term_objs, terminal_total = orch.store.query_tasks(
+        project_id=project_id,
+        statuses=list(terminal_statuses),
+        sort="finished_at",
+        order="desc",
+        limit=5,
+        offset=0,
+    )
+
+    all_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for t in (*tasks, *active_objs, *recent_term_objs):
+        if t.id not in seen_ids:
+            seen_ids.add(t.id)
+            all_ids.append(t.id)
+
+    tok_map = orch.store.get_tasks_token_totals(all_ids) if hasattr(orch.store, "get_tasks_token_totals") else {}
+    hints_map = orch.store.get_tasks_latest_runtime_hints(all_ids) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
+    live_map = orch.registry.snapshot_activities() if hasattr(orch, "registry") and hasattr(orch.registry, "snapshot_activities") else {}
+
+    def _project(task_obj) -> dict:
+        full = _task_dict(
+            task_obj,
+            cfg,
+            token_totals=tok_map.get(task_obj.id),
+            runtime_hint=hints_map.get(task_obj.id),
+            live_activity=live_map.get(task_obj.id),
+        )
+        return {k: full.get(k) for k in _BOARD_TASK_KEYS}
+
+    cache: dict[str, dict] = {}
+    for t in (*tasks, *active_objs, *recent_term_objs):
+        if t.id not in cache:
+            cache[t.id] = _project(t)
+
+    task_summary = [cache[t.id] for t in tasks]
+    active_items = [cache[t.id] for t in active_objs]
+    recent_terminal = [cache[t.id] for t in recent_term_objs]
     active_tasks = sum(counts.get(s, 0) for s in active_statuses)
-    task_summary = [{k: d.get(k) for k in (
-        "id", "status", "project_id", "updated_at", "request_text", "pr_number",
-        "pr_url", "has_plan_md", "latest_log_file", "last_question", "error_message",
-        "rework_count", "tier", "tier_reason", "tier_source",
-        "total_tokens", "non_cached_tokens", "token_summary",
-    )} for d in task_data]
+    attention_tasks = counts.get("AWAITING_GO", 0) + counts.get("NEEDS_USER", 0)
+
     summary = {
         "counts": counts,
         "active_tasks": active_tasks,
+        "attention_tasks": attention_tasks,
+        "terminal_total": terminal_total,
         "project_count": len(projects),
         "schedule_count": orch.store.schedule_count(),
         "projects": projects,
         "tasks": task_summary,
+        "active_items": active_items,
+        "recent_terminal": recent_terminal,
         "event_id": orch.store.latest_event_id(),
         "project_id": project_id,
         "limit": limit,
     }
-    version = hashlib.sha256(json.dumps(summary, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()[:16]
+    hash_input = {
+        **summary,
+        "tasks": _strip_volatile_elapsed(task_summary),
+        "active_items": _strip_volatile_elapsed(active_items),
+        "recent_terminal": _strip_volatile_elapsed(recent_terminal),
+    }
+    version = hashlib.sha256(json.dumps(hash_input, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()[:16]
     if since and since == version:
         return {"unchanged": True, "version": version, "active_tasks": active_tasks}
     return {**summary, "version": version, "unchanged": False}
@@ -444,7 +626,7 @@ def _cleanup_terminal_worktrees(orch) -> list[str]:
             continue
         shutil.rmtree(path, ignore_errors=True)
         if not path.exists():
-            orch.store.update_task(task.id, worktree_path=None)
+            orch.store.update_task(task.id, worktree_path=None, touch_updated_at=False)
             cleaned.append(task.id)
     return cleaned
 
@@ -589,10 +771,49 @@ def make_handler(orch, scheduler):
                 terminal = ["DONE", "FAILED", "CANCELLED"]
                 if scope == "active": statuses = [x for x in (statuses or active) if x in active] or ["__NO_MATCH__"]
                 if scope == "terminal": statuses = [x for x in (statuses or terminal) if x in terminal] or ["__NO_MATCH__"]
+                raw_days = qs.get("days", [None])[0]
+                days_val = None
+                if raw_days is not None and str(raw_days).strip() != "":
+                    try:
+                        days_val = int(raw_days)
+                    except ValueError:
+                        return self._send(400, {"error": "invalid days"})
+                    if days_val <= 0:
+                        return self._send(400, {"error": "invalid days"})
+                date_from = qs.get("date_from", [None])[0] or None
+                date_to = qs.get("date_to", [None])[0] or None
+                sort_val = qs.get("sort", ["created_at"])[0] or "created_at"
+                order_val = qs.get("order", ["desc"])[0] or "desc"
                 _ensure_token_backfill(orch, cfg)
-                tasks, total = orch.store.query_tasks(project_id=qs.get("project_id", [None])[0], statuses=statuses, q=qs.get("q", [None])[0], limit=limit, offset=offset)
-                tok_map = orch.store.get_tasks_token_totals([t.id for t in tasks]) if hasattr(orch.store, "get_tasks_token_totals") else {}
-                payload = [_task_dict(t, cfg, token_totals=tok_map.get(t.id)) for t in tasks]
+                try:
+                    tasks, total = orch.store.query_tasks(
+                        project_id=qs.get("project_id", [None])[0],
+                        statuses=statuses,
+                        q=qs.get("q", [None])[0],
+                        days=days_val,
+                        date_from=date_from,
+                        date_to=date_to,
+                        sort=sort_val,
+                        order=order_val,
+                        limit=limit,
+                        offset=offset,
+                    )
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                t_ids = [t.id for t in tasks]
+                tok_map = orch.store.get_tasks_token_totals(t_ids) if hasattr(orch.store, "get_tasks_token_totals") else {}
+                hints_map = orch.store.get_tasks_latest_runtime_hints(t_ids) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
+                live_map = orch.registry.snapshot_activities() if hasattr(orch, "registry") and hasattr(orch.registry, "snapshot_activities") else {}
+                payload = [
+                    _task_dict(
+                        t,
+                        cfg,
+                        token_totals=tok_map.get(t.id),
+                        runtime_hint=hints_map.get(t.id),
+                        live_activity=live_map.get(t.id),
+                    )
+                    for t in tasks
+                ]
                 headers = {"X-Total-Count": str(total)}
                 if qs.get("paged", ["0"])[0] == "1":
                     return self._send(200, {"items": payload, "total": total, "limit": limit, "offset": offset}, headers=headers)
@@ -612,7 +833,9 @@ def make_handler(orch, scheduler):
                 events = orch.store.list_events(t.id)
                 latest_event_id = int(events[-1]["id"]) if events else 0
                 token_usage = orch.store.get_task_token_usage(t.id) if hasattr(orch.store, "get_task_token_usage") else {"totals": dict(_EMPTY_TOKEN_SUMMARY), "by_stage": [], "steps": [], "has_estimated": False}
-                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals")),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
+                hints = orch.store.get_tasks_latest_runtime_hints([t.id]) if hasattr(orch.store, "get_tasks_latest_runtime_hints") else {}
+                live_act = orch.registry.get_activity(t.id) if hasattr(orch, "registry") and hasattr(orch.registry, "get_activity") else None
+                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals"),runtime_hint=hints.get(t.id),live_activity=live_act),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
             m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):

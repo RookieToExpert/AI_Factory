@@ -28,7 +28,7 @@ from devflow.pipeline import (
     match_sensitive_paths,
 )
 from devflow.project_admin import save_project
-from devflow.prompts import PLAN_REVIEW_SCHEMA, TRIAGE_SCHEMA, build_audit_prompt
+from devflow.prompts import PLAN_REVIEW_SCHEMA, TRIAGE_SCHEMA, build_audit_prompt, build_triage_prompt
 from devflow.runners import ProcessRegistry, RunResult
 from devflow.scheduler import ScheduleRunner
 from devflow.store import TaskStore
@@ -855,3 +855,129 @@ def test_export_includes_tier_and_config_example_loads_triage(tmp_path: Path):
     diff_only_prompt = build_audit_prompt(proj, _ok_plan(), _ok_dev(), "diff --git a/x b/x\n+1", "ok", 1, audit_mode="diff_only")
     assert "diff_only" not in full_prompt
     assert "diff_only" in diff_only_prompt
+
+
+def test_triage_schema_naming_and_three_layer_title_fallback(tmp_path: Path):
+    assert "title" in TRIAGE_SCHEMA["properties"]
+    assert "title" in TRIAGE_SCHEMA["required"]
+    assert TRIAGE_SCHEMA["properties"]["title"] == {"type": "string"}
+
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    prompt = build_triage_prompt(cfg, "rayctl: 优化节点列表筛选", cfg.projects["rayctl"])
+    assert "title" in prompt and "中文" in prompt
+
+    store = TaskStore(cfg.db_path)
+
+    # 1. Triage returns `title` -> persisted immediately and included in triaged event
+    runner1 = _RecordingRunner([
+        {"tier": "S", "title": "优化节点列表筛选逻辑", "reason": "局部交互优化", "risk_flags": []},
+        {**_ok_plan(), "title": "Plan Detailed Title"},
+    ])
+    orch1 = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner1, registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch1.handle_incoming(_msg("m-name-1", "rayctl: 优化节点列表筛选"))
+    t1 = store.find_by_thread_or_root(thread_id=None, root_id="m-name-1", parent_id=None)
+    assert t1 is not None
+    assert t1.title == "优化节点列表筛选逻辑"
+    assert t1.display_title == "优化节点列表筛选逻辑"
+    triaged_ev = next(e for e in store.list_events(t1.id) if e["kind"] == "triaged")
+    assert json.loads(triaged_ev["payload_json"])["title"] == "优化节点列表筛选逻辑"
+
+    # 2. Triage skipped (#fast) -> plan.title fills tasks.title
+    runner2 = _RecordingRunner([
+        {**_ok_plan(), "title": "修复配置文件解析异常"},
+    ])
+    orch2 = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner2, registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch2.handle_incoming(_msg("m-name-2", "#fast rayctl: 修复配置文件解析异常"))
+    t2 = store.find_by_thread_or_root(thread_id=None, root_id="m-name-2", parent_id=None)
+    assert t2 is not None
+    assert t2.title == "修复配置文件解析异常"
+    assert t2.display_title == "修复配置文件解析异常"
+
+    # 3. Before plan exists and without triage title -> display_title cleans tags/images/project prefix
+    t3 = store.create_task(
+        chat_id="c",
+        root_message_id="m-name-3",
+        thread_id=None,
+        project_id="rayctl",
+        request_text="#fast rayctl: [图片: /tmp/a.png] 清理超时重连日志。补充细节说明",
+        preset="fast",
+    )
+    assert t3.title is None
+    assert t3.display_title == "清理超时重连日志"
+
+
+def test_legacy_db_idempotent_migration_backfills_title_and_finished_at(tmp_path: Path):
+    db_path = tmp_path / "legacy_naming.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            root_message_id TEXT NOT NULL UNIQUE,
+            thread_id TEXT,
+            project_id TEXT,
+            request_text TEXT NOT NULL,
+            preset TEXT,
+            status TEXT NOT NULL,
+            paused_stage TEXT,
+            branch_name TEXT,
+            worktree_path TEXT,
+            base_sha TEXT,
+            head_sha TEXT,
+            pr_number INTEGER,
+            pr_url TEXT,
+            rework_count INTEGER NOT NULL DEFAULT 0,
+            last_diff_hash TEXT,
+            plan_json TEXT,
+            last_review_json TEXT,
+            last_question TEXT,
+            user_notes_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO tasks (
+            id, chat_id, root_message_id, project_id, request_text, status, plan_json, created_at, updated_at
+        ) VALUES (
+            'DF-0102-001', 'c', 'm-done', 'rayctl', 'raw req', 'DONE',
+            '{"title": "旧库方案标题"}',
+            '2026-01-02T01:00:00Z', '2026-01-02T02:30:00Z'
+        );
+        INSERT INTO tasks (
+            id, chat_id, root_message_id, project_id, request_text, status, plan_json, created_at, updated_at
+        ) VALUES (
+            'DF-0102-002', 'c', 'm-active', 'rayctl', 'active req', 'DEVELOPING',
+            NULL,
+            '2026-01-02T03:00:00Z', '2026-01-02T03:10:00Z'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = TaskStore(db_path)
+    store_again = TaskStore(db_path)  # idempotent second migration
+
+    t_done = store_again.get_task("DF-0102-001")
+    t_active = store_again.get_task("DF-0102-002")
+    assert t_done is not None and t_active is not None
+    assert t_done.title == "旧库方案标题"
+    assert t_done.display_title == "旧库方案标题"
+    assert t_done.finished_at == "2026-01-02T02:30:00Z"
+    assert t_active.title is None
+    assert t_active.finished_at is None
+
+    # Updating non-status field with touch_updated_at=False preserves finished_at & updated_at
+    store_again.update_task("DF-0102-001", worktree_path=None, touch_updated_at=False)
+    t_after_clean = store_again.get_task("DF-0102-001")
+    assert t_after_clean is not None
+    assert t_after_clean.finished_at == "2026-01-02T02:30:00Z"
+    assert t_after_clean.updated_at == "2026-01-02T02:30:00Z"
+
+    # Reopening terminal task clears finished_at
+    reopened = store_again.update_task("DF-0102-001", status="PLANNING")
+    assert reopened.finished_at is None
+    assert store.get_task("DF-0102-001").status == "PLANNING"
