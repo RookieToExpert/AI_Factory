@@ -724,7 +724,7 @@ def schedule_idle_reload(
         "while True:\n"
         "    try:\n"
         "        con = sqlite3.connect(cfg.db_path, timeout=10.0)\n"
-        "        cnt = con.execute(\"SELECT COUNT(*) FROM tasks WHERE status IN ('PLANNING','DEVELOPING','AUDITING','RELEASING')\").fetchone()[0]\n"
+        "        cnt = con.execute(\"SELECT COUNT(*) FROM tasks WHERE status IN ('QUEUED','PLANNING','DEVELOPING','AUDITING','RELEASING')\").fetchone()[0]\n"
         "        con.close()\n"
         "        if cnt == 0:\n"
         "            became_idle = True\n"

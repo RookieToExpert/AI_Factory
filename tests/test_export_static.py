@@ -773,3 +773,77 @@ def test_publish_pages_script_syntax_and_guards(tmp_path: Path):
     assert empty_snap is not None
     assert empty_snap["tasks"] == []
     assert empty_snap["projects"] == []
+
+
+def test_export_static_and_readonly_ui_support_queued_status(tmp_path: Path):
+    _, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    t_q = store.create_issue_task(
+        chat_id="oc_1",
+        root_message_id="gh-demo-app-9",
+        thread_id="gh-demo-app-9",
+        project_id="demo-app",
+        request_text="[GitHub Issue #9] Queued feature",
+        preset=None,
+        issue_number=9,
+        issue_url="https://github.com/example-org/demo-app/issues/9",
+        title="Queued feature",
+        initial_status="QUEUED",
+    )
+    assert t_q is not None
+
+    out_dir = tmp_path / "pages-queued"
+    res = export_static_snapshot(cfg=cfg, out_dir=out_dir, limit=50)
+    assert res.exit_code == EXIT_CHANGED
+    snap = parse_snapshot_js((out_dir / "data.js").read_text(encoding="utf-8"))
+    assert snap is not None
+    assert snap["counts"] == {"QUEUED": 1}
+    assert len(snap["tasks"]) == 1
+    assert snap["tasks"][0]["status"] == "QUEUED"
+    assert set(snap["tasks"][0].keys()) == {
+        "id",
+        "project_id",
+        "status",
+        "request_text",
+        "preset",
+        "tier",
+        "tier_reason",
+        "tier_source",
+        "created_at",
+        "updated_at",
+        "pr_number",
+        "pr_url",
+        "rework_count",
+        "dev_round",
+        "last_question",
+        "error_message",
+        "plan_md",
+        "plan",
+        "events",
+    }
+
+    node_check = r"""
+const assert = require("node:assert/strict");
+const ro = require(process.argv[1]);
+const qTask = {
+  id: "DF-Q-1",
+  project_id: "demo-app",
+  status: "QUEUED",
+  request_text: "[GitHub Issue #9] Queued feature",
+  plan_md: "",
+  plan: null,
+  events: [],
+  created_at: "2026-12-16T01:00:00Z",
+  updated_at: "2026-12-16T01:00:00Z",
+};
+const groups = ro.groupTasks([qTask]);
+assert.equal(groups.active.length, 1);
+assert.equal(groups.active[0].id, "DF-Q-1");
+const cardHtml = ro.renderTaskCard(qTask, { "demo-app": "Demo App" });
+assert.ok(cardHtml.includes("排队中"));
+assert.ok(cardHtml.includes("排队等待规划并发槽位"));
+const detailHtml = ro.renderTaskDetail(qTask, { "demo-app": "Demo App" });
+assert.ok(detailHtml.includes("排队中"));
+assert.ok(detailHtml.includes("任务正在排队等待规划并发槽位"));
+"""
+    subprocess.run(["node", "-e", node_check, str(READONLY_STATIC / "readonly.js")], check=True)

@@ -1016,3 +1016,99 @@ renderDrawerActions({
 assert.ok(!box.innerHTML.includes('id="act-resync-issue"'));
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_queued_status_rendering_and_drawer_actions_in_node():
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    assert ".agent-card[data-status=QUEUED]:before{background:var(--idle)}" in css
+
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+eval(source.slice(source.indexOf("const STATUS_META"), source.indexOf("function parseHash")));
+eval(source.slice(source.indexOf("function esc("), source.indexOf("let toastTimer")));
+eval(source.slice(source.indexOf("function boardStatsHtml("), source.indexOf("function bindTaskCards")));
+
+// 1. Overview stats show queued count only when queued_tasks > 0
+const statsNoQueue = boardStatsHtml({
+  counts: { PLANNING: 1, DEVELOPING: 0, AUDITING: 0, RELEASING: 0, QUEUED: 0 },
+  active_tasks: 1,
+  queued_tasks: 0,
+  attention_tasks: 0,
+  project_count: 1,
+  schedule_count: 0,
+});
+assert.ok(!statsNoQueue.includes("排队 "));
+const statsWithQueue = boardStatsHtml({
+  counts: { PLANNING: 2, DEVELOPING: 0, AUDITING: 0, RELEASING: 0, QUEUED: 3 },
+  active_tasks: 2,
+  queued_tasks: 3,
+  attention_tasks: 0,
+  project_count: 1,
+  schedule_count: 0,
+});
+assert.ok(statsWithQueue.includes("排队 3 · 规划 2"));
+
+// 2. Workbench keeps 3 sections and renders RUNNING before FIFO QUEUED inside #section-running
+const html = boardTasksHtml(
+  [
+    {
+      id: "DF-1216-202",
+      display_title: "Queued second",
+      status: "QUEUED",
+      project_id: "ai_factory",
+      current_stage: "queued",
+      current_activity: "排队等待规划并发槽位",
+      created_at: "2026-12-16T01:02:00Z",
+      updated_at: "2026-12-16T01:02:00Z",
+    },
+    {
+      id: "DF-1216-200",
+      display_title: "Running planner",
+      status: "PLANNING",
+      project_id: "ai_factory",
+      current_stage: "plan",
+      current_model: "model-x",
+      current_activity: "同步代码镜像",
+      created_at: "2026-12-16T01:00:00Z",
+      updated_at: "2026-12-16T01:00:00Z",
+    },
+    {
+      id: "DF-1216-201",
+      display_title: "Queued first",
+      status: "QUEUED",
+      project_id: "ai_factory",
+      current_stage: "queued",
+      current_activity: "排队等待规划并发槽位",
+      created_at: "2026-12-16T01:01:00Z",
+      updated_at: "2026-12-16T01:01:00Z",
+    },
+  ],
+  [],
+  0
+);
+assert.ok(html.includes('id="section-attention"'));
+assert.ok(html.includes('id="section-running"'));
+assert.ok(html.includes('id="section-recent"'));
+assert.ok(html.includes('data-status="QUEUED"'));
+assert.ok(html.includes("排队中"));
+assert.ok(html.includes("排队待规划"));
+assert.ok(html.includes("等待槽位"));
+assert.ok(html.indexOf("DF-1216-200") < html.indexOf("DF-1216-201"));
+assert.ok(html.indexOf("DF-1216-201") < html.indexOf("DF-1216-202"));
+
+// 3. Drawer actions for QUEUED expose cancel button
+const box = { innerHTML: "" };
+const cancelBtn = {};
+const $ = (sel) => (sel === "#drawer-actions" ? box : (sel === "#act-cancel" ? cancelBtn : null));
+const withBusy = (_btn, fn) => fn();
+const confirmDialog = async () => true;
+const sendTaskAction = () => {};
+eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexOf("async function resyncTaskIssue(")));
+renderDrawerActions({ id: "DF-1216-201", status: "QUEUED" });
+assert.ok(box.innerHTML.includes('id="act-cancel"'));
+assert.ok(box.innerHTML.includes("取消排队"));
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)

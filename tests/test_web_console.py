@@ -910,3 +910,100 @@ def test_web_github_issues_resync_api_and_flags(tmp_path: Path):
     finally:
         syncer.stop()
         handle.stop()
+
+
+def test_queued_task_visibility_across_board_overview_tasks_and_detail(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    t_run = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-301",
+        thread_id="gh-rayctl-301",
+        project_id="rayctl",
+        request_text="Running plan task",
+        preset=None,
+        issue_number=301,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/301",
+        title="Running plan",
+        initial_status="PLANNING",
+    )
+    t_q1 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-302",
+        thread_id="gh-rayctl-302",
+        project_id="rayctl",
+        request_text="Queued task 1",
+        preset=None,
+        issue_number=302,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/302",
+        title="Queued 1",
+        initial_status="QUEUED",
+    )
+    t_q2 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-303",
+        thread_id="gh-rayctl-303",
+        project_id="rayctl",
+        request_text="Queued task 2",
+        preset=None,
+        issue_number=303,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/303",
+        title="Queued 2",
+        initial_status="QUEUED",
+    )
+    assert t_run and t_q1 and t_q2
+
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        # /api/board
+        code, board, _ = _http_json(f"{base}/api/board")
+        assert code == 200
+        assert board["active_tasks"] == 1
+        assert board["queued_tasks"] == 2
+        assert board["counts"]["QUEUED"] == 2
+        active_by_id = {item["id"]: item for item in board["active_items"]}
+        assert t_run.id in active_by_id
+        assert t_q1.id in active_by_id and t_q2.id in active_by_id
+        q1_item = active_by_id[t_q1.id]
+        assert q1_item["status"] == "QUEUED"
+        assert q1_item["current_stage"] == "queued"
+        assert q1_item["current_step_label"] == "queued"
+        assert q1_item["current_activity"] == "排队等待规划并发槽位"
+        assert q1_item["live_started_at"] is None
+
+        # /api/overview
+        code, ov, _ = _http_json(f"{base}/api/overview")
+        assert code == 200
+        assert ov["active_tasks"] == 1
+        assert ov["queued_tasks"] == 2
+        assert ov["counts"]["QUEUED"] == 2
+
+        # /api/tasks?scope=active and /api/tasks?status=QUEUED
+        code, active_list, _ = _http_json(f"{base}/api/tasks?scope=active")
+        assert code == 200
+        assert {item["id"] for item in active_list} == {t_run.id, t_q1.id, t_q2.id}
+
+        code, queued_list, _ = _http_json(f"{base}/api/tasks?status=QUEUED")
+        assert code == 200
+        assert {item["id"] for item in queued_list} == {t_q1.id, t_q2.id}
+
+        # /api/tasks/<id>
+        code, detail, _ = _http_json(f"{base}/api/tasks/{t_q1.id}")
+        assert code == 200
+        assert detail["status"] == "QUEUED"
+        assert detail["current_stage"] == "queued"
+        assert detail["current_activity"] == "排队等待规划并发槽位"
+        assert detail["live_started_at"] is None
+
+        # Cancel queued task via action endpoint
+        code, act, _ = _http_json(
+            f"{base}/api/tasks/{t_q1.id}/action",
+            method="POST",
+            body={"action": "cancel"},
+        )
+        assert code == 202 and act["ok"] is True
+        assert store.get_task(t_q1.id).status == "CANCELLED"
+    finally:
+        handle.stop()

@@ -6,6 +6,7 @@
   const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 
   const STATUS_META = {
+    QUEUED: ["排队中", "idle"],
     PLANNING: ["规划中", "run"],
     DEVELOPING: ["开发中", "run"],
     AUDITING: ["审计中", "run"],
@@ -17,7 +18,7 @@
     CANCELLED: ["已取消", "idle"],
   };
 
-  const ACTIVE_STATUSES = new Set(["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"]);
+  const ACTIVE_STATUSES = new Set(["QUEUED", "PLANNING", "DEVELOPING", "AUDITING", "RELEASING"]);
   const TERMINAL_STATUSES = new Set(["DONE", "FAILED", "CANCELLED"]);
 
   const TIER_SOURCE_LABELS = {
@@ -360,7 +361,7 @@
           "</div>" +
           statusBadge(status) +
         "</div>" +
-        (title ? '<div class="ro-card-title">' + esc(title) + "</div>" : "") +
+        (title ? '<div class="ro-card-title">' + esc(title) + "</div>" : (status === "QUEUED" ? '<div class="ro-card-title">排队等待规划并发槽位</div>' : "")) +
         (req ? '<p class="ro-card-req">' + esc(req) + "</p>" : "") +
         (showQuestion
           ? '<div class="ro-question-box">' +
@@ -463,6 +464,8 @@
       planBodyHtml =
         (task.plan.title ? "<h4>" + esc(task.plan.title) + "</h4>" : "") +
         (task.plan.summary ? "<p>" + esc(task.plan.summary) + "</p>" : "");
+    } else if (String(task.status || "").toUpperCase() === "QUEUED") {
+      planBodyHtml = '<div class="ro-empty">任务正在排队等待规划并发槽位，获取槽位后将自动开始规划</div>';
     } else {
       planBodyHtml = '<div class="ro-empty">暂无方案文档</div>';
     }

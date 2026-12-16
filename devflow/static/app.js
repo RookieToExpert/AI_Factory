@@ -33,6 +33,7 @@ const state = {
   boardSeq: 0,
   boardScopeKey: "",
   activeTaskCount: 0,
+  queuedTaskCount: 0,
   drawerRequest: 0,
   drawerRenderRequest: 0,
   drawerPendingPolls: new Set(),
@@ -65,6 +66,7 @@ const ICONS = {
 };
 function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`; }
 const STATUS_META = {
+  QUEUED: ["排队中", "idle"],
   PLANNING: ["规划中", "run"], DEVELOPING: ["开发中", "run"], AUDITING: ["审计中", "run"], RELEASING: ["发布中", "run"],
   AWAITING_GO: ["等待批准", "signal"], AWAITING_RELEASE: ["待发布", "signal"], NEEDS_USER: ["需要介入", "signal"],
   DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], RELEASE_FAILED: ["发布失败", "danger"], CANCELLED: ["已取消", "idle"],
@@ -115,6 +117,7 @@ const TAB_TITLES = {
 };
 
 const STATUS_BADGE = {
+  QUEUED: "badge-idle",
   PLANNING: "badge-accent",
   AWAITING_GO: "badge-warn",
   AWAITING_RELEASE: "badge-warn",
@@ -286,6 +289,7 @@ function taskDisplayTitle(t) {
 }
 
 const STAGE_LABELS = {
+  queued: "排队待规划",
   triage: "需求分诊",
   plan: "方案规划",
   plan_review: "方案复核",
@@ -543,7 +547,7 @@ function scheduleBoardPoll() {
   if (state.tab !== "tasks" || document.visibilityState !== "visible" || !state.auth.authenticated) return;
   const drawerTask = (state.lastBoard?.tasks || []).find((task) => task.id === state.drawerTaskId);
   const drawerOpen = state.drawerTaskId && !document.querySelector('#drawer.hidden') && (!drawerTask || !["DONE", "FAILED", "CANCELLED"].includes(drawerTask.status));
-  const active = state.activeTaskCount > 0 || drawerOpen;
+  const active = state.activeTaskCount > 0 || state.queuedTaskCount > 0 || drawerOpen;
   state.boardTimer = setTimeout(() => refreshTasksBoard(true), active ? 2000 : 5000);
 }
 
@@ -670,6 +674,8 @@ async function renderTasks(container) {
 function boardStatsHtml(data) {
   const counts = data.counts || {};
   const activeCount = Number(data.active_tasks || 0);
+  const queuedCount = Number(data.queued_tasks ?? counts.QUEUED ?? 0);
+  const queuedPrefix = queuedCount > 0 ? `排队 ${queuedCount} · ` : "";
   const awaitingGo = Number(counts.AWAITING_GO || 0);
   const needsUser = Number(counts.NEEDS_USER || 0);
   const attention = Number(data.attention_tasks ?? (awaitingGo + needsUser));
@@ -680,7 +686,7 @@ function boardStatsHtml(data) {
     <div class="ov-card" data-tone="${activeCount > 0 ? "run" : "idle"}">
       <div class="ov-card-head"><span class="stat-label">运行中任务</span><span class="wb-dot" data-tone="${activeCount > 0 ? "run" : "idle"}"></span></div>
       <div class="ov-value">${activeCount}</div>
-      <div class="ov-sub">规划 ${counts.PLANNING || 0} · 开发 ${counts.DEVELOPING || 0} · 审计 ${counts.AUDITING || 0} · 发布 ${counts.RELEASING || 0}</div>
+      <div class="ov-sub">${queuedPrefix}规划 ${counts.PLANNING || 0} · 开发 ${counts.DEVELOPING || 0} · 审计 ${counts.AUDITING || 0} · 发布 ${counts.RELEASING || 0}</div>
     </div>
     <div class="ov-card" data-tone="${attention > 0 ? "signal" : "idle"}">
       <div class="ov-card-head"><span class="stat-label">待人工处理</span><span class="wb-dot" data-tone="${attention > 0 ? "signal" : "idle"}"></span></div>
@@ -752,7 +758,11 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
 
   const items = Array.isArray(activeItems) ? activeItems : [];
   const attentionItems = items.filter((t) => t.status === "AWAITING_GO" || t.status === "AWAITING_RELEASE" || t.status === "NEEDS_USER");
-  const runningItems = items.filter((t) => ["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(t.status));
+  const runningActive = items.filter((t) => ["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(t.status));
+  const queuedItems = items
+    .filter((t) => t.status === "QUEUED")
+    .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")) || String(a.id || "").localeCompare(String(b.id || "")));
+  const runningItems = [...runningActive, ...queuedItems];
   const recentItems = (Array.isArray(recentTerminal) ? recentTerminal : []).slice(0, 5);
   const totalTerm = Math.max(recentItems.length, Number(terminalTotal || 0));
 
@@ -772,9 +782,9 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
     const title = titleOf(t);
     const stageText = stgLabel(t.current_stage);
     const stepHint = t.current_step_label && t.current_step_label !== t.current_stage ? `步骤：${t.current_step_label}` : "";
-    const modelText = t.current_model || "待分配";
+    const modelText = t.current_model || (t.status === "QUEUED" ? "等待槽位" : "待分配");
     const modelHint = [t.current_cli, t.current_model, t.current_effort].filter(Boolean).join(" / ");
-    const activityText = t.current_activity || (isAttention ? (t.last_question || "等待人工处理") : "等待执行更新");
+    const activityText = t.current_activity || (t.status === "QUEUED" ? "排队等待规划并发槽位" : (isAttention ? (t.last_question || "等待人工处理") : "等待执行更新"));
     const actTime = t.last_activity_at || t.updated_at;
     const elapsedText = fmtDur(t.elapsed_sec);
     const tokTotal = Number(t.total_tokens || 0);
@@ -966,6 +976,7 @@ async function applyBoardSnapshot(data) {
   if (!stats || !body) return;
   state.lastBoard = data;
   state.activeTaskCount = data.active_tasks || 0;
+  state.queuedTaskCount = Number(data.queued_tasks ?? data.counts?.QUEUED ?? 0);
   state.boardVersion = data.version || state.boardVersion;
   state.projects = data.projects || state.projects;
   const fallbackTasks = Array.isArray(data.tasks) ? data.tasks : [];
@@ -1421,7 +1432,7 @@ async function refreshDrawer({ silent = false } = {}) {
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
   const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
   // A poll can supersede the initial detail request before the log terminal or its stream is ready.
-  if (state.drawerSub === "logs" && (!$("#log-terminal") || !state.sse)) silent = false;
+  if (state.drawerSub === "logs" && task.status !== "QUEUED" && (!$("#log-terminal") || !state.sse)) silent = false;
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
@@ -1588,6 +1599,14 @@ function renderDrawerActions(task) {
       const txt = $("#act-text").value.trim();
       if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
     };
+  } else if (task.status === "QUEUED") {
+    box.innerHTML = `
+      <div class="toolbar-group">
+        <span class="badge" data-tone="idle">排队中：等待规划并发槽位</span>
+        <button id="act-cancel" class="btn btn-danger">取消排队 (cancel)</button>
+      </div>
+    `;
+    $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个排队中的任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
   } else if (["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(task.status)) {
     box.innerHTML = `
       <div class="toolbar-group">
@@ -1667,6 +1686,7 @@ async function renderDrawerBody(task) {
     return (r * 100).toFixed(1) + "%";
   };
   const stageMapLocal = {
+    queued: "排队待规划",
     triage: "需求分诊",
     plan: "方案规划",
     plan_review: "方案复核",
@@ -1757,7 +1777,10 @@ async function renderDrawerBody(task) {
     </div>`;
   };
   if (state.drawerSub === "plan") {
-    const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : "尚未生成方案。");
+    const defaultPlanText = task.status === "QUEUED"
+      ? "任务正在排队等待规划并发槽位，获取槽位后将自动开始分诊与方案规划。"
+      : "尚未生成方案。";
+    const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : defaultPlanText);
     const stageStrip = renderStageBarHtml(task.token_usage, true);
     const releaseCard = renderReleaseSectionHtml(task);
     body.innerHTML = `
@@ -1850,7 +1873,7 @@ async function renderDrawerBody(task) {
             <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-scroll" style="width:auto" ${state.autoScroll ? "checked" : ""}>自动滚动</label>
           </div>
         </div>
-        <div id="log-terminal" class="terminal">连接实时日志流中…</div>
+        <div id="log-terminal" class="terminal">${task.status === "QUEUED" && !files.length ? "任务正在排队等待规划并发槽位，获取槽位开始规划后将自动输出实时日志。" : "连接实时日志流中…"}</div>
       </div>
     `;
     $("#log-file-sel").onchange = (e) => {
@@ -1864,7 +1887,9 @@ async function renderDrawerBody(task) {
     $("#chk-scroll").onchange = (e) => {
       state.autoScroll = e.target.checked;
     };
-    connectLogSSE(task.id);
+    if (task.status !== "QUEUED" || files.length) {
+      connectLogSSE(task.id);
+    }
   } else if (state.drawerSub === "diff") {
     body.innerHTML = `<div class="muted">读取 Worktree Diff 中…</div>`;
     try {

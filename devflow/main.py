@@ -161,7 +161,8 @@ def cmd_web(args: argparse.Namespace) -> int:
         from dataclasses import replace
         cfg = replace(cfg, web=replace(cfg.web, host=args.host or cfg.web.host, port=args.port or cfg.web.port))
     _setup_logging(cfg.logs_dir)
-    orch = Orchestrator(cfg, TaskStore(cfg.db_path), Notifier(cfg.feishu, enabled=False))
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False))
     scheduler = ScheduleRunner(orch).start()
     issue_syncer = IssueSyncRunner(orch).start()
     handle = start_web_server(orch, scheduler, issue_syncer=issue_syncer)
