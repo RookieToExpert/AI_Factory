@@ -807,6 +807,7 @@ class Orchestrator:
                         top_level_entries=top_entries,
                         bot_name=triage_role.display_name,
                         custom_system_prompt=triage_role.system_prompt,
+                        keyword_hints=hits,
                     )
                     try:
                         triage_res = self.runner.run_structured(
@@ -845,7 +846,16 @@ class Orchestrator:
                 base_reason = _DEFAULT_TIER_REASON
                 base_source = "default"
 
-            # 4. Final tier = max(model/default, rule floor)
+            # 4. Keyword floor applies only when there is no model verdict (triage off/failed).
+            #    With a model verdict the hits were passed to the model as hints: plain
+            #    substring hits ("tokens 消耗", "删除按钮") are too noisy to force L, and
+            #    post-dev escalation on sensitive paths still catches real risky changes.
+            if base_source == "model":
+                rule_floor = None
+                if hits:
+                    risk_hint = f"关键词提示：{', '.join(hits[:5])}"
+                    if risk_hint not in risk_flags:
+                        risk_flags.append(risk_hint)
             if rule_floor and _TIER_RANK[rule_floor] > _TIER_RANK[base_tier]:
                 final_tier = rule_floor
                 final_reason = f"{rule_reason}（原判定 {base_tier}）" if base_source == "model" else rule_reason

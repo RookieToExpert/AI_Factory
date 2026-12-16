@@ -86,20 +86,19 @@ def test_triage_notifications_cover_all_sources_and_model_meta(tmp_path: Path):
     preset_post = next(p for p in n_preset.posts if p["dedup_key"] == f"triage-{t_preset.id}")
     assert preset_post["text"] == "🔍 需求分诊：S（预设指定）· 手动指定 #fast"
 
-    # 4. Keyword rule overrides model -> 关键词规则
+    # 4. Keyword hit with a model verdict -> model wins (keywords are only a hint)
     n_rule = FakeNotifier(cfg.feishu)
     r_rule = _RecordingRunner([
-        {"tier": "S", "reason": "小改", "risk_flags": []},
+        {"tier": "S", "reason": "只是展示用量", "risk_flags": []},
         _ok_plan(),
-        {"status": "approve", "summary": "ok", "issues": []},
     ])
     orch_rule = Orchestrator(cfg, store, n_rule, runner=r_rule, registry=ProcessRegistry())
     with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
-        orch_rule.handle_incoming(_msg("vis-rule", "rayctl 修改 token 鉴权"))
+        orch_rule.handle_incoming(_msg("vis-rule", "rayctl 显示 tokens 消耗"))
     t_rule = store.find_by_thread_or_root(thread_id=None, root_id="vis-rule", parent_id=None)
-    assert t_rule is not None and t_rule.tier_source == "rule"
+    assert t_rule is not None and t_rule.tier_source == "model"
     rule_post = next(p for p in n_rule.posts if p["dedup_key"] == f"triage-{t_rule.id}")
-    assert "🔍 需求分诊：L（关键词规则）· " in rule_post["text"]
+    assert rule_post["text"].startswith("🔍 需求分诊：S（模型分诊）· 只是展示用量")
 
 
 def test_triage_disabled_shows_default_label_and_fixed_reason(tmp_path: Path):

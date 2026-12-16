@@ -240,7 +240,7 @@ def test_manual_tier_tags_and_presets_override_keywords(tmp_path: Path):
     assert [c["stage"] for c in runner_heavy.calls] == ["plan", "plan-review"]
 
 
-def test_keyword_rule_raises_to_L_even_when_model_says_S(tmp_path: Path):
+def test_keyword_hits_are_hints_model_verdict_wins(tmp_path: Path):
     cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
     mirror = tmp_path / "repos/rayctl"
     mirror.mkdir(parents=True)
@@ -256,12 +256,14 @@ def test_keyword_rule_raises_to_L_even_when_model_says_S(tmp_path: Path):
     orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner, registry=ProcessRegistry())
 
     with patch("devflow.pipeline.ensure_clean_mirror", return_value=mirror):
-        orch.handle_incoming(_msg("m-kw", "rayctl 修复登录 Token 鉴权校验"))
+        orch.handle_incoming(_msg("m-kw", "rayctl 状态页显示 tokens 消耗"))
 
     task = store.find_by_thread_or_root(thread_id=None, root_id="m-kw", parent_id=None)
     assert task is not None
-    assert task.tier == "L"
-    assert [c["stage"] for c in runner.calls] == ["triage", "plan", "plan-review"]
+    # Keyword "token" no longer forces L when the triage model gave a verdict.
+    assert task.tier == "S"
+    assert task.tier_source == "model"
+    assert [c["stage"] for c in runner.calls] == ["triage", "plan"]
     triage_call = runner.calls[0]
     assert triage_call["role"] == "triage"
     assert triage_call["read_only"] is True
@@ -269,7 +271,32 @@ def test_keyword_rule_raises_to_L_even_when_model_says_S(tmp_path: Path):
     assert triage_call["schema"] is TRIAGE_SCHEMA
     assert "cmd/" in triage_call["prompt"]
     assert "go.mod" in triage_call["prompt"]
-    assert any(e["kind"] == "triaged" for e in store.list_events(task.id))
+    assert "关键词提示" in triage_call["prompt"]
+    assert "tokens" in triage_call["prompt"]
+    triaged = [e for e in store.list_events(task.id) if e["kind"] == "triaged"]
+    assert triaged
+    assert "关键词提示：token" in str(triaged[-1].get("payload_json"))
+
+
+def test_keyword_hint_absent_when_no_hits(tmp_path: Path):
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    store = TaskStore(cfg.db_path)
+    runner = _RecordingRunner([{"tier": "M", "reason": "常规", "risk_flags": []}, _ok_plan()])
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner, registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("m-nokw", "rayctl add status flag"))
+    assert "关键词提示" not in runner.calls[0]["prompt"]
+
+
+def test_keyword_floor_still_applies_when_triage_fails(tmp_path: Path):
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    store = TaskStore(cfg.db_path)
+    runner = _RecordingRunner([RuntimeError("triage boom"), _ok_plan(), {"status": "approve", "summary": "ok", "issues": []}])
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner, registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("m-kw-fail", "rayctl 迁移数据库 schema"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="m-kw-fail", parent_id=None)
+    assert task is not None and task.tier == "L" and task.tier_source == "rule"
 
 
 def test_triage_disabled_uses_rules_and_default_M(tmp_path: Path):
