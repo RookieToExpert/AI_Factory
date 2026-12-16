@@ -110,6 +110,7 @@ a{color:var(--signal)}
 .agent-card:before{content:'';position:absolute;left:-1px;top:-1px;bottom:-1px;width:3px;border-radius:var(--r-panel) 0 0 var(--r-panel);background:var(--run)}
 .agent-card.is-attention{border-color:color-mix(in srgb,var(--signal) 42%,var(--line))}
 .agent-card.is-attention:before{background:var(--signal)}
+.agent-card[data-status=QUEUED]:before{background:var(--idle)}
 .agent-card:hover{border-color:var(--line-strong);background:color-mix(in srgb,var(--surface-2) 45%,var(--surface-1))}
 .agent-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
 .agent-title-wrap{min-width:0;flex:1}

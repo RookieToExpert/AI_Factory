@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable
 import uuid
 
-from .config import AppConfig, ProjectConfig
+from .config import AppConfig, DEFAULT_ISSUE_PLAN_CONCURRENCY, ProjectConfig
 from .runners import build_subprocess_env
 
 log = logging.getLogger("devflow.github_issues")
@@ -212,6 +212,7 @@ def format_issue_lifecycle_comment(
     if not _HTTP_URL_RE.match(safe_pr):
         safe_pr = ""
 
+    task_status = str(getattr(task, "status", "") or "").strip().upper()
     lines: list[str] = []
     if event == "created":
         lines.append(f"🤖 **DevFlow 已接单处理此 Issue**（任务 `{task_id}`）")
@@ -219,7 +220,10 @@ def format_issue_lifecycle_comment(
             lines.append(f"- 标题：{title}")
         if matched_by:
             lines.append(f"- 触发规则：`{matched_by}`")
-        lines.append("- 当前状态：`PLANNING`（正在制定实施方案）")
+        if task_status == "QUEUED":
+            lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
+        else:
+            lines.append("- 当前状态：`PLANNING`（正在制定实施方案）")
     elif event == "resynced":
         lines.append(f"🔄 **DevFlow 已重新同步此 Issue**（新任务 `{task_id}`）")
         if previous_task_id:
@@ -228,7 +232,10 @@ def format_issue_lifecycle_comment(
             lines.append(f"- 标题：{title}")
         if matched_by:
             lines.append(f"- 触发规则：`{matched_by}`")
-        lines.append("- 当前状态：`PLANNING`（已拉取最新 Issue 内容重新规划）")
+        if task_status == "QUEUED":
+            lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
+        else:
+            lines.append("- 当前状态：`PLANNING`（已拉取最新 Issue 内容重新规划）")
     elif event == "awaiting_go":
         lines.append(f"📋 **实施方案已就绪，等待人工确认**（任务 `{task_id}` · `AWAITING_GO`）")
         if title:
@@ -457,19 +464,31 @@ class IssueSyncRunner:
         self,
         orch,
         *,
-        max_workers: int = 2,
+        max_workers: int | None = None,
         fetcher: Callable[[AppConfig, ProjectConfig], list[dict[str, Any]]] | None = None,
         issue_fetcher: Callable[[AppConfig, ProjectConfig, int], dict[str, Any]] | None = None,
     ) -> None:
         self.orch = orch
         self._fetcher = fetcher or fetch_open_issues
         self._issue_fetcher = issue_fetcher or fetch_issue
+        if max_workers is None:
+            cfg_workers = getattr(
+                getattr(getattr(orch, "cfg", None), "pipeline", None),
+                "issue_plan_concurrency",
+                DEFAULT_ISSUE_PLAN_CONCURRENCY,
+            )
+            resolved_workers = max(1, int(cfg_workers or DEFAULT_ISSUE_PLAN_CONCURRENCY))
+        else:
+            resolved_workers = max(1, int(max_workers))
+        self.max_workers = resolved_workers
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._executor = ThreadPoolExecutor(
-            max_workers=max(1, int(max_workers)),
+            max_workers=self.max_workers,
             thread_name_prefix="devflow-issue-plan",
         )
+        self._inflight_lock = threading.Lock()
+        self._inflight_task_ids: set[str] = set()
         self._locks_guard = threading.Lock()
         self._project_locks: dict[str, threading.Lock] = {}
         self._last_poll_mono: dict[str, float] = {}
@@ -488,6 +507,10 @@ class IssueSyncRunner:
         if self._thread and self._thread.is_alive():
             return self
         self._stop.clear()
+        try:
+            self.recover_queued_tasks()
+        except Exception:
+            log.exception("Failed to recover queued GitHub Issue tasks on start")
         self._thread = threading.Thread(target=self._loop, name="devflow-issue-sync", daemon=True)
         self._thread.start()
         return self
@@ -565,8 +588,54 @@ class IssueSyncRunner:
                 totals[key] += int(res.get(key) or 0)
         return {**totals, "projects": per_project}
 
+    def _enqueue_plan_task(self, task_id: str, manual_tier: str | None = None) -> bool:
+        """Idempotently enqueue a task for async planning; returns False if already in-flight."""
+        with self._inflight_lock:
+            if task_id in self._inflight_task_ids:
+                return False
+            self._inflight_task_ids.add(task_id)
+        try:
+            self._executor.submit(self._run_plan_safe, task_id, manual_tier)
+        except Exception:
+            with self._inflight_lock:
+                self._inflight_task_ids.discard(task_id)
+            raise
+        return True
+
+    def recover_queued_tasks(self) -> list[str]:
+        """Re-enqueue persisted QUEUED GitHub Issue tasks on boot; idempotent across repeated calls."""
+        if not hasattr(self.orch.store, "list_queued_issue_tasks"):
+            return []
+        queued = self.orch.store.list_queued_issue_tasks()
+        enqueued: list[str] = []
+        for task in queued:
+            if task.status != "QUEUED" or (task.plan_json or "").strip():
+                continue
+            if hasattr(self.orch, "registry") and self.orch.registry.is_cancelled(task.id):
+                continue
+            manual_tier = (
+                self.orch.store.get_issue_task_manual_tier(task.id)
+                if hasattr(self.orch.store, "get_issue_task_manual_tier")
+                else None
+            )
+            if self._enqueue_plan_task(task.id, manual_tier):
+                self.orch.store.log_event(
+                    task.id,
+                    "QUEUED",
+                    "queue_recovered",
+                    "服务启动自动恢复排队任务，重新加入规划队列",
+                    {"issue_number": task.issue_number, "manual_tier": manual_tier},
+                )
+                enqueued.append(task.id)
+        return enqueued
+
     def _run_plan_safe(self, task_id: str, manual_tier: str | None) -> None:
         try:
+            task = self.orch.store.get_task(task_id)
+            if task is None or task.status in {"DONE", "FAILED", "CANCELLED"}:
+                return
+            if task.status == "QUEUED" and hasattr(self.orch, "registry") and self.orch.registry.is_cancelled(task_id):
+                return
             self.orch.run_plan_stage(task_id, manual_tier=manual_tier)
         except Exception as exc:
             log.exception("Async plan stage failed for issue task %s", task_id)
@@ -575,6 +644,9 @@ class IssueSyncRunner:
                     self.orch.fail_task(task_id, f"规划阶段异常：{exc}")
                 except Exception:
                     log.exception("Failed to transition task %s to FAILED", task_id)
+        finally:
+            with self._inflight_lock:
+                self._inflight_task_ids.discard(task_id)
 
     def _create_task_for_issue(
         self,
@@ -617,6 +689,8 @@ class IssueSyncRunner:
                     exc,
                 )
 
+        initial_status = "QUEUED" if async_plan else "PLANNING"
+
         def _insert(root_id: str):
             return self.orch.store.create_issue_task(
                 chat_id=self.orch.cfg.feishu.chat_id,
@@ -630,6 +704,7 @@ class IssueSyncRunner:
                 issue_title=str(issue.get("title") or ""),
                 title=clean_title,
                 allow_resync=allow_resync,
+                initial_status=initial_status,
             )
 
         try:
@@ -653,7 +728,7 @@ class IssueSyncRunner:
         if is_resync:
             self.orch.store.log_event(
                 task.id,
-                "PLANNING",
+                task.status,
                 "issue_resynced",
                 f"重新同步 GitHub Issue #{issue_number}（命中：{matched_by}）",
                 {
@@ -662,6 +737,7 @@ class IssueSyncRunner:
                     "issue_url": safe_url,
                     "matched_by": matched_by,
                     "previous_task_ids": prev_ids,
+                    "manual_tier": manual_tier,
                 },
             )
             if hasattr(self.orch, "notify_issue_lifecycle"):
@@ -674,7 +750,7 @@ class IssueSyncRunner:
         else:
             self.orch.store.log_event(
                 task.id,
-                "PLANNING",
+                task.status,
                 "issue_synced",
                 f"同步 GitHub Issue #{issue_number}（命中：{matched_by}）",
                 {
@@ -682,6 +758,7 @@ class IssueSyncRunner:
                     "issue_number": issue_number,
                     "issue_url": safe_url,
                     "matched_by": matched_by,
+                    "manual_tier": manual_tier,
                 },
             )
             if hasattr(self.orch, "notify_issue_lifecycle"):
@@ -692,7 +769,7 @@ class IssueSyncRunner:
                 )
 
         if async_plan:
-            self._executor.submit(self._run_plan_safe, task.id, manual_tier)
+            self._enqueue_plan_task(task.id, manual_tier)
         else:
             self.orch.run_plan_stage(task.id, manual_tier=manual_tier)
         return task

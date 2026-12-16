@@ -499,6 +499,15 @@ class Orchestrator:
             self.run_plan_stage(task.id)
             return
 
+        if task.status == "QUEUED":
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=task.root_message_id,
+                text=f"⏳ `{task.id}` 正在排队等待规划并发槽位，前序任务释放槽位后将自动开始规划；如需取消请回复 `cancel`。",
+                dedup_key=f"queued-{msg.message_id}",
+            )
+            return
+
         if task.status in ACTIVE_STATES:
             self.notifier.post(
                 role="supervisor",
@@ -1459,8 +1468,13 @@ class Orchestrator:
         with self._task_lock(task_id):
             task = self.store.get_task(task_id)
             assert task is not None
+            if task.status == "CANCELLED" or (task.status == "QUEUED" and self.registry.is_cancelled(task_id)):
+                return task
+            was_queued = task.status == "QUEUED"
             self.registry.clear_cancel(task_id)
             task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
+            if was_queued:
+                self.store.log_event(task_id, "PLANNING", "plan_started", "已获取规划并发槽位，开始分诊与方案规划")
             plan_ro_warnings: list[str] = []
 
             try:
@@ -2701,7 +2715,8 @@ class Orchestrator:
         tier_part = f" [档位：{t.tier}]" if t.tier else ""
         pr_part = f" | PR: {t.pr_url}" if t.pr_url else ""
         q_part = f"\n  待确认：{t.last_question[:120]}" if t.status == "NEEDS_USER" and t.last_question else ""
-        return f"- `{t.id}` [{t.status}]{tier_part} `{t.project_id or '?'}` · {t.request_text[:50]}{pr_part}{q_part}"
+        status_label = "QUEUED · 排队等待规划槽位" if t.status == "QUEUED" else t.status
+        return f"- `{t.id}` [{status_label}]{tier_part} `{t.project_id or '?'}` · {t.request_text[:50]}{pr_part}{q_part}"
 
     def _reply_status(self, parent_message_id: str) -> None:
         tasks = self.store.list_tasks(limit=8)

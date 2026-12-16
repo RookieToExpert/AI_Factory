@@ -58,6 +58,7 @@ class RoleConfig:
 DEFAULT_ISSUE_LABELS: tuple[str, ...] = ("devflow",)
 DEFAULT_ISSUE_TITLE_PREFIX: str = "[devflow]"
 DEFAULT_ISSUE_IGNORE_LABELS: tuple[str, ...] = ("wontfix", "duplicate", "invalid", "hold")
+DEFAULT_ISSUE_PLAN_CONCURRENCY: int = 3
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,7 @@ class PipelineConfig:
     triage: bool = False
     tiers: dict[str, TierOverrideConfig] = field(default_factory=dict)
     escalation: EscalationConfig = field(default_factory=EscalationConfig)
+    issue_plan_concurrency: int = DEFAULT_ISSUE_PLAN_CONCURRENCY
 
 
 @dataclass(frozen=True)
@@ -393,7 +395,22 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             system_prompt=str(r.get("system_prompt", "")), mode=str(r.get("mode", "workspace_write" if role == "dev" else "read_only")),
             service_tier=str(r.get("service_tier", "")),
         )
-    p_raw = raw.get("pipeline", {})
+    p_raw = raw.get("pipeline", {}) or {}
+    raw_issue_concurrency: Any = None
+    if "issue_plan_concurrency" in p_raw and p_raw["issue_plan_concurrency"] is not None:
+        raw_issue_concurrency = p_raw["issue_plan_concurrency"]
+    else:
+        top_gi = raw.get("github_issues")
+        if isinstance(top_gi, dict) and "max_workers" in top_gi and top_gi["max_workers"] is not None:
+            raw_issue_concurrency = top_gi["max_workers"]
+    if raw_issue_concurrency is None:
+        issue_plan_concurrency = DEFAULT_ISSUE_PLAN_CONCURRENCY
+    elif isinstance(raw_issue_concurrency, bool) or not isinstance(raw_issue_concurrency, int) or raw_issue_concurrency < 1:
+        raise ValueError(
+            f"pipeline.issue_plan_concurrency must be a positive integer (>= 1), got: {raw_issue_concurrency!r}"
+        )
+    else:
+        issue_plan_concurrency = raw_issue_concurrency
     codex_backend = str(p_raw.get("codex_backend", "exec")).strip().lower() or "exec"
     if codex_backend not in {"exec", "app_server"}:
         codex_backend = "exec"
@@ -436,6 +453,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         triage=bool(p_raw.get("triage", False)),
         tiers=tiers_parsed,
         escalation=escalation,
+        issue_plan_concurrency=issue_plan_concurrency,
     )
     projects = {
         pid: ProjectConfig(

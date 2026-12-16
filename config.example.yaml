@@ -162,6 +162,8 @@ pipeline:
   merge_method: squash
   abort_on_empty_diff: true
   abort_on_identical_diff: true
+  # GitHub Issues 自动规划并发数（默认 3，推荐范围 2~4，按宿主机与模型账号并发能力调整）
+  issue_plan_concurrency: 3
   codex_backend: exec  # exec | app_server（原生 JSON-RPC 长驻后端，可按需开启）
 
 projects:

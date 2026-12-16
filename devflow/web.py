@@ -261,6 +261,9 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     if live and live.get("stage"):
         current_stage = live["stage"]
         current_step_label = live.get("step_label") or current_stage
+    elif t.status == "QUEUED":
+        current_stage = "queued"
+        current_step_label = "queued"
     elif t.status == "AWAITING_GO":
         current_stage = "plan"
         current_step_label = "plan"
@@ -293,6 +296,9 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     if live and live.get("activity"):
         current_activity = str(live["activity"])
         last_activity_at = live.get("updated_at") or live.get("started_at") or t.updated_at
+    elif t.status == "QUEUED":
+        current_activity = "排队等待规划并发槽位"
+        last_activity_at = hint.get("last_event_at") or t.updated_at
     elif t.status == "AWAITING_GO":
         current_activity = "方案已就绪，等待确认开工"
         last_activity_at = hint.get("last_event_at") or t.updated_at
@@ -363,7 +369,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     _ensure_token_backfill(orch, cfg)
     counts = orch.store.task_status_counts()
     active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
-    non_terminal_statuses = ("PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER")
+    non_terminal_statuses = ("QUEUED", "PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER")
     terminal_statuses = ("DONE", "FAILED", "CANCELLED")
     projects = [{"id": p.id, "label": p.label} for p in orch.cfg.projects.values()]
 
@@ -417,11 +423,13 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     active_items = [cache[t.id] for t in active_objs]
     recent_terminal = [cache[t.id] for t in recent_term_objs]
     active_tasks = sum(counts.get(s, 0) for s in active_statuses)
+    queued_tasks = counts.get("QUEUED", 0)
     attention_tasks = counts.get("AWAITING_GO", 0) + counts.get("NEEDS_USER", 0)
 
     summary = {
         "counts": counts,
         "active_tasks": active_tasks,
+        "queued_tasks": queued_tasks,
         "attention_tasks": attention_tasks,
         "terminal_total": terminal_total,
         "project_count": len(projects),
@@ -442,7 +450,7 @@ def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     }
     version = hashlib.sha256(json.dumps(hash_input, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()[:16]
     if since and since == version:
-        return {"unchanged": True, "version": version, "active_tasks": active_tasks}
+        return {"unchanged": True, "version": version, "active_tasks": active_tasks, "queued_tasks": queued_tasks}
     return {**summary, "version": version, "unchanged": False}
 
 
@@ -750,7 +758,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/overview":
                 counts = orch.store.count_tasks_by_status()
                 usage = shutil.disk_usage(cfg.data_dir)
-                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
+                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"queued_tasks":counts.get("QUEUED",0),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
             if path == "/api/tasks":
                 try:
                     limit = int(qs.get("limit", [50])[0])
@@ -767,12 +775,12 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 scope = qs.get("scope", ["all"])[0]
                 if scope not in {"all", "active", "terminal"}:
                     return self._send(400, {"error": "invalid scope"})
-                known = {"PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER", "DONE", "FAILED", "CANCELLED"}
+                known = {"QUEUED", "PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER", "DONE", "FAILED", "CANCELLED"}
                 raw_status = qs.get("status", [None])[0]
                 statuses = [x.strip().upper() for x in raw_status.split(",") if x.strip()] if raw_status else None
                 if statuses and any(x not in known for x in statuses):
                     return self._send(400, {"error": "invalid status"})
-                active = ["PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER"]
+                active = ["QUEUED", "PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "NEEDS_USER"]
                 terminal = ["DONE", "FAILED", "CANCELLED"]
                 if scope == "active": statuses = [x for x in (statuses or active) if x in active] or ["__NO_MATCH__"]
                 if scope == "terminal": statuses = [x for x in (statuses or terminal) if x in terminal] or ["__NO_MATCH__"]

@@ -801,3 +801,343 @@ def test_issue_lifecycle_comments_sanitization_and_non_blocking_failures(tmp_pat
         assert any("FAILED" in c for c in captured)
     finally:
         syncer.stop()
+
+
+def test_issue_plan_concurrency_config_defaults_override_alias_and_validation(tmp_path: Path):
+    cfg_path, cfg = _write_temp_config(tmp_path)
+    assert cfg.pipeline.issue_plan_concurrency == 3
+
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), registry=ProcessRegistry())
+    syncer_default = IssueSyncRunner(orch)
+    try:
+        assert syncer_default.max_workers == 3
+    finally:
+        syncer_default.stop()
+
+    # Explicit pipeline.issue_plan_concurrency overrides default
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["pipeline"]["issue_plan_concurrency"] = 4
+    cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    cfg4 = load_config(cfg_path)
+    assert cfg4.pipeline.issue_plan_concurrency == 4
+    orch4 = Orchestrator(cfg4, store, Notifier(cfg4.feishu, enabled=False), registry=ProcessRegistry())
+    syncer4 = IssueSyncRunner(orch4)
+    try:
+        assert syncer4.max_workers == 4
+    finally:
+        syncer4.stop()
+
+    # Top-level github_issues.max_workers alias works when pipeline.issue_plan_concurrency is omitted
+    raw.pop("pipeline", None)
+    raw["pipeline"] = {"require_plan_approval": True, "max_rework": 2, "merge_method": "squash"}
+    raw["github_issues"] = {"max_workers": 2}
+    cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    cfg_alias = load_config(cfg_path)
+    assert cfg_alias.pipeline.issue_plan_concurrency == 2
+
+    # Invalid values raise ValueError
+    for bad in (0, -1, True, False, "3", "abc", 2.5):
+        raw["pipeline"]["issue_plan_concurrency"] = bad
+        cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="issue_plan_concurrency"):
+            load_config(cfg_path)
+
+
+def test_batch_async_issue_sync_queueing_fifo_and_cancel_prevents_resurrection(tmp_path: Path):
+    from devflow.feishu import IncomingMessage
+
+    cfg_path, _ = _write_temp_config(tmp_path)
+    save_project(
+        cfg_path,
+        "rayctl",
+        {
+            "label": "rayctl",
+            "repository": "RookieToExpert/rayctl",
+            "default_branch": "main",
+            "aliases": ["rayctl"],
+            "test_commands": [["go", "test", "./..."]],
+            "deploy": {"type": "none"},
+            "github_issues": {"enabled": True, "labels": ["devflow"], "comment_on_issue": True},
+        },
+    )
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["pipeline"]["issue_plan_concurrency"] = 2
+    cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    cfg = load_config(cfg_path)
+    store = TaskStore(cfg.db_path)
+
+    started_ids: list[str] = []
+    started_lock = threading.Lock()
+    two_running = threading.Event()
+    release_workers = threading.Event()
+    all_done = threading.Event()
+    expected_planned = 4  # 5 synced - 1 cancelled while QUEUED
+
+    class _BlockingPlanRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            with started_lock:
+                started_ids.append(task_id)
+                if len(started_ids) >= 2:
+                    two_running.set()
+            release_workers.wait(timeout=10)
+            return RunResult(
+                data={
+                    "status": "ok",
+                    "project_id": "rayctl",
+                    "title": f"Plan for {task_id}",
+                    "summary": "Planned",
+                    "architecture_notes": "",
+                    "files_to_change": [],
+                    "implementation_steps": [],
+                    "acceptance_criteria": [],
+                    "risks": [],
+                    "question": "",
+                },
+                raw_output="{}",
+                duration_sec=0.05,
+                cli=role_cfg.cli,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+            )
+
+    posted_replies: list[str] = []
+
+    class _CaptureNotifier(Notifier):
+        def __init__(self):
+            super().__init__(cfg.feishu, enabled=False)
+
+        def post(self, **kwargs):
+            posted_replies.append(str(kwargs.get("text") or ""))
+            return "om_reply"
+
+    comments: list[str] = []
+    orch = Orchestrator(
+        cfg,
+        store,
+        _CaptureNotifier(),
+        runner=_BlockingPlanRunner(),
+        registry=ProcessRegistry(),
+        issue_commenter=lambda _c, _p, _n, body: (comments.append(body) or True),
+    )
+
+    batch = [_issue(number=100 + i, title=f"Task {i}", labels=["devflow"]) for i in range(1, 6)]
+    syncer = IssueSyncRunner(orch, fetcher=lambda _c, _p: batch)
+    assert syncer.max_workers == 2
+    try:
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            res = syncer.sync_project("rayctl", async_plan=True)
+            assert res["created"] == 5
+            task_ids = [item["task_id"] for item in res["created_tasks"]]
+
+            # Lifecycle comments for async-created issues mention QUEUED
+            assert len(comments) == 5
+            assert all("`QUEUED`（已进入规划队列，等待并发槽位）" in c for c in comments)
+
+            # Wait until 2 workers occupy both slots
+            assert two_running.wait(timeout=5), "Expected 2 workers to enter planning"
+
+            # Verify exactly 2 PLANNING (with plan_started) and 3 QUEUED
+            statuses = {tid: store.get_task(tid).status for tid in task_ids}
+            planning_ids = [tid for tid, st in statuses.items() if st == "PLANNING"]
+            queued_ids = [tid for tid, st in statuses.items() if st == "QUEUED"]
+            assert len(planning_ids) == 2
+            assert len(queued_ids) == 3
+
+            for pid in planning_ids:
+                evs = store.list_events(pid)
+                assert any(e["kind"] == "plan_started" for e in evs)
+            for qid in queued_ids:
+                evs = store.list_events(qid)
+                assert any(e["kind"] == "issue_synced" and e["stage"] == "QUEUED" for e in evs)
+                assert not any(e["kind"] == "plan_started" for e in evs)
+
+            # Verify Feishu brief and thread reply for QUEUED task
+            queued_task = store.get_task(queued_ids[0])
+            assert queued_task is not None
+            assert "[QUEUED · 排队等待规划槽位]" in orch._format_task_brief(queued_task)
+            orch._handle_thread_reply(
+                queued_task,
+                IncomingMessage(
+                    message_id="om_q_ping",
+                    chat_id=queued_task.chat_id,
+                    root_id=queued_task.root_message_id,
+                    parent_id=queued_task.root_message_id,
+                    thread_id=queued_task.thread_id,
+                    sender_open_id=cfg.feishu.owner_open_id,
+                    text="怎么样了",
+                    mentioned_bot=False,
+                ),
+            )
+            assert any("排队等待规划并发槽位" in txt for txt in posted_replies)
+
+            # Cancel one queued task before releasing workers -> must NOT be resurrected on dequeue
+            cancel_qid = queued_ids[0]
+            orch.cancel_task(cancel_qid, reason="cancel while queued")
+            assert store.get_task(cancel_qid).status == "CANCELLED"
+
+            # Release workers and wait for the remaining 4 tasks to reach AWAITING_GO
+            release_workers.set()
+            import time as _time
+            deadline = _time.monotonic() + 10.0
+            while _time.monotonic() < deadline:
+                done_count = sum(1 for tid in task_ids if store.get_task(tid).status == "AWAITING_GO")
+                if done_count == expected_planned:
+                    all_done.set()
+                    break
+                _time.sleep(0.05)
+            assert all_done.is_set(), f"Statuses: {[(tid, store.get_task(tid).status) for tid in task_ids]}"
+
+            assert store.get_task(cancel_qid).status == "CANCELLED"
+            assert cancel_qid not in started_ids
+            assert len(started_ids) == expected_planned
+    finally:
+        release_workers.set()
+        syncer.stop()
+
+
+def test_restart_recovery_preserves_queued_requeues_idempotently_and_keeps_manual_tier(tmp_path: Path):
+    cfg_path, _ = _write_temp_config(tmp_path)
+    save_project(
+        cfg_path,
+        "rayctl",
+        {
+            "label": "rayctl",
+            "repository": "RookieToExpert/rayctl",
+            "default_branch": "main",
+            "aliases": ["rayctl"],
+            "test_commands": [["go", "test", "./..."]],
+            "deploy": {"type": "none"},
+            "github_issues": {"enabled": True, "labels": ["devflow"]},
+        },
+    )
+    cfg = load_config(cfg_path)
+    store = TaskStore(cfg.db_path)
+
+    # 1. Task that actually started planning before crash -> must become NEEDS_USER
+    t_mid = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-201-a",
+        thread_id="gh-rayctl-201-a",
+        project_id="rayctl",
+        request_text="Mid-flight planning task",
+        preset=None,
+        issue_number=201,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/201",
+        title="Mid-flight",
+        initial_status="PLANNING",
+    )
+    assert t_mid is not None
+    store.log_event(t_mid.id, "PLANNING", "plan_started", "已开始规划")
+
+    # 2. Task still QUEUED with manual_tier="L" persisted in issue_synced payload
+    t_queued = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-202-a",
+        thread_id="gh-rayctl-202-a",
+        project_id="rayctl",
+        request_text="[GitHub Issue #202] Deep refactor",
+        preset=None,
+        issue_number=202,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/202",
+        title="Deep refactor",
+        initial_status="QUEUED",
+    )
+    assert t_queued is not None
+    store.log_event(
+        t_queued.id,
+        "QUEUED",
+        "issue_synced",
+        "同步 GitHub Issue #202",
+        {"project_id": "rayctl", "issue_number": 202, "manual_tier": "L"},
+    )
+
+    # 3. Legacy unstarted PLANNING issue task (no plan_json/plan_session_id/tier, no plan_started/triaged events)
+    t_legacy = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-203-a",
+        thread_id="gh-rayctl-203-a",
+        project_id="rayctl",
+        request_text="[GitHub Issue #203] Legacy queued",
+        preset=None,
+        issue_number=203,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/203",
+        title="Legacy queued",
+        initial_status="PLANNING",
+    )
+    assert t_legacy is not None
+    store.log_event(t_legacy.id, "PLANNING", "issue_synced", "同步 GitHub Issue #203", {"manual_tier": "S"})
+
+    # Boot recovery
+    recovered = store.recover_interrupted_on_boot()
+    assert [t.id for t in recovered] == [t_mid.id]
+    assert store.get_task(t_mid.id).status == "NEEDS_USER"
+    assert store.get_task(t_queued.id).status == "QUEUED"
+    assert store.get_task(t_legacy.id).status == "QUEUED"
+
+    # Restart with new IssueSyncRunner.start()
+    planned_calls: list[str] = []
+    call_lock = threading.Lock()
+    done_ev = threading.Event()
+
+    class _RecoveryPlanRunner:
+        def run_structured(self, *, task_id, role_cfg, **kwargs):
+            with call_lock:
+                planned_calls.append(task_id)
+            return RunResult(
+                data={
+                    "status": "ok",
+                    "project_id": "rayctl",
+                    "title": f"Recovered {task_id}",
+                    "summary": "OK",
+                    "architecture_notes": "",
+                    "files_to_change": [],
+                    "implementation_steps": [],
+                    "acceptance_criteria": [],
+                    "risks": [],
+                    "question": "",
+                },
+                raw_output="{}",
+                duration_sec=0.05,
+                cli=role_cfg.cli,
+                model=role_cfg.model,
+                effort=role_cfg.effort,
+            )
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_RecoveryPlanRunner(),
+        registry=ProcessRegistry(),
+    )
+    syncer = IssueSyncRunner(orch, fetcher=lambda _c, _p: [])
+    try:
+        with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path):
+            syncer.start()
+            # Calling recover_queued_tasks again immediately must be idempotent
+            assert syncer.recover_queued_tasks() == []
+
+            import time as _time
+            deadline = _time.monotonic() + 10.0
+            while _time.monotonic() < deadline:
+                if (
+                    store.get_task(t_queued.id).status == "AWAITING_GO"
+                    and store.get_task(t_legacy.id).status == "AWAITING_GO"
+                ):
+                    done_ev.set()
+                    break
+                _time.sleep(0.05)
+            assert done_ev.is_set()
+
+            # Repeated recovery after completion does nothing
+            assert syncer.recover_queued_tasks() == []
+            assert sorted(planned_calls) == sorted([t_queued.id, t_legacy.id])
+            assert t_mid.id not in planned_calls
+            assert store.get_task(t_mid.id).status == "NEEDS_USER"
+            assert store.get_task(t_queued.id).tier == "L"
+            assert store.get_task(t_legacy.id).tier == "S"
+            assert any(e["kind"] == "queue_recovered" for e in store.list_events(t_queued.id))
+            assert any(e["kind"] == "queue_recovered" for e in store.list_events(t_legacy.id))
+    finally:
+        syncer.stop()
