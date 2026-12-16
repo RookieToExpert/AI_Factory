@@ -241,6 +241,7 @@ def build_triage_prompt(
     top_level_entries: list[str] | None = None,
     bot_name: str = "",
     custom_system_prompt: str = "",
+    keyword_hints: list[str] | None = None,
 ) -> str:
     if project is not None:
         proj_block = (
@@ -261,6 +262,19 @@ def build_triage_prompt(
     else:
         dir_block = "- （无顶层目录信息）"
 
+    hints = [h for h in (keyword_hints or []) if h][:5]
+    if hints:
+        hint_block = (
+            "\n## 关键词提示（仅供参考，不是结论）\n"
+            f"需求原文中出现了这些高风险领域的词：{', '.join(hints)}。\n"
+            "请结合上下文判断需求是否**真的要改动**对应的高风险逻辑："
+            "例如真正修改认证/凭据/权限校验、做数据迁移、删除数据、改部署流程或数据库 schema 才算高风险；"
+            "只是提到这些词（如统计或展示 tokens 消耗、删除一个按钮、更新部署文档）不应仅因此判为 `L`，"
+            "按实际改动规模分档。\n"
+        )
+    else:
+        hint_block = ""
+
     return f"""你是需求分诊器（{bot_name or 'triage'}），负责在正式架构规划前快速判定本次研发需求的复杂度与风险档位（`S` / `M` / `L`）。
 {custom_system_prompt}
 ## 严格约束
@@ -274,7 +288,7 @@ def build_triage_prompt(
 
 ## 项目信息
 {proj_block}
-
+{hint_block}
 ## 镜像仓库顶层目录（最多 200 项）
 {dir_block}
 
