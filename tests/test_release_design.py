@@ -13,6 +13,7 @@ from devflow.feishu import IncomingMessage, Notifier
 from devflow.pipeline import Orchestrator
 from devflow.project_admin import save_project_release
 from devflow.release_design import (
+    _extract_ssh_hosts_from_text,
     build_release_diff,
     compute_release_base_hash,
     inspect_repo_release_context,
@@ -453,6 +454,85 @@ def test_validate_release_draft_dangerous_patterns_new_host_and_invalid_config()
     codes = {f["code"] for f in v_def.findings if f["severity"] == "blocker"}
     assert "invalid_default" in codes
     assert "invalid_release_config" in codes
+
+
+def test_ssh_scp_rsync_host_extraction_and_validation_regression():
+    # Direct token-based host extraction coverage
+    assert _extract_ssh_hosts_from_text("scp dist/app user@unknown-host:/opt/app/") == ["unknown-host"]
+    assert _extract_ssh_hosts_from_text("scp -r -P 2222 ./dist/ unknown-host:/opt/app/") == ["unknown-host"]
+    assert _extract_ssh_hosts_from_text("scp scp://ops@scp-uri-host:2222/opt/app ./local") == ["scp-uri-host"]
+    assert _extract_ssh_hosts_from_text("ssh -T ops@known-host uptime") == ["known-host"]
+    assert _extract_ssh_hosts_from_text("ssh -Tq -v -4 -A -C -o StrictHostKeyChecking=no -p 2222 ops@known-host uptime") == ["known-host"]
+    assert _extract_ssh_hosts_from_text('rsync -avz -e "ssh -p 2222" --chown root:wheel ./dist/ ops@rsync-box:/opt/app/') == ["rsync-box"]
+    assert _extract_ssh_hosts_from_text("rsync -avz ./dist/ ops@daemon-box::releases/app") == ["daemon-box"]
+    assert _extract_ssh_hosts_from_text('bash -euo pipefail -c "scp dist/app user@nested-host:/opt/app/"') == ["nested-host"]
+    assert _extract_ssh_hosts_from_text("ssh -J ops@jump-host ops@known-host uptime") == ["jump-host", "known-host"]
+
+    # Existing config knows hosts from ssh_artifact as well as existing scp / ssh -T / rsync commands
+    existing_release = {
+        "default": "merge_only",
+        "recipes": {
+            "merge_only": {"type": "none"},
+            "known_cmd": {
+                "type": "command",
+                "commands": [
+                    ["ssh", "-T", "ops@known-host", "uptime"],
+                    ["scp", "dist/app", "ops@known-scp:/opt/app/"],
+                    ["rsync", "-avz", "./dist/", "ops@known-rsync:/opt/app/"],
+                ],
+            },
+        },
+    }
+
+    # 1. Known host with boolean flags (`ssh -T`, `scp`, `rsync --chown`) must NOT false-positive
+    v_ok = validate_release_draft(
+        {
+            "default": "check_known",
+            "recipes": {
+                "merge_only": {"type": "none"},
+                "check_known": {
+                    "type": "command",
+                    "commands": [
+                        ["ssh", "-T", "ops@known-host", "uptime"],
+                        ["ssh", "-Tq", "-v", "-4", "-o", "StrictHostKeyChecking no", "ops@known-host", "systemctl status app"],
+                        ["scp", "-r", "./dist/app", "ops@known-scp:/opt/app/"],
+                        ["rsync", "-avz", "-e", "ssh -p 2222", "--chown", "root:wheel", "./dist/", "ops@known-rsync:/opt/app/"],
+                    ],
+                },
+            },
+        },
+        existing_release=existing_release,
+        touched_recipes={"check_known"},
+    )
+    assert not any(f["code"] == "unknown_ssh_host" for f in v_ok.findings)
+    assert not v_ok.has_blockers
+
+    # 2. Unknown hosts in scp / rsync / sh -c scp / ssh -T must be blocked
+    v_blocked = validate_release_draft(
+        {
+            "default": "push_unknown",
+            "recipes": {
+                "merge_only": {"type": "none"},
+                "push_unknown": {
+                    "type": "command",
+                    "commands": [
+                        ["scp", "dist/app", "user@unknown-scp:/opt/app/"],
+                        ["rsync", "-avz", "./dist/", "user@unknown-rsync:/opt/app/"],
+                        ["sh", "-c", "scp dist/app user@unknown-sh-scp:/opt/app/"],
+                        ["ssh", "-T", "ops@unknown-ssh", "uptime"],
+                    ],
+                },
+            },
+        },
+        existing_release=existing_release,
+        touched_recipes={"push_unknown"},
+    )
+    host_blockers = [f for f in v_blocked.findings if f["code"] == "unknown_ssh_host" and f["severity"] == "blocker"]
+    assert len(host_blockers) == 4
+    joined_msgs = "\n".join(f["message"] for f in host_blockers)
+    for expected_host in ("unknown-scp", "unknown-rsync", "unknown-sh-scp", "unknown-ssh"):
+        assert expected_host in joined_msgs
+    assert "uptime" not in joined_msgs
 
 
 # ---------------------------------------------------------------------------

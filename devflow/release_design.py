@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 import yaml
 
@@ -78,10 +79,71 @@ _DANGEROUS_COMMAND_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
 )
 
-_SSH_TARGET_RE = re.compile(
-    r"(?:^|[\s;&|`(])(?:ssh|scp)\s+(?:-[a-zA-Z0-9]+(?:\s+\S+)?\s+)*"
-    r"(?:[^\s:@]+@)?([A-Za-z0-9][A-Za-z0-9._-]*)(?=[:\s]|$)"
-)
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")", "`"})
+_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_IPV6_HOST_RE = re.compile(r"^[0-9A-Fa-f:.]+$")
+_BRACKETED_IPV6_SPEC_RE = re.compile(r"^(?:[^\s:/@]+@)?\[([0-9A-Fa-f:.]+)\]:.*$")
+_FALLBACK_TOKEN_RE = re.compile(r";|&&|\|\||[&|()\n`]|[^\s;&|()\n`]+")
+
+# OpenSSH ssh/scp short options that take a separate argument when not attached to the flag token.
+_SSH_VALUE_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+_SCP_VALUE_OPTS = frozenset("cDFiJloPSX")
+# rsync short/long options that take a separate argument when not using =value.
+_RSYNC_SHORT_VALUE_OPTS = frozenset("eBMTf@")
+_RSYNC_LONG_VALUE_OPTS = frozenset({
+    "--rsh",
+    "--rsync-path",
+    "--exclude",
+    "--exclude-from",
+    "--include",
+    "--include-from",
+    "--files-from",
+    "--filter",
+    "--chmod",
+    "--chown",
+    "--usermap",
+    "--groupmap",
+    "--bwlimit",
+    "--timeout",
+    "--contimeout",
+    "--port",
+    "--password-file",
+    "--link-dest",
+    "--compare-dest",
+    "--copy-dest",
+    "--backup-dir",
+    "--suffix",
+    "--log-file",
+    "--log-file-format",
+    "--out-format",
+    "--info",
+    "--debug",
+    "--max-size",
+    "--min-size",
+    "--modify-window",
+    "--iconv",
+    "--address",
+    "--sockopts",
+    "--partial-dir",
+    "--temp-dir",
+    "--block-size",
+    "--compress-level",
+    "--skip-compress",
+    "--stop-after",
+    "--stop-at",
+    "--early-input",
+    "--write-batch",
+    "--only-write-batch",
+    "--read-batch",
+    "--protocol",
+    "--remote-option",
+    "--max-delete",
+    "--checksum-choice",
+    "--compress-choice",
+    "--stderr",
+})
 
 _WORKFLOW_INPUT_TYPE_MAP: dict[str, frozenset[str]] = {
     "string": frozenset({"string"}),
@@ -489,6 +551,399 @@ def _normalize_workflow_name(wf_ref: str) -> str:
     return cleaned
 
 
+def _normalize_host_token(raw: str) -> str:
+    """Extract a bare hostname/IP from [user@]host[:port], [user@][ipv6][:port], or ssh/scp/rsync URI."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    lower = s.lower()
+    for scheme in ("ssh://", "scp://", "rsync://"):
+        if lower.startswith(scheme):
+            s = s[len(scheme):].split("/", 1)[0]
+            break
+    if "@" in s:
+        s = s.rsplit("@", 1)[1].strip()
+    if not s:
+        return ""
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            return ""
+        ipv6 = s[1:end].strip()
+        return ipv6 if _IPV6_HOST_RE.fullmatch(ipv6) else ""
+    if ":" in s:
+        host_part, port_part = s.rsplit(":", 1)
+        if port_part.isdigit():
+            s = host_part.strip()
+        else:
+            return ""
+    if _HOST_TOKEN_RE.fullmatch(s):
+        return s
+    return ""
+
+
+def _parse_remote_spec_host(
+    token: str,
+    *,
+    allow_double_colon: bool = False,
+    uri_schemes: tuple[str, ...] = (),
+) -> str | None:
+    """Extract remote hostname from an scp/rsync positional argument, returning None for local paths."""
+    s = str(token or "").strip()
+    if not s:
+        return None
+    lower = s.lower()
+    for scheme in uri_schemes:
+        if lower.startswith(scheme):
+            host = _normalize_host_token(s)
+            return host or None
+    if "://" in s:
+        return None
+    if s.startswith(("/", "./", "../", "~/")):
+        return None
+    m_v6 = _BRACKETED_IPV6_SPEC_RE.match(s)
+    if m_v6:
+        return m_v6.group(1)
+    if allow_double_colon and "::" in s:
+        host_part = s.split("::", 1)[0]
+        if not host_part or "/" in host_part:
+            return None
+        host = _normalize_host_token(host_part)
+        return host or None
+    colon_idx = s.find(":")
+    if colon_idx <= 0:
+        return None
+    if colon_idx == 1 and len(s) > 2 and s[2] == "\\":
+        return None
+    host_part = s[:colon_idx]
+    if "/" in host_part:
+        return None
+    host = _normalize_host_token(host_part)
+    return host or None
+
+
+def _tokenize_shell_text(text: str) -> list[str]:
+    """Tokenize a shell command string while preserving command separators."""
+    s = str(text or "")
+    if not s.strip():
+        return []
+    try:
+        lex = shlex.shlex(s, posix=True, punctuation_chars=";&|()\n`")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except ValueError:
+        return _FALLBACK_TOKEN_RE.findall(s)
+
+
+def _split_token_segments(tokens: list[str]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _extract_hosts_from_jump_spec(spec: str) -> list[str]:
+    hosts: list[str] = []
+    for part in str(spec or "").split(","):
+        cleaned = part.strip()
+        if not cleaned or cleaned.lower() == "none":
+            continue
+        host = _normalize_host_token(cleaned)
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _extract_hosts_from_ssh_opt(opt_val: str, *, _depth: int = 0) -> list[str]:
+    s = str(opt_val or "").strip()
+    if not s or _depth >= 5:
+        return []
+    m = re.match(r"^(ProxyJump|ProxyCommand)\s*(?:=|\s)\s*(.+)$", s, re.IGNORECASE)
+    if not m:
+        return []
+    key = m.group(1).lower()
+    val = m.group(2).strip()
+    if key == "proxyjump":
+        return _extract_hosts_from_jump_spec(val)
+    return _extract_ssh_hosts_from_text(val, _depth=_depth + 1)
+
+
+def _scan_short_flag_cluster(
+    flag_token: str,
+    next_token: str | None,
+    value_opts: frozenset[str],
+) -> tuple[bool, list[tuple[str, str]]]:
+    """Scan a short-flag cluster like `-Tq`, `-p2222`, or `-Tp 2222`.
+
+    Returns `(consumed_next, [(opt_char, opt_value), ...])`.
+    """
+    flags = flag_token[1:]
+    extracted: list[tuple[str, str]] = []
+    for idx, ch in enumerate(flags):
+        if ch in value_opts:
+            attached = flags[idx + 1:]
+            if attached:
+                extracted.append((ch, attached))
+                return False, extracted
+            if next_token is not None:
+                extracted.append((ch, next_token))
+                return True, extracted
+            return False, extracted
+    return False, extracted
+
+
+def _strip_command_wrappers(seg: list[str]) -> list[str]:
+    """Skip leading env assignments and simple wrappers (`env`, `nohup`, `command`, `exec`, `time`, `sudo`, `timeout`)."""
+    i = 0
+    n = len(seg)
+    while i < n:
+        tok = seg[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        cmd = Path(tok).name
+        if cmd == "env":
+            i += 1
+            while i < n:
+                t = seg[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "-C", "-S"}:
+                    i += 2
+                    continue
+                if t.startswith("-") or _ENV_ASSIGN_RE.match(t):
+                    i += 1
+                    continue
+                break
+            continue
+        if cmd in {"command", "exec", "nohup", "time"}:
+            i += 1
+            while i < n and seg[i].startswith("-"):
+                if seg[i] == "--":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if cmd == "sudo":
+            i += 1
+            while i < n and seg[i].startswith("-"):
+                t = seg[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-u", "-g", "-h", "-p", "-C", "-T", "-r", "-t"}:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if cmd == "timeout":
+            i += 1
+            while i < n and seg[i].startswith("-"):
+                t = seg[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in {"-k", "-s", "--kill-after", "--signal"}:
+                    i += 2
+                    continue
+                i += 1
+            # Skip duration positional argument
+            if i < n:
+                i += 1
+            continue
+        break
+    return seg[i:]
+
+
+def _extract_hosts_from_segment(seg: list[str], *, _depth: int = 0) -> list[str]:
+    if not seg or _depth >= 5:
+        return []
+    seg = _strip_command_wrappers(seg)
+    if not seg:
+        return []
+
+    found: list[str] = []
+
+    def _add(host: str | None) -> None:
+        if host and host not in found:
+            found.append(host)
+
+    cmd = Path(seg[0]).name
+
+    # Shell wrapper (`sh -c ...`, `bash -lc ...`, `bash -euo pipefail -c ...`)
+    if cmd in _SHELL_BINS:
+        i = 1
+        saw_c = False
+        while i < len(seg):
+            tok = seg[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok.startswith("-") and tok != "-" and not tok.startswith("--"):
+                if "c" in tok[1:]:
+                    saw_c = True
+                i += 2 if tok.endswith("o") else 1
+                continue
+            if tok.startswith("+"):
+                i += 2 if tok.endswith("o") else 1
+                continue
+            break
+        if saw_c and i < len(seg):
+            script_tok = seg[i]
+            for h in _extract_ssh_hosts_from_text(script_tok, _depth=_depth + 1):
+                _add(h)
+            # Also handle pre-joined argv strings (`sh -c scp a user@host:/tmp`) where script tokens were flattened
+            if i + 1 < len(seg) and not any(ch.isspace() for ch in script_tok):
+                for h in _extract_ssh_hosts_from_tokens(seg[i:], _depth=_depth + 1):
+                    _add(h)
+        return found
+
+    # ssh [options] destination [command ...]
+    if cmd == "ssh":
+        i = 1
+        after_double_dash = False
+        while i < len(seg):
+            tok = seg[i]
+            if not after_double_dash:
+                if tok == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok.startswith("-") and tok != "-" and not tok.startswith("--"):
+                    next_tok = seg[i + 1] if i + 1 < len(seg) else None
+                    consumed, opt_vals = _scan_short_flag_cluster(tok, next_tok, _SSH_VALUE_OPTS)
+                    for opt_ch, opt_val in opt_vals:
+                        if opt_ch == "J":
+                            for h in _extract_hosts_from_jump_spec(opt_val):
+                                _add(h)
+                        elif opt_ch == "o":
+                            for h in _extract_hosts_from_ssh_opt(opt_val, _depth=_depth):
+                                _add(h)
+                    i += 2 if consumed else 1
+                    continue
+            # First positional argument is the SSH destination
+            _add(_normalize_host_token(tok))
+            rest = seg[i + 1:]
+            if rest:
+                if len(rest) == 1 and (any(ch.isspace() for ch in rest[0]) or any(sep in rest[0] for sep in (";", "&&", "||", "|", "\n"))):
+                    for h in _extract_ssh_hosts_from_text(rest[0], _depth=_depth + 1):
+                        _add(h)
+                else:
+                    for h in _extract_hosts_from_segment(rest, _depth=_depth + 1):
+                        _add(h)
+            break
+        return found
+
+    # scp [options] source ... target
+    if cmd == "scp":
+        i = 1
+        after_double_dash = False
+        while i < len(seg):
+            tok = seg[i]
+            if not after_double_dash:
+                if tok == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok.startswith("-") and tok != "-" and not tok.startswith("--"):
+                    next_tok = seg[i + 1] if i + 1 < len(seg) else None
+                    consumed, opt_vals = _scan_short_flag_cluster(tok, next_tok, _SCP_VALUE_OPTS)
+                    for opt_ch, opt_val in opt_vals:
+                        if opt_ch == "J":
+                            for h in _extract_hosts_from_jump_spec(opt_val):
+                                _add(h)
+                        elif opt_ch == "o":
+                            for h in _extract_hosts_from_ssh_opt(opt_val, _depth=_depth):
+                                _add(h)
+                    i += 2 if consumed else 1
+                    continue
+            _add(_parse_remote_spec_host(tok, allow_double_colon=False, uri_schemes=("scp://",)))
+            i += 1
+        return found
+
+    # rsync [options] src ... dest
+    if cmd == "rsync":
+        i = 1
+        after_double_dash = False
+        while i < len(seg):
+            tok = seg[i]
+            if not after_double_dash:
+                if tok == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok.startswith("--"):
+                    if tok.startswith("--rsh="):
+                        for h in _extract_ssh_hosts_from_text(tok.split("=", 1)[1], _depth=_depth + 1):
+                            _add(h)
+                        i += 1
+                        continue
+                    if "=" in tok:
+                        i += 1
+                        continue
+                    if tok in _RSYNC_LONG_VALUE_OPTS:
+                        if tok == "--rsh" and i + 1 < len(seg):
+                            for h in _extract_ssh_hosts_from_text(seg[i + 1], _depth=_depth + 1):
+                                _add(h)
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if tok.startswith("-") and tok != "-":
+                    next_tok = seg[i + 1] if i + 1 < len(seg) else None
+                    consumed, opt_vals = _scan_short_flag_cluster(tok, next_tok, _RSYNC_SHORT_VALUE_OPTS)
+                    for opt_ch, opt_val in opt_vals:
+                        if opt_ch == "e":
+                            for h in _extract_ssh_hosts_from_text(opt_val, _depth=_depth + 1):
+                                _add(h)
+                    i += 2 if consumed else 1
+                    continue
+            _add(_parse_remote_spec_host(tok, allow_double_colon=True, uri_schemes=("rsync://",)))
+            i += 1
+        return found
+
+    return found
+
+
+def _extract_ssh_hosts_from_tokens(tokens: list[str], *, _depth: int = 0) -> list[str]:
+    if not tokens or _depth >= 5:
+        return []
+    found: list[str] = []
+    for seg in _split_token_segments(tokens):
+        for host in _extract_hosts_from_segment(seg, _depth=_depth):
+            if host not in found:
+                found.append(host)
+    return found
+
+
+def _extract_ssh_hosts_from_text(text: str, *, _depth: int = 0) -> list[str]:
+    """Token-based remote host extraction for ssh / scp / rsync commands."""
+    if not text or _depth >= 5:
+        return []
+    tokens = _tokenize_shell_text(text)
+    return _extract_ssh_hosts_from_tokens(tokens, _depth=_depth)
+
+
+def _extract_ssh_hosts_from_command(cmd: Any) -> list[str]:
+    """Extract remote hosts from either an argv list or a shell command string."""
+    if isinstance(cmd, list):
+        return _extract_ssh_hosts_from_tokens([str(x) for x in cmd])
+    if isinstance(cmd, str):
+        return _extract_ssh_hosts_from_text(cmd)
+    return []
+
+
 def _collect_known_hosts(
     existing_release: dict[str, Any] | None,
     existing_deploy: dict[str, Any] | None,
@@ -500,52 +955,51 @@ def _collect_known_hosts(
         if not s:
             return
         hosts.add(s)
-        if "@" in s:
-            hosts.add(s.split("@", 1)[1].strip())
+        norm = _normalize_host_token(s)
+        if norm:
+            hosts.add(norm)
 
     if isinstance(existing_deploy, dict):
         _add_host(existing_deploy.get("ssh_host"))
         for cmd in existing_deploy.get("commands") or []:
-            text = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
-            for m in _SSH_TARGET_RE.finditer(text):
-                _add_host(m.group(1))
+            for host in _extract_ssh_hosts_from_command(cmd):
+                _add_host(host)
 
     if isinstance(existing_release, dict) and isinstance(existing_release.get("recipes"), dict):
         for rcfg in existing_release["recipes"].values():
             if not isinstance(rcfg, dict):
                 continue
             _add_host(rcfg.get("ssh_host"))
-            for cmd in rcfg.get("commands") or []:
-                text = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
-                for m in _SSH_TARGET_RE.finditer(text):
-                    _add_host(m.group(1))
+            for _label, _cmd_text, raw_cmd in _iter_command_entries(rcfg):
+                for host in _extract_ssh_hosts_from_command(raw_cmd):
+                    _add_host(host)
     return hosts
 
 
-def _iter_command_texts(rcfg: dict[str, Any]) -> list[tuple[str, str]]:
-    """Extract (field_label, text) pairs from a command/ssh_artifact/rayctl_ssh recipe for safety scanning."""
-    texts: list[tuple[str, str]] = []
+def _iter_command_entries(rcfg: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    """Extract (field_label, joined_text, raw_cmd) tuples from a command/ssh_artifact/rayctl_ssh recipe."""
+    entries: list[tuple[str, str, Any]] = []
 
     def _add_cmd(label: str, val: Any) -> None:
         if isinstance(val, str) and val.strip():
-            texts.append((label, val))
+            entries.append((label, val, val))
         elif isinstance(val, list):
             if val and all(isinstance(x, list) for x in val):
                 for idx, sub in enumerate(val):
                     joined = " ".join(str(x) for x in sub)
                     if joined.strip():
-                        texts.append((f"{label}[{idx}]", joined))
+                        entries.append((f"{label}[{idx}]", joined, sub))
             else:
                 joined = " ".join(str(x) for x in val)
                 if joined.strip():
-                    texts.append((label, joined))
+                    entries.append((label, joined, val))
 
     _add_cmd("commands", rcfg.get("commands"))
     _add_cmd("build_cmd", rcfg.get("build_cmd"))
     _add_cmd("smoke_cmd", rcfg.get("smoke_cmd"))
     _add_cmd("reload_when_idle_cmd", rcfg.get("reload_when_idle_cmd"))
     if isinstance(rcfg.get("remote_bin"), str) and rcfg["remote_bin"].strip():
-        texts.append(("remote_bin", rcfg["remote_bin"]))
+        entries.append(("remote_bin", rcfg["remote_bin"], rcfg["remote_bin"]))
     for hc_idx, hc in enumerate(rcfg.get("health_checks") or []):
         if isinstance(hc, dict) and hc.get("cmd"):
             _add_cmd(f"health_checks[{hc_idx}].cmd", hc.get("cmd"))
@@ -554,17 +1008,14 @@ def _iter_command_texts(rcfg: dict[str, Any]) -> list[tuple[str, str]]:
         if isinstance(env_map, dict):
             for k, v in env_map.items():
                 if v is not None and str(v).strip():
-                    texts.append((f"{env_key}.{k}", str(v)))
-    return texts
+                    s_val = str(v)
+                    entries.append((f"{env_key}.{k}", s_val, s_val))
+    return entries
 
 
-def _extract_ssh_hosts_from_text(text: str) -> list[str]:
-    found: list[str] = []
-    for m in _SSH_TARGET_RE.finditer(text):
-        host = m.group(1).strip()
-        if host and host not in found:
-            found.append(host)
-    return found
+def _iter_command_texts(rcfg: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract (field_label, text) pairs from a command/ssh_artifact/rayctl_ssh recipe for safety scanning."""
+    return [(label, text) for label, text, _raw in _iter_command_entries(rcfg)]
 
 
 def validate_release_draft(
@@ -830,10 +1281,12 @@ def validate_release_draft(
 
         # High-risk command & new host scanning (on checked command / ssh_artifact / rayctl_ssh recipes)
         if is_checked and rtype in {"command", "ssh_artifact", "rayctl_ssh"}:
+            seen_pattern_hits: set[tuple[str, str]] = set()
             if rtype in {"ssh_artifact", "rayctl_ssh"}:
                 host = str(rcfg.get("ssh_host") or "").strip()
-                host_bare = host.split("@", 1)[1].strip() if "@" in host else host
+                host_bare = _normalize_host_token(host) or (host.split("@", 1)[1].strip() if "@" in host else host)
                 if host and host not in known_hosts and host_bare not in known_hosts:
+                    seen_pattern_hits.add((rname, f"host:{host_bare}"))
                     _add_finding(
                         "blocker",
                         "unknown_ssh_host",
@@ -841,8 +1294,7 @@ def validate_release_draft(
                         recipe=rname,
                     )
 
-            seen_pattern_hits: set[tuple[str, str]] = set()
-            for field_label, cmd_text in _iter_command_texts(rcfg):
+            for field_label, cmd_text, raw_cmd in _iter_command_entries(rcfg):
                 for pcode, pdesc, pat in _DANGEROUS_COMMAND_PATTERNS:
                     if pat.search(cmd_text):
                         hit_key = (rname, pcode)
@@ -854,18 +1306,17 @@ def validate_release_draft(
                                 f"方案 `{rname}` 字段 `{field_label}` {pdesc}",
                                 recipe=rname,
                             )
-                if rtype == "command":
-                    for ssh_host in _extract_ssh_hosts_from_text(cmd_text):
-                        if ssh_host not in known_hosts:
-                            hit_key = (rname, f"host:{ssh_host}")
-                            if hit_key not in seen_pattern_hits:
-                                seen_pattern_hits.add(hit_key)
-                                _add_finding(
-                                    "blocker",
-                                    "unknown_ssh_host",
-                                    f"方案 `{rname}` 命令 `{field_label}` 指向未在现有项目配置中出现过的新主机 `{ssh_host}`，已拦截",
-                                    recipe=rname,
-                                )
+                for ssh_host in _extract_ssh_hosts_from_command(raw_cmd):
+                    if ssh_host not in known_hosts:
+                        hit_key = (rname, f"host:{ssh_host}")
+                        if hit_key not in seen_pattern_hits:
+                            seen_pattern_hits.add(hit_key)
+                            _add_finding(
+                                "blocker",
+                                "unknown_ssh_host",
+                                f"方案 `{rname}` 命令 `{field_label}` 指向未在现有项目配置中出现过的新主机 `{ssh_host}`，已拦截",
+                                recipe=rname,
+                            )
 
     # Structural validation via core validate_release_config_dict
     try:

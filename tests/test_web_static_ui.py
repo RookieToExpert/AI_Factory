@@ -1244,3 +1244,124 @@ assert.ok(html.includes("命令"));
     assert "if (submitBtn) submitBtn.disabled = blocked;" in js_src
     assert "if (applyBtn) applyBtn.disabled = !canApplyReleaseDraft(draftState);" in js_src
     assert "/api/projects/${encodeURIComponent(p.id)}/release/draft" in js_src
+
+
+def test_schedule_and_role_forms_do_not_reference_project_draft_state_in_node():
+    """Regression: saving schedules or role models must not touch openProjectModal's draftState."""
+    js_path = STATIC / "app.js"
+    js_src = js_path.read_text(encoding="utf-8")
+
+    sched_start = js_src.index("function openScheduleModal(")
+    models_start = js_src.index("async function renderModels(")
+    bootstrap_start = js_src.index("function bindGlobalEvents(")
+    sched_src = js_src[sched_start:models_start]
+    models_src = js_src[models_start:bootstrap_start]
+    for fn_name, snippet in (("openScheduleModal", sched_src), ("renderModels", models_src)):
+        assert "draftState" not in snippet, f"{fn_name} must not reference draftState"
+        assert "hasReleaseDesignBlockers" not in snippet, f"{fn_name} must not reference hasReleaseDesignBlockers"
+
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("const STAGE_LABELS"), source.indexOf("function fmtTokens")).replace("const STAGE_LABELS", "var STAGE_LABELS"));
+eval(source.slice(source.indexOf("function fmtTokens("), source.indexOf("function fmtDuration(")));
+eval(source.slice(source.indexOf("function fmtTime("), source.indexOf("let toastTimer")));
+
+const apiCalls = [];
+const toasts = [];
+let modalClosed = false;
+let rendered = 0;
+
+const state = { projects: [{ id: "ai_factory", label: "AI Factory" }], tokenDays: "all", tokenView: "model", tab: "models" };
+const localStorage = { setItem() {} };
+const toast = (msg, kind) => toasts.push({ msg, kind });
+const closeModal = () => { modalClosed = true; };
+const render = () => { rendered += 1; };
+const withBusy = (_btn, fn) => fn();
+const confirmDialog = async () => true;
+const openTaskDrawer = () => {};
+const STATUS_META = { DONE: { label: "已完成" } };
+
+let modalCallback = null;
+function openModal(_title, _html, onMount) {
+  modalCallback = onMount;
+}
+
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+  if (url === "/api/roles") {
+    return {
+      dev: {
+        cli: "codex",
+        model: "gpt-5",
+        effort: "high",
+        timeout_sec: 1200,
+        idle_timeout_sec: 300,
+        heartbeat_sec: 180,
+        fallback: [],
+      },
+    };
+  }
+  if (url.startsWith("/api/metrics/tokens")) {
+    return { days: "all", summary: {}, by_model: [], by_stage: [], by_project: [], top_tasks: [], has_estimated: false };
+  }
+  if (url === "/api/metrics/tiers") return {};
+  if (url === "/api/overview") return { active_processes: 0, worktree_count: 0 };
+  return { ok: true };
+}
+
+eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf("function bindGlobalEvents(")));
+
+(async () => {
+  // 1. Submit openScheduleModal form without any draftState in scope
+  openScheduleModal(null);
+  assert.equal(typeof modalCallback, "function");
+  const schedForm = {
+    name: { value: "每日巡检" },
+    project_id: { value: "ai_factory" },
+    cron_expr: { value: "0 9 * * *" },
+    mode: { value: "inspect" },
+    prompt: { value: "检查状态" },
+    querySelector: () => ({}),
+  };
+  const cancelBtn = {};
+  modalCallback({
+    querySelector: (sel) => (sel === "#sched-form" ? schedForm : sel === "#sched-cancel" ? cancelBtn : null),
+    querySelectorAll: () => [],
+  });
+  await schedForm.onsubmit({ preventDefault() {} });
+  assert.equal(modalClosed, true);
+  assert.ok(apiCalls.some((c) => c.url === "/api/schedules" && c.method === "POST"));
+
+  // 2. Submit .role-form inside renderModels without any draftState in scope
+  const roleForm = {
+    dataset: { role: "dev" },
+    cli: { value: "codex" },
+    model: { value: "gpt-5" },
+    effort: { value: "high" },
+    timeout_sec: { value: "1200" },
+    idle_timeout_sec: { value: "300" },
+    fallback: { value: "agy/gemini-4-neon-medium/medium" },
+    querySelector: () => ({}),
+  };
+  const cleanBtn = {};
+  globalThis.$ = (sel) => (sel === "#btn-clean-wt" ? cleanBtn : null);
+  globalThis.$$ = (sel) => (sel === ".role-form" ? [roleForm] : []);
+  const container = { innerHTML: "" };
+  await renderModels(container);
+  assert.equal(typeof roleForm.onsubmit, "function");
+  await roleForm.onsubmit({ preventDefault() {} });
+  const rolePut = apiCalls.find((c) => c.url === "/api/roles/dev" && c.method === "PUT");
+  assert.ok(rolePut, "Expected PUT /api/roles/dev");
+  assert.equal(rolePut.body.model, "gpt-5");
+  assert.equal(rolePut.body.fallback.length, 1);
+  assert.equal(rendered, 2);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)

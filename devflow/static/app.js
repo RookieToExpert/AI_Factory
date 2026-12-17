@@ -2795,10 +2795,6 @@ function openScheduleModal(sched) {
     });
     form.onsubmit = (e) => {
       e.preventDefault();
-      if (hasReleaseDesignBlockers(draftState.findings)) {
-        toast("当前发布草案存在阻断项，请修正重新生成或先放弃草案后再保存", "error");
-        return;
-      }
       const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
         try {
@@ -3059,10 +3055,6 @@ async function renderModels(container) {
   $$(".role-form").forEach((form) => {
     form.onsubmit = (e) => {
       e.preventDefault();
-      if (hasReleaseDesignBlockers(draftState.findings)) {
-        toast("当前发布草案存在阻断项，请修正重新生成或先放弃草案后再保存", "error");
-        return;
-      }
       const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
       const role = form.dataset.role;
