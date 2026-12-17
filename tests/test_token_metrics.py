@@ -678,3 +678,41 @@ def test_backfill_from_logs_handles_truncated_app_server_and_schedule(tmp_path: 
     res_again = store.backfill_token_usage_from_logs(cfg.logs_dir, force=True)
     assert res_again["inserted"] == 0
     assert store.get_task_token_usage(task.id)["totals"]["total_tokens"] == 16000
+
+
+def test_release_design_canonical_stage_and_attribution(tmp_path: Path):
+    """`release_design` must not collapse into `release`, and `reldesign--<pid>--<nonce>` attributes project accurately."""
+    assert canonical_stage("release_design") == "release_design"
+    assert canonical_stage("release-design") == "release_design"
+    assert canonical_stage("release_design-r1") == "release_design"
+    assert canonical_stage("release-design-fb1") == "release_design"
+    assert canonical_stage("release") == "release"
+    assert canonical_stage("release-r1") == "release"
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    usage = TokenUsage(
+        input_tokens=2000,
+        uncached_input_tokens=800,
+        cached_input_tokens=1200,
+        output_tokens=300,
+        total_tokens=2300,
+    )
+    orch._record_token_usage(
+        task_id="reldesign--rayctl--ab12cd34",
+        stage="release_design",
+        step_label="release_design",
+        cli="agy",
+        model="gemini-4-neon-medium",
+        effort="medium",
+        usage=usage,
+        duration_sec=0.8,
+        status="ok",
+        log_file="120000-release_design-agy.live.log",
+    )
+    analytics = store.query_token_analytics()
+    assert [s["stage"] for s in analytics["by_stage"]] == ["release_design"]
+    assert [p["project_id"] for p in analytics["by_project"]] == ["rayctl"]
+    assert analytics["top_tasks"][0]["task_id"] == "reldesign--rayctl--ab12cd34"
+    assert analytics["top_tasks"][0]["status"] == "RELEASE_DESIGN"

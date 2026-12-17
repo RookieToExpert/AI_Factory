@@ -1112,3 +1112,135 @@ assert.ok(box.innerHTML.includes('id="act-cancel"'));
 assert.ok(box.innerHTML.includes("取消排队"));
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_release_designer_ui_helpers_blockers_xss_and_confirm_overwrite_in_node():
+    """Verify blocker disabling, XSS escaping, Diff highlighting, and unsaved manual edit confirmation in Node."""
+    js_path = STATIC / "app.js"
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    assert ".tok-dot[data-stage=release_design]" in css
+    assert ".tok-bar-seg[data-stage=release_design]" in css
+    assert ".rd-panel" in css
+
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("const STAGE_LABELS"), source.indexOf("function fmtTokens")).replace("const STAGE_LABELS", "var STAGE_LABELS"));
+eval(source.slice(source.indexOf("function hasReleaseDesignBlockers("), source.indexOf("function openProjectModal(")));
+
+assert.equal(stageLabel("release_design"), "发布方案起草");
+assert.equal(STAGE_LABELS.release_design, "发布方案起草");
+
+// 1. Blocker or null draft disables Apply
+assert.equal(canApplyReleaseDraft({ draft: null, findings: [] }), false);
+assert.equal(
+  canApplyReleaseDraft({
+    draft: { default: "a", recipes: { a: { type: "none" } } },
+    findings: [{ severity: "blocker", message: "blocked" }],
+  }),
+  false
+);
+assert.equal(hasReleaseDesignBlockers([{ severity: "blocker", message: "x" }]), true);
+assert.equal(hasReleaseDesignBlockers([{ severity: "warning", message: "w" }]), false);
+
+// 2. Render diff highlights + findings + questions with strict HTML escaping (XSS-safe)
+const html = renderReleaseDesignResult({
+  hasResult: true,
+  draft: { default: "rel", recipes: { rel: { type: "github_workflow", workflow: "release.yml", irreversible: true } } },
+  findings: [
+    { severity: "warning", recipe: "<img src=x onerror=1>", message: "自动补齐 <script>alert(1)</script>" },
+  ],
+  questions: ["请确认 <b>tag</b> 格式"],
+  diff: {
+    added: ["rel"],
+    modified: [],
+    removed: [],
+    default_changed: { before: "merge_only", after: "rel" },
+    highlights: [
+      { recipe: "rel", change: "added", field: "workflow", before: null, after: "release.yml" },
+      { recipe: "rel", change: "added", field: "irreversible", before: null, after: true },
+      { recipe: "rel", change: "added", field: "ssh_host", before: null, after: "ops@host" },
+      { recipe: "rel", change: "added", field: "commands", before: null, after: [["make", "deploy"]] },
+    ],
+    unified_diff: "--- current\n+++ draft\n+  \"workflow\": \"release.yml\"",
+  },
+});
+assert.ok(!html.includes("<script>"));
+assert.ok(!html.includes("<img src=x"));
+assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+assert.ok(html.includes("&lt;b&gt;tag&lt;/b&gt;"));
+assert.ok(html.includes("release.yml"));
+assert.ok(html.includes("不可撤回"));
+assert.ok(html.includes("主机"));
+assert.ok(html.includes("命令"));
+
+// 3. Apply fills textarea only (no HTTP) and triggers confirmDialog if textarea has unsaved manual edits
+(async () => {
+  const serverRel = { default: "merge_only", recipes: { merge_only: { type: "none" } } };
+  const goodDraft = {
+    hasResult: true,
+    draft: { default: "merge_only", recipes: { merge_only: { type: "none" }, tag_rel: { type: "github_workflow", workflow: "release.yml" } } },
+    findings: [{ severity: "warning", message: "warn only" }],
+    questions: [],
+  };
+  let confirmCount = 0;
+  const textarea = { value: JSON.stringify(serverRel, null, 2) };
+  // Clean textarea -> no confirm needed, fills formatted JSON
+  const ok1 = await applyReleaseDraftToForm({
+    draftState: goodDraft,
+    textarea,
+    serverRelease: serverRel,
+    hasExplicitRelease: true,
+    confirmFn: async () => { confirmCount += 1; return true; },
+  });
+  assert.equal(ok1, true);
+  assert.equal(confirmCount, 0);
+  assert.deepEqual(JSON.parse(textarea.value), goodDraft.draft);
+
+  // Unsaved manual edit -> confirmFn returns false -> preserves manual edit
+  textarea.value = '{"default":"manual","recipes":{"manual":{"type":"none"}}}';
+  const ok2 = await applyReleaseDraftToForm({
+    draftState: goodDraft,
+    textarea,
+    serverRelease: serverRel,
+    hasExplicitRelease: true,
+    confirmFn: async () => { confirmCount += 1; return false; },
+  });
+  assert.equal(ok2, false);
+  assert.equal(confirmCount, 1);
+  assert.ok(textarea.value.includes("manual"));
+
+  // Unsaved manual edit -> confirmFn returns true -> overwrites with draft JSON
+  const ok3 = await applyReleaseDraftToForm({
+    draftState: goodDraft,
+    textarea,
+    serverRelease: serverRel,
+    hasExplicitRelease: true,
+    confirmFn: async () => { confirmCount += 1; return true; },
+  });
+  assert.equal(ok3, true);
+  assert.equal(confirmCount, 2);
+  assert.deepEqual(JSON.parse(textarea.value), goodDraft.draft);
+
+  // Blocked draft -> refuses to apply
+  const ok4 = await applyReleaseDraftToForm({
+    draftState: { ...goodDraft, findings: [{ severity: "blocker", message: "stop" }] },
+    textarea,
+    serverRelease: serverRel,
+    hasExplicitRelease: true,
+    confirmFn: async () => true,
+  });
+  assert.equal(ok4, false);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+    js_src = js_path.read_text(encoding="utf-8")
+    assert "if (submitBtn) submitBtn.disabled = blocked;" in js_src
+    assert "if (applyBtn) applyBtn.disabled = !canApplyReleaseDraft(draftState);" in js_src
+    assert "/api/projects/${encodeURIComponent(p.id)}/release/draft" in js_src

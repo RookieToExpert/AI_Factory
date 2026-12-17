@@ -50,6 +50,15 @@ roles:
     timeout_sec: 120
     idle_timeout_sec: 60
     heartbeat_sec: 120
+  # 发布方案起草角色（可选，不绑定飞书；未配置时自动回退复用 triage，再兜底 supervisor；全程只读）
+  release_designer:
+    cli: agy
+    model: gemini-4-neon-medium
+    effort: medium
+    description: 发布方案起草器：只读分析仓库 workflow 与脚本，根据自然语言增量起草发布方案 JSON 并交由确定性校验器审核
+    timeout_sec: 300
+    idle_timeout_sec: 120
+    heartbeat_sec: 120
   supervisor:
     cli: agy
     model: gemini-4-carbon-high

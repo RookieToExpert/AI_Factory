@@ -69,6 +69,7 @@ STAGE_ORDER: tuple[str, ...] = (
     "dev",
     "audit",
     "release",
+    "release_design",
     "inspect",
     "other",
 )
@@ -91,12 +92,19 @@ def canonical_stage(raw_stage: str | None) -> str:
         return "dev"
     if text in {"audit", "auditing"} or text.startswith(("audit-", "audit_")):
         return "audit"
+    if text in {"release_design", "release-design"} or text.startswith((
+        "release_design-",
+        "release_design_",
+        "release-design-",
+        "release-design_",
+    )):
+        return "release_design"
     if text in {"release", "releasing"} or text.startswith(("release-", "release_")):
         return "release"
     if text in {"inspect", "schedule"} or text.startswith(("inspect-", "inspect_", "schedule-")):
         return "inspect"
     stripped = _STAGE_SUFFIX_RE.sub("", text)
-    if stripped in {"triage", "plan", "plan_review", "dev", "audit", "release", "inspect"}:
+    if stripped in {"triage", "plan", "plan_review", "dev", "audit", "release", "release_design", "inspect"}:
         return stripped
     return "other"
 
@@ -246,6 +254,56 @@ class Task:
         return extract_tier_source(self.tier_history_list)
 
 
+@dataclass
+class ReleaseDraftSession:
+    root_message_id: str
+    thread_id: str | None
+    chat_id: str
+    project_id: str
+    base_hash: str
+    request_history_json: str
+    draft_json: str | None
+    findings_json: str
+    questions_json: str
+    status: str
+    created_at: str
+    updated_at: str
+
+    @property
+    def request_history(self) -> list[str]:
+        try:
+            parsed = json.loads(self.request_history_json or "[]")
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+
+    @property
+    def draft(self) -> dict[str, Any] | None:
+        if not self.draft_json:
+            return None
+        try:
+            parsed = json.loads(self.draft_json)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    @property
+    def findings(self) -> list[dict[str, Any]]:
+        try:
+            parsed = json.loads(self.findings_json or "[]")
+            return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+
+    @property
+    def questions(self) -> list[str]:
+        try:
+            parsed = json.loads(self.questions_json or "[]")
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+
+
 class TaskStore:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -371,6 +429,22 @@ class TaskStore:
                 CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at);
                 CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
                 CREATE INDEX IF NOT EXISTS idx_token_usage_stage ON token_usage(stage);
+
+                CREATE TABLE IF NOT EXISTS release_draft_sessions (
+                    root_message_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL,
+                    base_hash TEXT NOT NULL DEFAULT '',
+                    request_history_json TEXT NOT NULL DEFAULT '[]',
+                    draft_json TEXT,
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    questions_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'DRAFT',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_release_draft_thread ON release_draft_sessions(thread_id);
                 """
             )
             # Idempotent schema migration for existing state.db
@@ -696,6 +770,143 @@ class TaskStore:
                     if row:
                         return self._row_to_task(row)
         return None
+
+    def _row_to_release_draft(self, row: sqlite3.Row | None) -> ReleaseDraftSession | None:
+        if row is None:
+            return None
+        return ReleaseDraftSession(**dict(row))
+
+    def upsert_release_draft_session(
+        self,
+        *,
+        root_message_id: str,
+        thread_id: str | None,
+        chat_id: str,
+        project_id: str,
+        base_hash: str,
+        request_history: list[str],
+        draft: dict[str, Any] | None,
+        findings: list[dict[str, Any]],
+        questions: list[str],
+        status: str = "DRAFT",
+    ) -> ReleaseDraftSession:
+        now = _utc_now()
+        hist_json = json.dumps(list(request_history), ensure_ascii=False)
+        draft_json = json.dumps(draft, ensure_ascii=False) if draft is not None else None
+        findings_json = json.dumps(list(findings), ensure_ascii=False)
+        questions_json = json.dumps(list(questions), ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO release_draft_sessions (
+                    root_message_id, thread_id, chat_id, project_id, base_hash,
+                    request_history_json, draft_json, findings_json, questions_json,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(root_message_id) DO UPDATE SET
+                    thread_id = COALESCE(excluded.thread_id, release_draft_sessions.thread_id),
+                    chat_id = COALESCE(NULLIF(excluded.chat_id, ''), release_draft_sessions.chat_id),
+                    project_id = excluded.project_id,
+                    base_hash = excluded.base_hash,
+                    request_history_json = excluded.request_history_json,
+                    draft_json = excluded.draft_json,
+                    findings_json = excluded.findings_json,
+                    questions_json = excluded.questions_json,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    root_message_id,
+                    thread_id,
+                    chat_id,
+                    project_id,
+                    base_hash,
+                    hist_json,
+                    draft_json,
+                    findings_json,
+                    questions_json,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM release_draft_sessions WHERE root_message_id = ?",
+                (root_message_id,),
+            ).fetchone()
+            session = self._row_to_release_draft(row)
+            assert session is not None
+            return session
+
+    def get_release_draft_session(self, root_message_id: str) -> ReleaseDraftSession | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM release_draft_sessions WHERE root_message_id = ?",
+                (root_message_id,),
+            ).fetchone()
+            return self._row_to_release_draft(row)
+
+    def find_release_draft_by_thread_or_root(
+        self,
+        *,
+        thread_id: str | None,
+        root_id: str | None,
+        parent_id: str | None,
+    ) -> ReleaseDraftSession | None:
+        with self._lock, self._connect() as conn:
+            for col, val in (("thread_id", thread_id), ("root_message_id", root_id), ("root_message_id", parent_id)):
+                if val:
+                    row = conn.execute(
+                        f"SELECT * FROM release_draft_sessions WHERE {col} = ?",
+                        (val,),
+                    ).fetchone()
+                    if row:
+                        return self._row_to_release_draft(row)
+        return None
+
+    def update_release_draft_session(
+        self,
+        root_message_id: str,
+        **fields: Any,
+    ) -> ReleaseDraftSession:
+        updates: dict[str, Any] = {}
+        for key, val in fields.items():
+            if key == "request_history":
+                updates["request_history_json"] = json.dumps(list(val), ensure_ascii=False)
+            elif key == "draft":
+                updates["draft_json"] = json.dumps(val, ensure_ascii=False) if val is not None else None
+            elif key == "findings":
+                updates["findings_json"] = json.dumps(list(val), ensure_ascii=False)
+            elif key == "questions":
+                updates["questions_json"] = json.dumps(list(val), ensure_ascii=False)
+            elif key in {
+                "thread_id",
+                "chat_id",
+                "project_id",
+                "base_hash",
+                "request_history_json",
+                "draft_json",
+                "findings_json",
+                "questions_json",
+                "status",
+            }:
+                updates[key] = val
+            else:
+                raise ValueError(f"Unknown release_draft_sessions field: {key}")
+        updates["updated_at"] = _utc_now()
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE release_draft_sessions SET {cols} WHERE root_message_id = ?",
+                [*updates.values(), root_message_id],
+            )
+            row = conn.execute(
+                "SELECT * FROM release_draft_sessions WHERE root_message_id = ?",
+                (root_message_id,),
+            ).fetchone()
+            session = self._row_to_release_draft(row)
+            assert session is not None
+            return session
 
     def list_tasks(self, limit: int = 10, project_id: str | None = None) -> list[Task]:
         with self._lock, self._connect() as conn:
@@ -1784,10 +1995,16 @@ class TaskStore:
                     pass
             verify_obj = rel_res.get("verify") if isinstance(rel_res.get("verify"), dict) else None
             verify_passed = verify_obj.get("passed") if verify_obj is not None else None
+            tid_str = str(row["task_id"])
+            fallback_status = (
+                "SCHEDULE"
+                if tid_str.startswith("schedule-")
+                else ("RELEASE_DESIGN" if tid_str.startswith("reldesign--") else "UNKNOWN")
+            )
             top_tasks.append({
-                "task_id": str(row["task_id"]),
+                "task_id": tid_str,
                 "project_id": str(row["project_id"] or ""),
-                "status": row["status"] or ("SCHEDULE" if str(row["task_id"]).startswith("schedule-") else "UNKNOWN"),
+                "status": row["status"] or fallback_status,
                 "tier": row["tier"],
                 "request_text": str(row["request_text"] or ""),
                 "pr_number": row["pr_number"],

@@ -174,6 +174,38 @@ RELEASE_SCHEMA: dict[str, Any] = {
     ],
 }
 
+RELEASE_DESIGN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "release": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "default": {"type": ["string", "null"]},
+                "allow_after_merge_irreversible": {"type": ["boolean", "null"]},
+                "delete_recipes": {"type": "array", "items": {"type": "string"}},
+                "recipes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "name": {"type": "string"},
+                            "recipe_json": {"type": "string"},
+                        },
+                        "required": ["name", "recipe_json"],
+                    },
+                },
+            },
+            "required": ["default", "allow_after_merge_irreversible", "delete_recipes", "recipes"],
+        },
+        "questions": {"type": "array", "items": {"type": "string"}},
+        "confidence": {"type": "string", "enum": ["high", "low"]},
+    },
+    "required": ["release", "questions", "confidence"],
+}
+
 
 def format_audit_diff(diff_text: str, max_chars: int = 80_000) -> str:
     """Format a multi-file diff so primary source files remain visible under a budget."""
@@ -747,4 +779,102 @@ def build_release_prompt(
 - **`status: "ok"`**：所有可执行的实测验收均通过，`blocking_issues` 必须为空 `[]`；`acceptance_checks` **必须非空**，逐条写明实际执行的命令/页面检查和观察到的真实结果；`release_note` 给不超过 120 字的简短中文发布说明。
 - **`status: "changes_requested"`**：实测发现真实功能失效、页面元素不可见/布局塌陷、控制台报错、接口错误、未满足 Plan 验收项或破坏原有功能；在 `blocking_issues` 中写清具体复现步骤与观测到的真实错误/输出（编排器将自动退回开发 Bot 修复）。
 - **`status: "needs_user"` / `"blocked"`**：仅当需要负责人做业务/安全拍板或遇不可恢复的外部阻断时使用，并在 `question` 说明原因（其他情况 `question` 为 `""`）。
+"""
+
+
+def build_release_design_prompt(
+    project: ProjectConfig,
+    request_text: str,
+    existing_release: dict[str, Any],
+    repo_context: dict[str, Any],
+    *,
+    previous_draft: dict[str, Any] | None = None,
+    custom_system_prompt: str = "",
+) -> str:
+    """Build a strict read-only prompt for drafting incremental project release recipe configs."""
+    workflows = repo_context.get("workflows") if isinstance(repo_context, dict) else {}
+    wf_lines: list[str] = []
+    if isinstance(workflows, dict) and workflows:
+        for fname, info in sorted(workflows.items()):
+            if not isinstance(info, dict):
+                continue
+            if info.get("parse_error"):
+                wf_lines.append(f"- `.github/workflows/{fname}`: 解析失败 ({info['parse_error']})")
+                continue
+            wd_flag = "支持 workflow_dispatch" if info.get("has_workflow_dispatch") else "无 workflow_dispatch"
+            rel_flag = "，会创建 Release/tag（不可撤回）" if info.get("creates_release_or_tag") else ""
+            wf_lines.append(f"- `.github/workflows/{fname}` ({wd_flag}{rel_flag})")
+            inputs = info.get("inputs") or {}
+            if isinstance(inputs, dict) and inputs:
+                for iname, ispec in inputs.items():
+                    if not isinstance(ispec, dict):
+                        continue
+                    itype = ispec.get("type", "string")
+                    req = "required=true" if ispec.get("required") else "required=false"
+                    extra_parts: list[str] = []
+                    if ispec.get("default") is not None:
+                        extra_parts.append(f"default={json.dumps(ispec['default'], ensure_ascii=False)}")
+                    if ispec.get("options"):
+                        extra_parts.append(f"options={json.dumps(ispec['options'], ensure_ascii=False)}")
+                    if ispec.get("description"):
+                        extra_parts.append(f"desc={ispec['description']}")
+                    extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
+                    wf_lines.append(f"  - input `{iname}`: type={itype}, {req}{extra}")
+            elif info.get("has_workflow_dispatch"):
+                wf_lines.append("  - inputs: (无参数)")
+    wf_block = "\n".join(wf_lines) if wf_lines else "（仓库默认分支未发现 `.github/workflows/*.{yml,yaml}` 文件）"
+
+    top_entries = repo_context.get("top_level_entries") if isinstance(repo_context, dict) else []
+    pkg_files = repo_context.get("packaging_files") if isinstance(repo_context, dict) else []
+    prev_block = (
+        f"\n## 上一轮草案（基于此与最新补充要求继续修订）\n```json\n{json.dumps(previous_draft, ensure_ascii=False, indent=2)}\n```\n"
+        if isinstance(previous_draft, dict) and previous_draft
+        else ""
+    )
+    custom_block = f"\n{custom_system_prompt.strip()}\n" if custom_system_prompt.strip() else ""
+
+    return f"""你是 DevFlow 的**发布方案配置起草工程师（release_designer，全程只读）**。{custom_block}
+你的任务是根据用户提供的自然语言需求，结合当前仓库真实文件与已有 `release` 配置，**增量起草**结构化的 `release` 配置补丁（严格 JSON）。
+
+## 项目基本信息
+- 项目 ID：`{project.id}`
+- 仓库：`{project.repository}`（默认分支：`{project.default_branch}`）
+- 技术栈：{project.stack or "未声明"}
+- 简介：{project.description or "无"}
+- 仓库顶层目录/文件：{", ".join(top_entries) if top_entries else "（未知）"}
+- README / 打包与脚本文件：{", ".join(pkg_files) if pkg_files else "（无）"}
+
+## 已预解析的 GitHub Workflows（默认分支 `.github/workflows`）
+{wf_block}
+
+## 当前项目已有 `release` 配置（基底）
+```json
+{json.dumps(existing_release, ensure_ascii=False, indent=2)}
+```
+{prev_block}
+## 用户自然语言需求
+{request_text}
+
+## 支持的发布驱动与字段规范
+1. `none`：仅合并代码不发布（字段：`type`, `description`）。
+2. `github_workflow`：通过 `workflow_dispatch` 触发 GitHub Actions。
+   - 必填：`type: "github_workflow"`, `workflow: "<文件名，如 release.yml>"`（必须在 `.github/workflows/` 存在且声明 `workflow_dispatch`）。
+   - 可选：`ref`, `sha_input`（必须对应 workflow 中已声明的 string 类型 input，由编排器自动注入 `merged_sha`）, `static_inputs`（固定静态参数字典）, `inputs`（供用户/任务传入的参数 schema，键须与 workflow 的 `workflow_dispatch.inputs` 扣除 `sha_input`/`static_inputs` 后一一对应，且 `required` 与类型严格匹配：`string->string`, `boolean->bool`, `choice->enum` 且 `enum` 属于 workflow `options`, `number->int|float`, `environment->string|enum`）, `verify`（`release_assets`, `artifacts`, `tag_template`, `allow_draft`, `allow_prerelease`）, `irreversible: true/false`, `allow_after_merge: true/false`, `timeout_sec`, `description`。
+3. `command`：本地执行命令列表（`commands: [["cmd", "arg1"], ...]`, `env`, `timeout_sec`, `health_checks`, `reload_when_idle_cmd`, `irreversible`, `description`）。
+4. `ssh_artifact` / `rayctl_ssh`：构建并经 SSH 上传部署产物（必填：`ssh_host`, `remote_bin`；可选：`ssh_port`, `build_cmd`, `build_env`, `smoke_cmd`, `artifact_name`, `health_checks`, `irreversible: true`, `description`）。
+
+## 硬性纪律（必须严格遵守）
+1. **只读探查**：你可以读取仓库文件（如 README、Makefile、scripts、workflow），但**绝不修改任何文件或执行写操作**。
+2. **仅输出被提及的方案（增量补丁）**：
+   - `release.recipes` 是一个数组，每项为 `{{"name": "<方案名>", "recipe_json": "<单个方案对象的合法 JSON 字符串>"}}`。
+   - **只输出本次自然语言明确要求新增或修改的方案**；未提及的已有方案由编排器自动原样保留，不要重复抄写，更不要误删。
+   - 仅当用户明确要求删除某个方案时，将其名称放入 `release.delete_recipes`。
+   - `release.default` 仅在用户明确要求切换默认方案（或首次需要设定默认方案）时填写方案名，否则填 `null`。
+   - `release.allow_after_merge_irreversible` 未提及时填 `null`。
+3. **严禁编造外部信息**：
+   - 绝不编造不存在的 `workflow` 文件名、`ssh_host` 主机名/IP、`remote_bin` 路径、密钥或高危 shell 命令（禁止 `rm -rf`、`curl|sh`、`sudo`、修改 `~/.ssh`）。
+   - 任何拿不准的字段（如未知主机、路径、参数语义、是否自动触发）一律写入 `questions` 询问用户；若关键信息缺失导致无法安全落盘，将 `confidence` 设为 `"low"`。
+   - 若用户要求使用某个 GitHub Workflow 但默认分支不存在该文件或未声明 `workflow_dispatch`，必须在 `questions` 中明确建议「另开一个任务编写并合入该 workflow 文件」，且不要伪造配置（`confidence` 设为 `"low"`）。
+4. **不可撤回标注**：凡是会创建 GitHub Release / tag 的 `github_workflow`，以及所有 `ssh_artifact` / `rayctl_ssh` 方案，都应标注 `"irreversible": true`。
+5. 输出严格符合 Schema 的 JSON（中文描述与提问）。
 """

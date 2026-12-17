@@ -194,6 +194,31 @@ def delete_project(cfg_path: Path, project_id: str) -> bool:
     del projects[project_id]; _atomic_yaml(cfg_path, raw); return True
 
 
+def save_project_release(cfg_path: Path, project_id: str, release_dict: dict[str, Any]) -> dict[str, Any]:
+    """Atomically update only a project's `release` config while preserving all other project fields."""
+    raw = _raw(cfg_path)
+    projects = raw.get("projects") or {}
+    if project_id not in projects or not isinstance(projects[project_id], dict):
+        raise KeyError(f"project not found: {project_id}")
+    existing = projects[project_id]
+    validated_release = validate_release_config_dict(release_dict)
+    payload: dict[str, Any] = {
+        "label": existing.get("label", project_id),
+        "aliases": existing.get("aliases", [project_id]),
+        "repository": existing.get("repository", ""),
+        "default_branch": existing.get("default_branch", "main"),
+        "stack": existing.get("stack", ""),
+        "description": existing.get("description", ""),
+        "test_commands": existing.get("test_commands", []),
+        "default_workflow": existing.get("default_workflow", "standard_delivery"),
+        "release": validated_release,
+    }
+    for opt_key in ("setup_commands", "shared_links", "sensitive_paths", "github_issues"):
+        if opt_key in existing:
+            payload[opt_key] = existing[opt_key]
+    return save_project(cfg_path, project_id, payload)
+
+
 def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not _BOT_ID.fullmatch(bot_id): raise ValueError("invalid bot_id")
     cli = str(payload.get("cli", ""))

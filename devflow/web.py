@@ -1049,6 +1049,28 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/projects/probe":
                 try:return self._send(200,probe_github_repo(cfg,str(body.get("repository", ""))))
                 except Exception as e:return self._send(400,{"error":str(e)})
+            m = re.fullmatch(r"/api/projects/([^/]+)/release/draft", path)
+            if m:
+                pid = m.group(1)
+                if not _SAFE.fullmatch(pid):
+                    return self._send(400, {"error": "invalid project id"})
+                if pid not in orch.cfg.projects:
+                    return self._send(404, {"error": "project not found"})
+                text = str(body.get("text", "") or "").strip()
+                if not text:
+                    return self._send(400, {"error": "text is required"})
+                prev_draft = body.get("previous_draft")
+                if prev_draft is not None and not isinstance(prev_draft, dict):
+                    return self._send(400, {"error": "previous_draft must be an object"})
+                try:
+                    result = orch.draft_project_release(pid, text, previous_draft=prev_draft)
+                    return self._send(200, result)
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                except Exception as exc:
+                    return self._send(500, {"error": f"起草发布方案失败：{exc}"})
             m = re.fullmatch(r"/api/projects/([^/]+)/test-check", path)
             if m:
                 pid = m.group(1)
