@@ -70,6 +70,7 @@ const STATUS_META = {
   PLANNING: ["规划中", "run"], DEVELOPING: ["开发中", "run"], AUDITING: ["审计中", "run"], RELEASING: ["发布中", "run"],
   AWAITING_GO: ["等待批准", "signal"], AWAITING_RELEASE: ["待发布", "signal"], NEEDS_USER: ["需要介入", "signal"],
   DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], RELEASE_FAILED: ["发布失败", "danger"], CANCELLED: ["已取消", "idle"],
+  RELEASE_DESIGN: ["发布方案起草", "idle"], SCHEDULE: ["定时巡检", "idle"],
 };
 function statusBadge(status) { const [label, tone] = STATUS_META[status] || [status, "idle"]; return `<span class="badge" data-tone="${tone}" title="${esc(status)}">${esc(label)}</span>`; }
 
@@ -296,6 +297,7 @@ const STAGE_LABELS = {
   dev: "代码开发",
   audit: "代码审计",
   release: "验收发布",
+  release_design: "发布方案起草",
   inspect: "定时巡检",
   other: "其他",
 };
@@ -2104,6 +2106,164 @@ async function renderProjects(container) {
   });
 }
 
+function hasReleaseDesignBlockers(findings) {
+  return Array.isArray(findings) && findings.some((f) => f && f.severity === "blocker");
+}
+
+function canApplyReleaseDraft(draftState) {
+  if (!draftState || !draftState.draft || typeof draftState.draft !== "object") return false;
+  return !hasReleaseDesignBlockers(draftState.findings);
+}
+
+function stableReleaseJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map((item) => stableReleaseJson(item)).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableReleaseJson(value[k])).join(",") + "}";
+}
+
+function hasUnsavedReleaseTextareaChanges(currentText, serverRelease, hasExplicitRelease) {
+  const trimmed = String(currentText || "").trim();
+  const baselineObj = hasExplicitRelease && serverRelease && typeof serverRelease === "object" ? serverRelease : null;
+  if (!trimmed) return Boolean(baselineObj);
+  if (!baselineObj) return true;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return stableReleaseJson(parsed) !== stableReleaseJson(baselineObj);
+  } catch {
+    return true;
+  }
+}
+
+function formatReleaseHighlightValue(val) {
+  if (val === null || val === undefined) return "-";
+  if (typeof val === "boolean" || typeof val === "number") return String(val);
+  if (typeof val === "string") return val;
+  if (Array.isArray(val) && val.every((x) => Array.isArray(x))) {
+    return val.map((cmd) => cmd.join(" ")).join("; ");
+  }
+  if (Array.isArray(val) && val.every((x) => typeof x === "string")) {
+    return val.join(" ");
+  }
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function renderReleaseDesignResult(draftState) {
+  if (!draftState || !draftState.hasResult) return "";
+  const findings = Array.isArray(draftState.findings) ? draftState.findings : [];
+  const questions = Array.isArray(draftState.questions) ? draftState.questions : [];
+  const diff = draftState.diff && typeof draftState.diff === "object" ? draftState.diff : null;
+  const parts = [];
+
+  if (questions.length) {
+    parts.push(`
+      <div class="rd-section rd-questions">
+        <div class="rd-section-title">需要确认的问题</div>
+        <ul class="rd-list">${questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ul>
+      </div>
+    `);
+  }
+
+  if (findings.length) {
+    const severityMeta = {
+      blocker: ["阻断", "danger"],
+      warning: ["警告", "signal"],
+      info: ["提示", "idle"],
+    };
+    parts.push(`
+      <div class="rd-section rd-findings">
+        <div class="rd-section-title">确定性安全校验</div>
+        <div class="rd-finding-list">
+          ${findings.map((f) => {
+            const sev = String(f?.severity || "info");
+            const [label, tone] = severityMeta[sev] || [sev, "idle"];
+            const recipeTag = f?.recipe ? `<code class="rd-recipe-tag">${esc(f.recipe)}</code>` : "";
+            return `<div class="rd-finding-item" data-severity="${esc(sev)}"><span class="badge" data-tone="${tone}">${esc(label)}</span>${recipeTag}<span>${esc(f?.message || "")}</span></div>`;
+          }).join("")}
+        </div>
+      </div>
+    `);
+  }
+
+  if (draftState.draft && diff) {
+    const added = Array.isArray(diff.added) ? diff.added : [];
+    const modified = Array.isArray(diff.modified) ? diff.modified : [];
+    const removed = Array.isArray(diff.removed) ? diff.removed : [];
+    const highlights = Array.isArray(diff.highlights) ? diff.highlights : [];
+    const changeBadges = [
+      ...added.map((n) => `<span class="badge" data-tone="ok">新增 ${esc(n)}</span>`),
+      ...modified.map((n) => `<span class="badge" data-tone="signal">修改 ${esc(n)}</span>`),
+      ...removed.map((n) => `<span class="badge" data-tone="danger">删除 ${esc(n)}</span>`),
+    ];
+    if (diff.default_changed) {
+      changeBadges.push(`<span class="badge" data-tone="signal">默认方案: ${esc(diff.default_changed.before || "无")} -&gt; ${esc(diff.default_changed.after || "")}</span>`);
+    }
+    const highlightLabels = {
+      commands: "命令",
+      build_cmd: "构建命令",
+      smoke_cmd: "冒烟命令",
+      reload_when_idle_cmd: "空闲重载命令",
+      health_checks: "健康检查",
+      ssh_host: "主机",
+      remote_bin: "远端路径",
+      workflow: "Workflow",
+      irreversible: "不可撤回",
+    };
+    const highlightHtml = highlights.length
+      ? `<div class="rd-highlights">${highlights.map((h) => {
+          const fld = String(h?.field || "");
+          const fldLabel = highlightLabels[fld] || fld;
+          const tone = fld === "irreversible" && h?.after === true
+            ? "danger"
+            : (fld === "ssh_host" || fld === "commands" || fld === "build_cmd" || fld === "smoke_cmd" ? "signal" : "run");
+          const valText = h?.after !== null && h?.after !== undefined
+            ? formatReleaseHighlightValue(h.after)
+            : formatReleaseHighlightValue(h?.before);
+          return `<div class="rd-hl-row" data-field="${esc(fld)}"><span class="badge" data-tone="${tone}">${esc(fldLabel)}</span><code>${esc(h?.recipe || "")}.${esc(fld)}</code><span class="rd-hl-val mono">${esc(valText)}</span></div>`;
+        }).join("")}</div>`
+      : "";
+    const unified = String(diff.unified_diff || "");
+    const diffLinesHtml = unified
+      ? `<pre class="rd-diff-pre mono">${unified.split("\n").map((line) => {
+          const cls = line.startsWith("+") && !line.startsWith("+++")
+            ? "rd-diff-add"
+            : (line.startsWith("-") && !line.startsWith("---") ? "rd-diff-del" : (line.startsWith("@@") ? "rd-diff-hunk" : ""));
+          return `<span class="rd-diff-line ${cls}">${esc(line)}</span>`;
+        }).join("\n")}</pre>`
+      : `<div class="small muted">草案与当前配置无 JSON 差异</div>`;
+
+    parts.push(`
+      <div class="rd-section rd-diff">
+        <div class="rd-section-title">差异预览</div>
+        <div class="rd-change-badges">${changeBadges.length ? changeBadges.join(" ") : `<span class="muted small">无方案增删改</span>`}</div>
+        ${highlightHtml}
+        ${diffLinesHtml}
+      </div>
+    `);
+  } else if (!questions.length && !findings.length) {
+    parts.push(`<div class="small muted">未生成有效草案，请补充更详细的自然语言说明后重试。</div>`);
+  }
+
+  return parts.join("");
+}
+
+async function applyReleaseDraftToForm({ draftState, textarea, serverRelease, hasExplicitRelease, confirmFn, onApplied }) {
+  if (!canApplyReleaseDraft(draftState)) return false;
+  if (hasUnsavedReleaseTextareaChanges(textarea?.value || "", serverRelease, hasExplicitRelease)) {
+    const confirmed = await confirmFn("当前发布方案文本框存在未保存的手动改动，应用草案将覆盖文本框内容，是否继续？", { danger: false });
+    if (!confirmed) return false;
+  }
+  if (textarea) {
+    textarea.value = JSON.stringify(draftState.draft, null, 2);
+  }
+  if (typeof onApplied === "function") onApplied();
+  return true;
+}
+
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
   const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], deploy: { type: "none" } };
@@ -2143,8 +2303,26 @@ function openProjectModal(proj) {
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
       <div class="field">
-        <label>发布方案配置（release JSON，优先于下方旧 deploy；留空则沿用旧 deploy 或保留既有 recipes）</label>
+        <div class="rd-field-head">
+          <label>发布方案配置（release JSON，优先于下方旧 deploy；留空则沿用旧 deploy 或保留既有 recipes）</label>
+          ${isEdit ? `<button type="button" id="btn-toggle-release-designer" class="btn btn-sm">用自然语言生成</button>` : `<span class="small muted">保存项目后可用自然语言起草</span>`}
+        </div>
         <textarea name="release" rows="6" placeholder='{"default":"merge_only","recipes":{"merge_only":{"type":"none","description":"只合并代码"}}}' class="mono">${esc(p.has_explicit_release && p.release ? JSON.stringify(p.release, null, 2) : "")}</textarea>
+        ${isEdit ? `
+        <div id="release-designer-panel" class="rd-panel hidden">
+          <div class="rd-panel-head">
+            <span class="form-section-title" style="margin:0">自然语言起草发布方案（只读分析仓库与 Workflow）</span>
+          </div>
+          <textarea id="release-design-input" rows="3" placeholder="例如：新增一个 github_workflow 方案调用 release.yml 发版，或修改 prod 方案的描述；仅改动提及的方案"></textarea>
+          <div class="toolbar-group rd-actions">
+            <button type="button" id="btn-release-draft-gen" class="btn btn-sm btn-primary">生成草案</button>
+            <button type="button" id="btn-release-draft-apply" class="btn btn-sm" disabled>应用到发布配置</button>
+            <button type="button" id="btn-release-draft-discard" class="btn btn-sm" disabled>放弃草案</button>
+          </div>
+          <div id="release-design-save-guard" class="small error-text hidden">当前草案存在阻断项（blocker），请修正重新生成或先点击「放弃草案」后再保存项目。</div>
+          <div id="release-design-result" class="rd-result"></div>
+        </div>
+        ` : ""}
       </div>
       <div class="field"><label>旧版发布配置（deploy JSON，仅在未配置 release 时生效）</label><textarea name="deploy" rows="3">${esc(JSON.stringify(p.deploy || { type: "none" }, null, 2))}</textarea></div>
       <div class="issue-sync-box">
@@ -2172,7 +2350,114 @@ function openProjectModal(proj) {
     </form>
   `, (root) => {
     const form = root.querySelector("#proj-form");
+    const submitBtn = form.querySelector("[type=submit]");
     root.querySelector("#proj-cancel").onclick = closeModal;
+
+    const draftState = {
+      hasResult: false,
+      draft: null,
+      diff: null,
+      findings: [],
+      questions: [],
+      base_hash: "",
+    };
+
+    const designerToggle = root.querySelector("#btn-toggle-release-designer");
+    const designerPanel = root.querySelector("#release-designer-panel");
+    const designInput = root.querySelector("#release-design-input");
+    const genBtn = root.querySelector("#btn-release-draft-gen");
+    const applyBtn = root.querySelector("#btn-release-draft-apply");
+    const discardBtn = root.querySelector("#btn-release-draft-discard");
+    const resultEl = root.querySelector("#release-design-result");
+    const saveGuardEl = root.querySelector("#release-design-save-guard");
+
+    const syncReleaseDesignerUi = () => {
+      if (!designerPanel) return;
+      const blocked = hasReleaseDesignBlockers(draftState.findings);
+      if (applyBtn) applyBtn.disabled = !canApplyReleaseDraft(draftState);
+      if (discardBtn) discardBtn.disabled = !draftState.hasResult;
+      if (submitBtn) submitBtn.disabled = blocked;
+      if (saveGuardEl) saveGuardEl.classList.toggle("hidden", !blocked);
+      if (genBtn && !genBtn.hasAttribute("aria-busy")) {
+        genBtn.textContent = draftState.draft ? "补充说明并重新生成" : "生成草案";
+      }
+      if (resultEl) {
+        resultEl.innerHTML = renderReleaseDesignResult(draftState);
+      }
+    };
+
+    if (designerToggle && designerPanel) {
+      designerToggle.onclick = () => {
+        const isHidden = designerPanel.classList.toggle("hidden");
+        designerToggle.textContent = isHidden ? "用自然语言生成" : "收起起草面板";
+        if (!isHidden && designInput) designInput.focus();
+      };
+    }
+
+    if (genBtn && designInput) {
+      genBtn.onclick = () => withBusy(genBtn, async () => {
+        const text = designInput.value.trim();
+        if (!text) return toast("请输入发布方案的自然语言说明", "error");
+        try {
+          const payload = { text };
+          if (draftState.draft && typeof draftState.draft === "object") {
+            payload.previous_draft = draftState.draft;
+          }
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/release/draft`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          draftState.hasResult = true;
+          draftState.draft = res.draft && typeof res.draft === "object" ? res.draft : null;
+          draftState.diff = res.diff && typeof res.diff === "object" ? res.diff : null;
+          draftState.findings = Array.isArray(res.findings) ? res.findings : [];
+          draftState.questions = Array.isArray(res.questions) ? res.questions : [];
+          draftState.base_hash = String(res.base_hash || "");
+          syncReleaseDesignerUi();
+          if (hasReleaseDesignBlockers(draftState.findings)) {
+            toast("草案存在阻断项，请根据提示修正后重新生成", "error");
+          } else if (!draftState.draft) {
+            toast("需要补充信息，请查看下方问题后重新生成");
+          } else {
+            toast("发布方案草案已生成，请核对差异后点击应用");
+          }
+        } catch (err) {
+          toast("生成草案失败：" + err.message, "error");
+        }
+      });
+    }
+
+    if (applyBtn) {
+      applyBtn.onclick = async () => {
+        const applied = await applyReleaseDraftToForm({
+          draftState,
+          textarea: form.release,
+          serverRelease: p.release,
+          hasExplicitRelease: Boolean(p.has_explicit_release),
+          confirmFn: confirmDialog,
+          onApplied: () => {
+            toast("已将草案填入发布方案文本框，请核对后点击「保存并热生效」");
+          },
+        });
+        if (!applied && !canApplyReleaseDraft(draftState)) {
+          toast("当前草案不可应用（存在阻断项或未生成有效草案）", "error");
+        }
+      };
+    }
+
+    if (discardBtn) {
+      discardBtn.onclick = () => {
+        draftState.hasResult = false;
+        draftState.draft = null;
+        draftState.diff = null;
+        draftState.findings = [];
+        draftState.questions = [];
+        draftState.base_hash = "";
+        syncReleaseDesignerUi();
+        toast("已放弃当前发布方案草案");
+      };
+    }
+
     root.querySelector("#btn-probe").onclick = () => withBusy(root.querySelector("#btn-probe"), async () => {
       const repo = form.repository.value.trim();
       if (!repo) return toast("请先输入仓库地址");
@@ -2196,6 +2481,10 @@ function openProjectModal(proj) {
     });
     form.onsubmit = (e) => {
       e.preventDefault();
+      if (hasReleaseDesignBlockers(draftState.findings)) {
+        toast("当前发布草案存在阻断项，请修正重新生成或先放弃草案后再保存", "error");
+        return;
+      }
       const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
         try {
@@ -2611,7 +2900,10 @@ async function renderModels(container) {
       </table></div>`;
     }
     const rows = (tokenData.top_tasks || []).map((t) => {
-      const isSchedule = String(t.task_id || "").startsWith("schedule-");
+      const tid = String(t.task_id || "");
+      const isSchedule = tid.startsWith("schedule-");
+      const isRelDesign = tid.startsWith("reldesign--");
+      const isSynthetic = isSchedule || isRelDesign;
       const relParts = [];
       if (t.release_recipe && t.release_recipe !== "legacy") relParts.push(t.release_recipe);
       if (t.release_status) relParts.push(t.release_status);
@@ -2619,7 +2911,7 @@ async function renderModels(container) {
         ? ` <span class="badge" data-tone="ok">核验通过</span>`
         : (t.release_verify_passed === false ? ` <span class="badge" data-tone="danger">核验失败</span>` : "");
       return `
-        <tr ${isSchedule ? "" : `class="clickable" data-top-task-id="${esc(t.task_id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.task_id)} Token 明细"`}>
+        <tr ${isSynthetic ? "" : `class="clickable" data-top-task-id="${esc(t.task_id)}" tabindex="0" role="button" aria-label="打开任务 ${esc(t.task_id)} Token 明细"`}>
           <td><strong>${esc(t.task_id)}</strong>${t.tier ? ` <span class="badge tier-badge" data-tier="${esc(t.tier)}">${esc(t.tier)}</span>` : ""}${t.has_estimated ? ` <span class="badge tok-est-badge">估算</span>` : ""}</td>
           <td>${statusBadge(t.status || "UNKNOWN")}</td>
           <td>${esc(t.project_id || "-")}</td>
@@ -2628,7 +2920,7 @@ async function renderModels(container) {
           <td class="mono">${esc(fmtTokens(t.total_tokens))}</td>
           <td class="mono">${esc(fmtTokens(t.non_cached_tokens))}</td>
           <td class="mono">${esc(fmtPct(t.cache_hit_rate))}</td>
-          <td class="small muted">${esc((t.request_text || (isSchedule ? "定时巡检任务" : "-")).slice(0, 60))}</td>
+          <td class="small muted">${esc((t.request_text || (isSchedule ? "定时巡检任务" : (isRelDesign ? "发布方案起草" : "-"))).slice(0, 60))}</td>
         </tr>
       `;
     }).join("");

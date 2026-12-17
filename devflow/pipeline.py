@@ -8,6 +8,7 @@ State graph (strictly unidirectional except bounded AUDITING -> DEVELOPING):
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from datetime import datetime, timezone
 import fnmatch
@@ -18,6 +19,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
 from .config import AppConfig, ProjectConfig, RoleConfig, TierOverrideConfig, resolve_tier_policy
 from .deploy import (
@@ -58,6 +60,7 @@ from .prompts import (
     DEV_SCHEMA,
     PLAN_REVIEW_SCHEMA,
     PLAN_SCHEMA,
+    RELEASE_DESIGN_SCHEMA,
     RELEASE_SCHEMA,
     TRIAGE_SCHEMA,
     build_audit_prompt,
@@ -65,8 +68,19 @@ from .prompts import (
     build_plan_prompt,
     build_plan_review_prompt,
     build_plan_revision_prompt,
+    build_release_design_prompt,
     build_release_prompt,
     build_triage_prompt,
+)
+from .project_admin import reload_config_into, save_project_release
+from .release_design import (
+    build_release_diff,
+    compute_release_base_hash,
+    format_release_draft_markdown,
+    inspect_repo_release_context,
+    merge_release_draft,
+    resolve_release_designer_role,
+    validate_release_draft,
 )
 from .readonly_guard import ReadOnlyViolation
 from .runners import (
@@ -82,6 +96,7 @@ from .store import (
     ACTIVE_STATES,
     TERMINAL_STATES,
     TIER_SOURCE_LABELS,
+    ReleaseDraftSession,
     Task,
     TaskStore,
     _utc_now,
@@ -96,6 +111,9 @@ _APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意"
 _CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
 _RELEASE_WORDS = frozenset({"release", "发布", "确认发布", "执行发布", "重试发布"})
 _SKIP_RELEASE_WORDS = frozenset({"skip_release", "skip-release", "跳过发布", "不发了", "这次不发了", "只合并"})
+_APPLY_RELEASE_DRAFT_WORDS = frozenset({"应用", "apply", "保存", "确认应用", "确认保存"})
+_CANCEL_RELEASE_DRAFT_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了", "放弃"})
+_RELEASE_DESIGN_LINE_RE = re.compile(r"^\s*发布方案\s*[:：]\s*(\S+)(.*)$")
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
 _TRIVIAL_ACK_WORDS = frozenset({
@@ -368,6 +386,10 @@ class Orchestrator:
             sched = self.store.get_schedule(str(task_id).removeprefix("schedule-"))
             if sched:
                 project_id = sched.get("project_id")
+        elif str(task_id).startswith("reldesign--"):
+            parts = str(task_id).split("--")
+            if len(parts) >= 2 and parts[1]:
+                project_id = parts[1]
         self.store.record_token_usage(
             task_id=task_id,
             project_id=project_id,
@@ -487,8 +509,39 @@ class Orchestrator:
             self._handle_thread_reply(existing, msg)
             return
 
+        # 1.5 Check if this is a reply inside an existing release-design draft thread
+        # Must run BEFORE require_mention check so owner replies ("应用" / clarifications) need no @mention.
+        draft_session = self.store.find_release_draft_by_thread_or_root(
+            thread_id=msg.thread_id,
+            root_id=msg.root_id,
+            parent_id=msg.parent_id,
+        )
+        if draft_session is not None:
+            if msg.thread_id and not draft_session.thread_id:
+                draft_session = self.store.update_release_draft_session(
+                    draft_session.root_message_id,
+                    thread_id=msg.thread_id,
+                )
+            self._handle_release_draft_reply(draft_session, msg)
+            return
+
         # 2. Top-level message in group: require @mention when configured
         if self.cfg.feishu.require_mention and not msg.mentioned_bot:
+            return
+
+        # 2.5 Top-level release-design command (`发布方案：<project> <description>`).
+        # Must run BEFORE extract_release_instruction & regular task creation, and ONLY matches when
+        # the first non-empty line starts with `发布方案：` followed immediately by a unique project ID/alias.
+        design_cmd = self._parse_release_design_command(msg.text)
+        if design_cmd is not None:
+            if self.cfg.feishu.owner_open_id and msg.sender_open_id != self.cfg.feishu.owner_open_id:
+                log.info(
+                    "Ignoring release-design command from non-owner sender %s",
+                    msg.sender_open_id,
+                )
+                return
+            design_pid, design_text = design_cmd
+            self._handle_release_design_command(design_pid, design_text, msg)
             return
 
         lower = msg.text.strip().lower()
@@ -530,6 +583,436 @@ class Orchestrator:
             dedup_key=f"ack-{task.id}",
         )
         self.run_plan_stage(task.id, manual_tier=manual_tier)
+
+    # ------------------------------------------------------------------
+    # Release recipe natural-language drafting (Web & Feishu)
+    # ------------------------------------------------------------------
+    def _match_unique_project_token(self, token: str) -> str | None:
+        cleaned = str(token or "").strip().rstrip(":：,，。.!！")
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        for pid in self.cfg.projects:
+            if pid.lower() == low:
+                return pid
+        matched: list[str] = []
+        for pid, proj in self.cfg.projects.items():
+            names = [*(proj.aliases or ()), proj.label]
+            if any(str(n or "").strip().lower() == low for n in names if str(n or "").strip()):
+                matched.append(pid)
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    def _parse_release_design_command(self, raw_text: str) -> tuple[str, str] | None:
+        lines = str(raw_text or "").splitlines()
+        first_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if line.strip():
+                first_idx = idx
+                break
+        if first_idx is None:
+            return None
+        m = _RELEASE_DESIGN_LINE_RE.match(lines[first_idx])
+        if not m:
+            return None
+        project_id = self._match_unique_project_token(m.group(1))
+        if not project_id:
+            return None
+        rest_first = m.group(2).strip()
+        rest_lines = "\n".join(lines[first_idx + 1 :]).strip()
+        design_text = "\n".join(part for part in (rest_first, rest_lines) if part).strip()
+        return project_id, design_text
+
+    def draft_project_release(
+        self,
+        project_id: str,
+        text: str,
+        *,
+        previous_draft: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Draft an incremental project release config in read-only mode with deterministic validation."""
+        project = self.cfg.projects.get(project_id)
+        if project is None:
+            raise KeyError(f"unknown project: {project_id}")
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise ValueError("发布方案自然语言描述不能为空")
+
+        existing_release = copy.deepcopy(project.release)
+        base_hash = compute_release_base_hash(existing_release)
+        extra_findings: list[dict[str, Any]] = []
+
+        mirror_dir = self.cfg.repos_dir / project.id
+        try:
+            with self._mirror_lock(project.id):
+                mirror_dir = ensure_clean_mirror(self.cfg, project)
+        except Exception as exc:
+            log.warning("ensure_clean_mirror failed during release design for %s: %s", project.id, exc)
+            extra_findings.append({
+                "severity": "info",
+                "code": "mirror_refresh_failed",
+                "recipe": "",
+                "message": f"镜像刷新失败，已降级读取本地已有镜像（workflow 信息可能不是远端最新）：{str(exc)[:180]}",
+            })
+
+        repo_context = inspect_repo_release_context(mirror_dir)
+        role_cfg = resolve_release_designer_role(self.cfg)
+        prompt = build_release_design_prompt(
+            project=project,
+            request_text=clean_text,
+            existing_release=existing_release,
+            repo_context=repo_context,
+            previous_draft=previous_draft,
+            custom_system_prompt=role_cfg.system_prompt,
+        )
+        run_cwd = mirror_dir if mirror_dir.is_dir() else self.cfg.data_dir
+        task_id = f"reldesign--{project.id}--{uuid.uuid4().hex[:8]}"
+
+        try:
+            res = self.runner.run_structured(
+                task_id=task_id,
+                stage="release_design",
+                role_cfg=role_cfg,
+                prompt=prompt,
+                schema=RELEASE_DESIGN_SCHEMA,
+                cwd=run_cwd,
+                read_only=True,
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            log.warning("Release design returned non-JSON for %s: %s", project.id, exc)
+            extra_findings.append({
+                "severity": "warning",
+                "code": "invalid_model_output",
+                "recipe": "",
+                "message": f"模型输出未能解析为合法 JSON：{str(exc)[:200]}",
+            })
+            return {
+                "project_id": project.id,
+                "draft": None,
+                "diff": None,
+                "findings": extra_findings,
+                "questions": ["模型未返回合法 JSON 草案，请补充更明确的发布方案说明（驱动类型、workflow/命令/参数等）后重新生成。"],
+                "base_hash": base_hash,
+            }
+
+        ro_viol = getattr(res, "readonly_violation", None)
+        if ro_viol is not None:
+            warn_msg = ro_viol.format_warning(role_label="release_designer")
+            log.warning("ReadOnlyViolation during release design for %s: %s", project.id, warn_msg)
+            extra_findings.append({
+                "severity": "warning",
+                "code": "readonly_violation",
+                "recipe": "",
+                "message": warn_msg,
+            })
+
+        data = getattr(res, "data", None)
+        if not isinstance(data, dict):
+            extra_findings.append({
+                "severity": "warning",
+                "code": "invalid_model_output",
+                "recipe": "",
+                "message": "模型输出不是合法 JSON 对象",
+            })
+            return {
+                "project_id": project.id,
+                "draft": None,
+                "diff": None,
+                "findings": extra_findings,
+                "questions": ["模型未返回合法 JSON 对象，请补充更明确的发布方案说明后重新生成。"],
+                "base_hash": base_hash,
+            }
+
+        def _dedup_questions(items: list[str]) -> list[str]:
+            seen_q: set[str] = set()
+            out_q: list[str] = []
+            for item in items:
+                s = str(item or "").strip()
+                if s and s not in seen_q:
+                    seen_q.add(s)
+                    out_q.append(s)
+            return out_q
+
+        raw_questions = _dedup_questions(
+            data.get("questions") if isinstance(data.get("questions"), list) else []
+        )
+        confidence = str(data.get("confidence") or "high").strip().lower()
+        model_release = data.get("release")
+
+        if confidence == "low":
+            if not raw_questions:
+                raw_questions = ["当前信息不足或存在歧义（置信度 low），请补充具体的发布驱动、workflow 文件、参数或主机信息后重新生成。"]
+            return {
+                "project_id": project.id,
+                "draft": None,
+                "diff": None,
+                "findings": extra_findings,
+                "questions": raw_questions,
+                "base_hash": base_hash,
+            }
+
+        merge_res = merge_release_draft(existing_release, model_release)
+        if merge_res.errors or merge_res.merged is None:
+            for err in merge_res.errors:
+                extra_findings.append({
+                    "severity": "warning",
+                    "code": "invalid_recipe_json",
+                    "recipe": "",
+                    "message": err,
+                })
+            err_summary = "；".join(merge_res.errors) or "release 草案结构解析失败"
+            questions = _dedup_questions([
+                *raw_questions,
+                f"草案解析失败（{err_summary}），请补充或明确发布方案细节后重新生成。",
+            ])
+            return {
+                "project_id": project.id,
+                "draft": None,
+                "diff": None,
+                "findings": extra_findings,
+                "questions": questions,
+                "base_hash": base_hash,
+            }
+
+        val_res = validate_release_draft(
+            merge_res.merged,
+            existing_release=existing_release,
+            existing_deploy=project.deploy,
+            repo_context=repo_context,
+            touched_recipes=merge_res.touched_recipes,
+        )
+        findings = [*extra_findings, *val_res.findings]
+        questions = _dedup_questions([*raw_questions, *val_res.extra_questions])
+        diff = build_release_diff(existing_release, val_res.draft)
+        return {
+            "project_id": project.id,
+            "draft": val_res.draft,
+            "diff": diff,
+            "findings": findings,
+            "questions": questions,
+            "base_hash": base_hash,
+        }
+
+    def _handle_release_design_command(
+        self,
+        project_id: str,
+        design_text: str,
+        msg: IncomingMessage,
+    ) -> None:
+        if not design_text:
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=msg.message_id,
+                text=(
+                    f"请补充项目 `{project_id}` 的发布方案自然语言说明，例如：\n"
+                    f"`发布方案：{project_id} 新增一个 github_workflow 方案调用 release.yml 发版`"
+                ),
+                dedup_key=f"reldesign-empty-{msg.message_id}",
+            )
+            return
+        try:
+            result = self.draft_project_release(project_id, design_text)
+        except Exception as exc:
+            log.exception("Failed to draft release config for %s", project_id)
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=msg.message_id,
+                text=f"❌ 为项目 `{project_id}` 起草发布方案失败：{exc}",
+                dedup_key=f"reldesign-err-{msg.message_id}",
+            )
+            return
+
+        self.store.upsert_release_draft_session(
+            root_message_id=msg.message_id,
+            thread_id=msg.thread_id,
+            chat_id=msg.chat_id,
+            project_id=project_id,
+            base_hash=str(result.get("base_hash") or ""),
+            request_history=[design_text],
+            draft=result.get("draft"),
+            findings=result.get("findings") or [],
+            questions=result.get("questions") or [],
+            status="DRAFT",
+        )
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=msg.message_id,
+            text=format_release_draft_markdown(project_id, result),
+            dedup_key=f"reldesign-draft-{msg.message_id}",
+        )
+
+    def _handle_release_draft_reply(
+        self,
+        session: ReleaseDraftSession,
+        msg: IncomingMessage,
+    ) -> None:
+        if self.cfg.feishu.owner_open_id and msg.sender_open_id != self.cfg.feishu.owner_open_id:
+            log.info(
+                "Ignoring non-owner reply in release draft thread %s from %s",
+                session.root_message_id,
+                msg.sender_open_id,
+            )
+            return
+
+        raw_reply = msg.text.strip()
+        normalized = raw_reply.lower().strip("。！!., ")
+        if not raw_reply:
+            return
+
+        if session.status in {"APPLIED", "CANCELLED"}:
+            if normalized in _TRIVIAL_ACK_WORDS:
+                return
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=session.root_message_id,
+                text=(
+                    f"该发布方案草案会话已结束（状态：`{session.status}`）。"
+                    f"如需继续调整，请在群里重新发送 `发布方案：{session.project_id} <说明>`。"
+                ),
+                dedup_key=f"reldesign-closed-{msg.message_id}",
+            )
+            return
+
+        if normalized in _CANCEL_RELEASE_DRAFT_WORDS:
+            self.store.update_release_draft_session(session.root_message_id, status="CANCELLED")
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=session.root_message_id,
+                text=f"已取消项目 `{session.project_id}` 的发布方案草案，未改动任何配置。",
+                dedup_key=f"reldesign-cancel-{msg.message_id}",
+            )
+            return
+
+        if normalized in _APPLY_RELEASE_DRAFT_WORDS:
+            draft = session.draft
+            if not isinstance(draft, dict):
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=session.root_message_id,
+                    text="⚠️ 当前会话没有可应用的发布方案草案，请先回复补充说明生成草案。",
+                    dedup_key=f"reldesign-nodraft-{msg.message_id}",
+                )
+                return
+
+            project = self.cfg.projects.get(session.project_id)
+            if project is None:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=session.root_message_id,
+                    text=f"❌ 项目 `{session.project_id}` 已不存在于配置中，无法应用草案。",
+                    dedup_key=f"reldesign-noproj-{msg.message_id}",
+                )
+                return
+
+            current_hash = compute_release_base_hash(project.release)
+            if session.base_hash and current_hash != session.base_hash:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=session.root_message_id,
+                    text=(
+                        f"⚠️ 拒绝应用：项目 `{project.id}` 的发布配置在起草后已被外部修改（配置哈希已变更）。\n"
+                        "为防止盲目覆盖他人改动，请在本话题回复补充说明以基于最新配置重新生成草案。"
+                    ),
+                    dedup_key=f"reldesign-stale-{msg.message_id}",
+                )
+                return
+
+            stored_blockers = [f for f in session.findings if f.get("severity") == "blocker"]
+            diff_preview = build_release_diff(project.release, draft)
+            touched_names = set(diff_preview.get("added") or []) | set(diff_preview.get("modified") or [])
+            val_res = validate_release_draft(
+                draft,
+                existing_release=project.release,
+                existing_deploy=project.deploy,
+                repo_context=inspect_repo_release_context(self.cfg.repos_dir / project.id),
+                touched_recipes=touched_names,
+            )
+            all_blockers = [f for f in val_res.findings if f.get("severity") == "blocker"]
+            if not all_blockers and stored_blockers:
+                all_blockers = stored_blockers
+            if all_blockers:
+                blocker_lines = "\n".join(f"- [阻断] {b.get('message', '')}" for b in all_blockers)
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=session.root_message_id,
+                    text=(
+                        f"🛑 拦截保存：项目 `{project.id}` 的发布方案草案仍存在阻断项，不允许应用：\n"
+                        f"{blocker_lines}\n\n请在本话题回复调整方案重新生成，或回复 `取消` 放弃。"
+                    ),
+                    dedup_key=f"reldesign-blocked-{msg.message_id}",
+                )
+                return
+
+            cfg_path = self.cfg.config_path or (self.cfg.data_dir / "config.yaml")
+            try:
+                save_project_release(cfg_path, project.id, val_res.draft)
+                reload_config_into(self, cfg_path)
+            except Exception as exc:
+                log.exception("Failed to save release config for %s", project.id)
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=session.root_message_id,
+                    text=f"❌ 保存项目 `{project.id}` 发布方案失败：{exc}",
+                    dedup_key=f"reldesign-saveerr-{msg.message_id}",
+                )
+                return
+
+            self.store.update_release_draft_session(
+                session.root_message_id,
+                draft=val_res.draft,
+                base_hash=compute_release_base_hash(val_res.draft),
+                status="APPLIED",
+            )
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=session.root_message_id,
+                text=(
+                    f"✅ 已保存项目 `{project.id}` 的发布方案并热生效"
+                    f"（默认方案：`{val_res.draft.get('default')}`，共 {len(val_res.draft.get('recipes') or {})} 个方案）。"
+                ),
+                dedup_key=f"reldesign-applied-{msg.message_id}",
+            )
+            return
+
+        # Follow-up clarification / refinement inside draft thread
+        if normalized in _TRIVIAL_ACK_WORDS:
+            return
+        history = [*session.request_history, raw_reply]
+        combined_text = "\n\n".join(
+            f"[第 {idx} 轮需求] {item}" for idx, item in enumerate(history, 1)
+        )
+        try:
+            result = self.draft_project_release(
+                session.project_id,
+                combined_text,
+                previous_draft=session.draft,
+            )
+        except Exception as exc:
+            log.exception("Failed to redraft release config for %s", session.project_id)
+            self.notifier.post(
+                role="supervisor",
+                parent_message_id=session.root_message_id,
+                text=f"❌ 重新起草项目 `{session.project_id}` 发布方案失败：{exc}",
+                dedup_key=f"reldesign-redrafterr-{msg.message_id}",
+            )
+            return
+
+        self.store.update_release_draft_session(
+            session.root_message_id,
+            base_hash=str(result.get("base_hash") or ""),
+            request_history=history,
+            draft=result.get("draft"),
+            findings=result.get("findings") or [],
+            questions=result.get("questions") or [],
+            status="DRAFT",
+        )
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=session.root_message_id,
+            text=format_release_draft_markdown(session.project_id, result),
+            dedup_key=f"reldesign-redraft-{msg.message_id}",
+        )
 
     def _handle_thread_reply(self, task: Task, msg: IncomingMessage) -> None:
         normalized = msg.text.strip().lower().strip("。！!., ")
