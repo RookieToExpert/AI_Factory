@@ -46,6 +46,20 @@ class ModelRateLimitError(RuntimeError):
         self.had_progress = had_progress
 
 
+def quota_pool_key(cli: str, model: str) -> str:
+    """Return the upstream quota pool key for rate-limit blacklisting."""
+    cli_norm = str(cli or "").strip().lower()
+    model_str = str(model or "").strip()
+    model_lower = model_str.lower()
+    if cli_norm == "agy":
+        if model_lower.startswith("gemini"):
+            return "agy:gemini"
+        if model_lower.startswith(("claude", "gpt")):
+            return "agy:claude_gpt"
+        return f"agy:{model_str}"
+    return cli_norm
+
+
 @dataclass
 class TokenUsage:
     input_tokens: int = 0
@@ -786,7 +800,7 @@ class CLIRunner:
         candidates = [role_cfg, *role_cfg.fallback]
         last_cap_err: Exception | None = None
         last_rate_limit_err: ModelRateLimitError | None = None
-        rate_limited_clis: set[str] = set()
+        rate_limited_pools: set[str] = set()
         any_progress = False
         max_consec_no_progress = 2
         no_progress_backoffs = (15,)
@@ -831,14 +845,15 @@ class CLIRunner:
                         images=images if total_resumes == 0 else None,
                     )
                 except ModelRateLimitError as exc:
-                    # Account/IP 429 or retry-limit exhaustion: stop immediately for this CLI
-                    # to avoid hammering the same provider/account with retry storms.
+                    # Account/pool 429 or retry-limit exhaustion: stop immediately for this quota pool
+                    # to avoid hammering the same provider/pool with retry storms.
                     last_rate_limit_err = exc
                     any_progress = any_progress or exc.had_progress
-                    rate_limited_clis.add(candidate.cli)
+                    pool_key = quota_pool_key(candidate.cli, candidate.model)
+                    rate_limited_pools.add(pool_key)
                     log.warning(
-                        "Upstream rate limit hit on %s/%s (progress=%s); halting same-CLI retries: %s",
-                        candidate.cli, candidate.model, exc.had_progress, exc,
+                        "Upstream rate limit hit on %s/%s (pool=%s, progress=%s); halting same-pool retries: %s",
+                        candidate.cli, candidate.model, pool_key, exc.had_progress, exc,
                     )
                     return None
                 except ModelCapacityError as exc:
@@ -895,7 +910,8 @@ class CLIRunner:
         self._attempt_usage_tls.sink = attempt_usages
         try:
             for idx, candidate in enumerate(candidates):
-                if candidate.cli in rate_limited_clis:
+                cand_pool = quota_pool_key(candidate.cli, candidate.model)
+                if cand_pool in rate_limited_pools:
                     continue
                 stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
                 res = _run_candidate(
@@ -914,9 +930,12 @@ class CLIRunner:
                     final_result = res
                     return res
 
-                nxt = next((c for c in candidates[idx + 1 :] if c.cli not in rate_limited_clis), None)
+                nxt = next(
+                    (c for c in candidates[idx + 1 :] if quota_pool_key(c.cli, c.model) not in rate_limited_pools),
+                    None,
+                )
                 if nxt is not None:
-                    reason_err = last_rate_limit_err if candidate.cli in rate_limited_clis else last_cap_err
+                    reason_err = last_rate_limit_err if cand_pool in rate_limited_pools else last_cap_err
                     log.warning(
                         "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
                         candidate.cli, candidate.model, reason_err, nxt.cli, nxt.model, nxt.effort,
@@ -932,7 +951,7 @@ class CLIRunner:
             # cool down once and give the top preferred model one comeback pass.
             if (
                 role_cfg.cli == "codex"
-                and role_cfg.cli not in rate_limited_clis
+                and quota_pool_key(role_cfg.cli, role_cfg.model) not in rate_limited_pools
                 and last_cap_err is not None
                 and len(candidates) > 1
             ):
@@ -1222,6 +1241,9 @@ class CLIRunner:
             "exceeded retry limit",
             "too many requests",
             "rate_limit_exceeded",
+            "resource_exhausted",
+            "quota exceeded",
+            "quota_exceeded",
         )
         capacity_markers = (
             "selected model is at capacity",

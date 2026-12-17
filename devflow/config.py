@@ -143,7 +143,26 @@ class TierOverrideConfig:
     plan_review: bool | None = None
     dev_effort: str | None = None
     audit_mode: str | None = None       # full | diff_only
+    audit_cli: str | None = None
+    audit_model: str | None = None
+    audit_effort: str | None = None
+    release_model: str | None = None
+    release_effort: str | None = None
     effort_preset: str | None = None    # heavy | fast | None
+
+
+DEFAULT_ESCALATION_TEST_PATH_GLOBS: tuple[str, ...] = (
+    "tests/**",
+    "test/**",
+    "**/tests/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/*_test.go",
+    "**/*.test.ts",
+    "**/*.test.js",
+    "**/*.spec.ts",
+    "**/*.spec.js",
+)
 
 
 @dataclass(frozen=True)
@@ -152,6 +171,8 @@ class EscalationConfig:
     max_lines_S: int = 120
     max_files_M: int = 10
     max_lines_M: int = 600
+    escalated_effort_preset: str | None = None
+    test_path_globs: tuple[str, ...] = DEFAULT_ESCALATION_TEST_PATH_GLOBS
 
 
 @dataclass(frozen=True)
@@ -306,6 +327,11 @@ def resolve_tier_policy(cfg: AppConfig, tier: str) -> TierOverrideConfig:
             plan_review=custom.plan_review if custom and custom.plan_review is not None else False,
             dev_effort=custom.dev_effort if custom and custom.dev_effort else "medium",
             audit_mode=custom.audit_mode if custom and custom.audit_mode else "diff_only",
+            audit_cli=custom.audit_cli if custom and custom.audit_cli else None,
+            audit_model=custom.audit_model if custom and custom.audit_model else None,
+            audit_effort=custom.audit_effort if custom and custom.audit_effort else None,
+            release_model=custom.release_model if custom and custom.release_model else None,
+            release_effort=custom.release_effort if custom and custom.release_effort else None,
             effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else None,
         )
     if t == "L":
@@ -316,6 +342,11 @@ def resolve_tier_policy(cfg: AppConfig, tier: str) -> TierOverrideConfig:
             plan_review=custom.plan_review if custom and custom.plan_review is not None else True,
             dev_effort=custom.dev_effort if custom and custom.dev_effort else None,
             audit_mode=custom.audit_mode if custom and custom.audit_mode else "full",
+            audit_cli=custom.audit_cli if custom and custom.audit_cli else None,
+            audit_model=custom.audit_model if custom and custom.audit_model else None,
+            audit_effort=custom.audit_effort if custom and custom.audit_effort else None,
+            release_model=custom.release_model if custom and custom.release_model else None,
+            release_effort=custom.release_effort if custom and custom.release_effort else None,
             effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else "heavy",
         )
     return TierOverrideConfig(
@@ -325,6 +356,11 @@ def resolve_tier_policy(cfg: AppConfig, tier: str) -> TierOverrideConfig:
         plan_review=custom.plan_review if custom and custom.plan_review is not None else False,
         dev_effort=custom.dev_effort if custom and custom.dev_effort else None,
         audit_mode=custom.audit_mode if custom and custom.audit_mode else "full",
+        audit_cli=custom.audit_cli if custom and custom.audit_cli else None,
+        audit_model=custom.audit_model if custom and custom.audit_model else None,
+        audit_effort=custom.audit_effort if custom and custom.audit_effort else None,
+        release_model=custom.release_model if custom and custom.release_model else None,
+        release_effort=custom.release_effort if custom and custom.release_effort else None,
         effort_preset=custom.effort_preset if custom and custom.effort_preset is not None else None,
     )
 
@@ -463,14 +499,37 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             plan_review=bool(t_val["plan_review"]) if t_val.get("plan_review") is not None else None,
             dev_effort=str(t_val["dev_effort"]).strip() if t_val.get("dev_effort") else None,
             audit_mode=raw_audit_mode,
+            audit_cli=str(t_val["audit_cli"]).strip() if t_val.get("audit_cli") else None,
+            audit_model=str(t_val["audit_model"]).strip() if t_val.get("audit_model") else None,
+            audit_effort=str(t_val["audit_effort"]).strip() if t_val.get("audit_effort") else None,
+            release_model=str(t_val["release_model"]).strip() if t_val.get("release_model") else None,
+            release_effort=str(t_val["release_effort"]).strip() if t_val.get("release_effort") else None,
             effort_preset=effort_preset,
         )
     esc_raw = p_raw.get("escalation") or {}
+    raw_esc_preset = esc_raw.get("escalated_effort_preset")
+    escalated_effort_preset = (
+        str(raw_esc_preset).strip().lower()
+        if raw_esc_preset is not None and str(raw_esc_preset).strip()
+        else None
+    )
+    if "test_path_globs" in esc_raw and esc_raw["test_path_globs"] is not None:
+        raw_test_globs = esc_raw["test_path_globs"]
+        if isinstance(raw_test_globs, (list, tuple)):
+            test_path_globs = tuple(str(x).strip() for x in raw_test_globs if str(x).strip())
+        elif isinstance(raw_test_globs, str):
+            test_path_globs = (raw_test_globs.strip(),) if raw_test_globs.strip() else ()
+        else:
+            test_path_globs = DEFAULT_ESCALATION_TEST_PATH_GLOBS
+    else:
+        test_path_globs = DEFAULT_ESCALATION_TEST_PATH_GLOBS
     escalation = EscalationConfig(
         max_files_S=int(esc_raw.get("max_files_S", 3)),
         max_lines_S=int(esc_raw.get("max_lines_S", 120)),
         max_files_M=int(esc_raw.get("max_files_M", 10)),
         max_lines_M=int(esc_raw.get("max_lines_M", 600)),
+        escalated_effort_preset=escalated_effort_preset,
+        test_path_globs=test_path_globs,
     )
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),

@@ -197,6 +197,78 @@ def match_sensitive_paths(files: tuple[str, ...] | list[str], patterns: tuple[st
     return matched
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX-style path glob (supporting `**`, `*`, `?`) into a regex."""
+    pat = str(pattern).strip().replace("\\", "/").lstrip("./")
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _partition_diff_stats(
+    stats: DiffStats,
+    test_path_globs: tuple[str, ...] | list[str],
+) -> tuple[int, int, int]:
+    """Split DiffStats into (prod_file_count, prod_total_lines, test_total_lines)."""
+    compiled = [_glob_to_regex(p) for p in test_path_globs if str(p).strip()]
+
+    def _is_test(raw_path: str) -> bool:
+        if not compiled:
+            return False
+        norm = str(raw_path).strip().replace("\\", "/").lstrip("./")
+        if not norm:
+            return False
+        return any(rx.match(norm) for rx in compiled)
+
+    if stats.file_stats:
+        prod_files = 0
+        prod_lines = 0
+        test_lines = 0
+        for path, added, deleted in stats.file_stats:
+            lines = added + deleted
+            if _is_test(path):
+                test_lines += lines
+            else:
+                prod_files += 1
+                prod_lines += lines
+        return prod_files, prod_lines, test_lines
+
+    if not stats.files:
+        return stats.file_count, stats.total_lines, 0
+    prod_file_list = [f for f in stats.files if not _is_test(f)]
+    if not prod_file_list:
+        return 0, 0, stats.total_lines
+    return len(prod_file_list), stats.total_lines, 0
+
+
+def _is_auto_escalated_L(task: Task) -> bool:
+    """Return True when the task's current L tier was reached via auto_escalation."""
+    if task.effective_tier != "L":
+        return False
+    for entry in reversed(task.tier_history_list):
+        if isinstance(entry, dict) and str(entry.get("to") or "").strip().upper() == "L":
+            return str(entry.get("source") or "").strip() == "auto_escalation"
+    return False
+
+
 def _count_review_responses(responses: list[str]) -> tuple[int, int]:
     """Count adopted vs rejected items from supervisor's review_responses list."""
     adopted = 0
@@ -838,8 +910,17 @@ class Orchestrator:
             return self.cfg.role_with_preset(role, task.preset), None, False
         policy = resolve_tier_policy(self.cfg, task.effective_tier)
         if role == "release":
-            return self.cfg.role_with_preset("release", task.preset), policy, True
-        effective_preset = policy.effort_preset if policy.effort_preset is not None else task.preset
+            base = self.cfg.role_with_preset("release", task.preset)
+            new_model = policy.release_model or base.model
+            new_effort = policy.release_effort or base.effort
+            if (new_model, new_effort) != (base.model, base.effort):
+                base = replace(base, model=new_model, effort=new_effort)
+            return base, policy, True
+        if _is_auto_escalated_L(task):
+            esc_preset = self.cfg.pipeline.escalation.escalated_effort_preset
+            effective_preset = esc_preset if esc_preset is not None else task.preset
+        else:
+            effective_preset = policy.effort_preset if policy.effort_preset is not None else task.preset
         base = self.cfg.role_with_preset(role, effective_preset)
         if role == "supervisor":
             new_cli = policy.supervisor_cli or base.cli
@@ -849,6 +930,12 @@ class Orchestrator:
                 base = replace(base, cli=new_cli, model=new_model, effort=new_effort)
         elif role == "dev" and policy.dev_effort:
             base = replace(base, effort=policy.dev_effort)
+        elif role == "audit":
+            new_cli = policy.audit_cli or base.cli
+            new_model = policy.audit_model or base.model
+            new_effort = policy.audit_effort or base.effort
+            if (new_cli, new_model, new_effort) != (base.cli, base.model, base.effort):
+                base = replace(base, cli=new_cli, model=new_model, effort=new_effort)
         return base, policy, True
 
     def _list_mirror_top_level(self, project: ProjectConfig | None, *, mirror_dir: Path | None = None) -> list[str]:
@@ -1273,22 +1360,27 @@ class Orchestrator:
         sensitive_hits = match_sensitive_paths(stats.files, project.sensitive_paths)
         esc = self.cfg.pipeline.escalation
         cur = task.effective_tier
+        prod_file_count, prod_total_lines, test_total_lines = _partition_diff_stats(
+            stats, esc.test_path_globs
+        )
 
         target = cur
         reason = ""
         if sensitive_hits:
             target = "L"
             reason = f"命中敏感路径：{', '.join(sensitive_hits[:5])}"
-        elif stats.file_count > esc.max_files_M or stats.total_lines > esc.max_lines_M:
+        elif prod_file_count > esc.max_files_M or prod_total_lines > esc.max_lines_M:
             target = "L"
             reason = (
-                f"改动规模超 M 阈值（{stats.file_count} 文件 / {stats.total_lines} 行，"
+                f"改动规模超 M 阈值（业务 {prod_file_count} 文件 / {prod_total_lines} 行"
+                f"（另有测试 {test_total_lines} 行未计入），"
                 f"上限 {esc.max_files_M} 文件 / {esc.max_lines_M} 行）"
             )
-        elif cur == "S" and (stats.file_count > esc.max_files_S or stats.total_lines > esc.max_lines_S):
+        elif cur == "S" and (prod_file_count > esc.max_files_S or prod_total_lines > esc.max_lines_S):
             target = "M"
             reason = (
-                f"改动规模超 S 阈值（{stats.file_count} 文件 / {stats.total_lines} 行，"
+                f"改动规模超 S 阈值（业务 {prod_file_count} 文件 / {prod_total_lines} 行"
+                f"（另有测试 {test_total_lines} 行未计入），"
                 f"上限 {esc.max_files_S} 文件 / {esc.max_lines_S} 行）"
             )
 
@@ -1323,6 +1415,9 @@ class Orchestrator:
                 "reason": reason,
                 "file_count": stats.file_count,
                 "total_lines": stats.total_lines,
+                "prod_file_count": prod_file_count,
+                "prod_total_lines": prod_total_lines,
+                "test_total_lines": test_total_lines,
                 "sensitive_hits": sensitive_hits,
             },
         )
@@ -2523,7 +2618,7 @@ class Orchestrator:
                                 dedup_key=f"rebased-{new_sha[:8]}",
                             )
 
-                    rel_role = self.cfg.role_with_preset("release", task.preset)
+                    rel_role, _, _ = self._resolve_role_for_tier(task, "release", project)
                     release_cwd = wt_path
                     if not last_diff_text and wt_path and (wt_path / ".git").exists() and base_sha and task.head_sha:
                         try:

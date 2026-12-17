@@ -11,15 +11,17 @@ import yaml
 
 from devflow.config import (
     AppConfig,
+    DEFAULT_ESCALATION_TEST_PATH_GLOBS,
     EscalationConfig,
     PipelineConfig,
     ProjectConfig,
     RoleConfig,
     TierOverrideConfig,
     load_config,
+    resolve_tier_policy,
 )
 from devflow.export_static import export_static_snapshot, parse_snapshot_js
-from devflow.git_ops import DiffStats, TestReport, get_diff_numstat
+from devflow.git_ops import DiffStats, TestReport, get_diff_numstat, parse_diff_text_stats
 from devflow.pipeline import (
     Orchestrator,
     extract_tier,
@@ -1008,3 +1010,397 @@ def test_legacy_db_idempotent_migration_backfills_title_and_finished_at(tmp_path
     reopened = store_again.update_task("DF-0102-001", status="PLANNING")
     assert reopened.finished_at is None
     assert store.get_task("DF-0102-001").status == "PLANNING"
+
+
+def test_tier_audit_override_and_fallback_preserved(tmp_path: Path):
+    audit_fb = (
+        RoleConfig("audit", "codex", "gpt-6.1-sol", "high", 60),
+        RoleConfig("audit", "codex", "gpt-6-sol", "high", 60),
+    )
+    cfg = _cfg_with_tiering(
+        tmp_path,
+        triage=True,
+        tiers={
+            "S": TierOverrideConfig(
+                audit_model="gpt-6.1-sol",
+                audit_effort="low",
+            ),
+            "M": TierOverrideConfig(
+                audit_cli="agy",
+                audit_model="gemini-4-neon-high",
+            ),
+            "L": TierOverrideConfig(),
+        },
+    )
+    roles = dict(cfg.roles)
+    roles["audit"] = replace(roles["audit"], fallback=audit_fb)
+    cfg = replace(cfg, roles=roles)
+
+    # resolve_tier_policy passes through audit_* in all three S/M/L branches
+    p_s = resolve_tier_policy(cfg, "S")
+    assert p_s.audit_cli is None
+    assert p_s.audit_model == "gpt-6.1-sol"
+    assert p_s.audit_effort == "low"
+
+    p_m = resolve_tier_policy(cfg, "M")
+    assert p_m.audit_cli == "agy"
+    assert p_m.audit_model == "gemini-4-neon-high"
+    assert p_m.audit_effort is None
+
+    p_l = resolve_tier_policy(cfg, "L")
+    assert p_l.audit_cli is None
+    assert p_l.audit_model is None
+    assert p_l.audit_effort is None
+
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    proj = cfg.projects["rayctl"]
+
+    # S tier: overrides audit model & effort, preserves cli and fallback tuple
+    t_s = store.create_task(chat_id="c", root_message_id="m-aud-s", thread_id=None, project_id="rayctl", request_text="fix", preset=None)
+    t_s = store.update_task(t_s.id, tier="S")
+    role_s, _, active_s = orch._resolve_role_for_tier(t_s, "audit", proj)
+    assert active_s is True
+    assert role_s.cli == "codex"
+    assert role_s.model == "gpt-6.1-sol"
+    assert role_s.effort == "low"
+    assert role_s.fallback == audit_fb
+
+    # M tier: overrides audit cli & model, keeps base effort and fallback tuple
+    t_m = store.create_task(chat_id="c", root_message_id="m-aud-m", thread_id=None, project_id="rayctl", request_text="feat", preset=None)
+    t_m = store.update_task(t_m.id, tier="M")
+    role_m, _, active_m = orch._resolve_role_for_tier(t_m, "audit", proj)
+    assert active_m is True
+    assert role_m.cli == "agy"
+    assert role_m.model == "gemini-4-neon-high"
+    assert role_m.effort == "high"
+    assert role_m.fallback == audit_fb
+
+    # Unconfigured tier overrides leave audit role untouched
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    cfg_plain = _cfg_with_tiering(plain_dir, triage=True, tiers={})
+    roles_plain = dict(cfg_plain.roles)
+    roles_plain["audit"] = replace(roles_plain["audit"], fallback=audit_fb)
+    cfg_plain = replace(cfg_plain, roles=roles_plain)
+    store_plain = TaskStore(cfg_plain.db_path)
+    orch_plain = Orchestrator(cfg_plain, store_plain, FakeNotifier(cfg_plain.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    t_plain = store_plain.create_task(chat_id="c", root_message_id="m-aud-plain", thread_id=None, project_id="rayctl", request_text="fix", preset=None)
+    t_plain = store_plain.update_task(t_plain.id, tier="S")
+    role_plain, _, _ = orch_plain._resolve_role_for_tier(t_plain, "audit", cfg_plain.projects["rayctl"])
+    assert role_plain.cli == "codex"
+    assert role_plain.model == "gpt-6.2-sol"
+    assert role_plain.effort == "high"
+    assert role_plain.fallback == audit_fb
+
+
+def test_auto_escalated_L_does_not_switch_to_heavy_while_triage_L_does(tmp_path: Path):
+    base_cfg = _cfg_with_tiering(
+        tmp_path,
+        triage=True,
+        plan_review=False,
+        escalation=EscalationConfig(
+            max_files_S=2,
+            max_lines_S=20,
+            max_files_M=4,
+            max_lines_M=50,
+            escalated_effort_preset=None,
+        ),
+    )
+    roles = dict(base_cfg.roles)
+    roles["dev"] = replace(roles["dev"], effort="medium")
+    roles["audit"] = replace(roles["audit"], effort="medium")
+    presets = dict(base_cfg.effort_presets)
+    presets["heavy"] = {
+        "supervisor": "xhigh",
+        "plan_reviewer": "xhigh",
+        "dev": "xhigh",
+        "audit": "xhigh",
+        "release": "high",
+    }
+    presets["fast"] = {
+        "supervisor": "low",
+        "dev": "low",
+        "audit": "low",
+        "release": "low",
+    }
+    cfg = replace(base_cfg, roles=roles, effort_presets=presets)
+    store = TaskStore(cfg.db_path)
+
+    # 1. Auto-escalated S -> L: supplemental plan-review still runs, but audit & rework dev do NOT switch to heavy ("xhigh")
+    runner_esc = _RecordingRunner([
+        {"tier": "S", "reason": "看似小改", "risk_flags": []},
+        _ok_plan(),
+        _ok_dev("changed 5 prod files"),
+        {"status": "approve", "summary": "补充复核通过", "issues": []},
+        {"status": "changes_requested", "summary": "需要补处理边界", "blocking_issues": ["handle nil"], "non_blocking_notes": [], "question": ""},
+        _ok_dev("fixed nil case"),
+        _ok_audit(),
+        _ok_release(),
+    ])
+    orch_esc = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner_esc, registry=ProcessRegistry())
+    wt_esc = tmp_path / "wt-auto-l"
+    wt_esc.mkdir()
+    big_stats = DiffStats(
+        files=("a.go", "b.go", "c.go", "d.go", "e.go"),
+        file_count=5,
+        lines_added=60,
+        lines_deleted=10,
+        file_stats=(("a.go", 12, 2), ("b.go", 12, 2), ("c.go", 12, 2), ("d.go", 12, 2), ("e.go", 12, 2)),
+    )
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt_esc, "devflow/autol", "base1")),
+        patch(
+            "devflow.pipeline.commit_worktree_changes",
+            side_effect=[
+                ("head-1", "diff --git a/a.go b/a.go\n+x\n", "hash-1"),
+                ("head-2", "diff --git a/a.go b/a.go\n+y\n", "hash-2"),
+            ],
+        ),
+        patch("devflow.pipeline.get_diff_numstat", return_value=big_stats),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(31, "https://github.com/x/y/pull/31")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged-autol"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch_esc.handle_incoming(_msg("m-autol", "rayctl tweak helper"))
+        orch_esc.handle_incoming(_msg("m-autol-go", "go", root_id="m-autol", mentioned=False))
+
+    assert [c["stage"] for c in runner_esc.calls] == [
+        "triage", "plan", "dev-r1", "plan-review", "audit-r1", "dev-r2", "audit-r2", "release",
+    ]
+    by_stage = {c["stage"]: c for c in runner_esc.calls}
+    assert by_stage["audit-r1"]["effort"] == "medium"
+    assert by_stage["dev-r2"]["effort"] == "medium"
+    assert by_stage["audit-r2"]["effort"] == "medium"
+
+    # Explicit escalated_effort_preset="fast" overrides preset for auto-escalated L
+    t_autol = store.find_by_thread_or_root(thread_id=None, root_id="m-autol", parent_id=None)
+    assert t_autol is not None and t_autol.tier == "L"
+    cfg_fast_esc = replace(
+        cfg,
+        pipeline=replace(
+            cfg.pipeline,
+            escalation=replace(cfg.pipeline.escalation, escalated_effort_preset="fast"),
+        ),
+    )
+    orch_fast_esc = Orchestrator(cfg_fast_esc, store, FakeNotifier(cfg.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    dev_fast_role, _, _ = orch_fast_esc._resolve_role_for_tier(t_autol, "dev", cfg.projects["rayctl"])
+    audit_fast_role, _, _ = orch_fast_esc._resolve_role_for_tier(t_autol, "audit", cfg.projects["rayctl"])
+    assert dev_fast_role.effort == "low"
+    assert audit_fast_role.effort == "low"
+
+    # 2. Triage directly判 L: dev & audit MUST still use heavy ("xhigh")
+    runner_tri_l = _RecordingRunner([
+        {"tier": "L", "reason": "核心架构改造", "risk_flags": ["architecture"]},
+        _ok_plan(),
+        {"status": "approve", "summary": "方案通过", "issues": []},
+        _ok_dev("refactored"),
+        _ok_audit(),
+        _ok_release(),
+    ])
+    orch_tri_l = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner_tri_l, registry=ProcessRegistry())
+    wt_tri = tmp_path / "wt-tri-l"
+    wt_tri.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt_tri, "devflow/tril", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head-t", "diff --git a/a.go b/a.go\n+x\n", "hash-t")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(32, "https://github.com/x/y/pull/32")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged-tril"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch_tri_l.handle_incoming(_msg("m-tril", "rayctl redesign scheduler"))
+        orch_tri_l.handle_incoming(_msg("m-tril-go", "go", root_id="m-tril", mentioned=False))
+
+    by_stage_tri = {c["stage"]: c for c in runner_tri_l.calls}
+    assert by_stage_tri["dev-r1"]["effort"] == "xhigh"
+    assert by_stage_tri["audit-r1"]["effort"] == "xhigh"
+
+
+def test_release_tier_override_model_and_effort(tmp_path: Path):
+    rel_fb = (RoleConfig("release", "codex", "gpt-6.2-sol", "medium", 60),)
+    cfg = _cfg_with_tiering(
+        tmp_path,
+        triage=True,
+        tiers={
+            "S": TierOverrideConfig(release_model="gpt-6.1-mini", release_effort="low"),
+            "M": TierOverrideConfig(release_effort="medium"),
+            "L": TierOverrideConfig(release_model="gpt-6.2-sol", release_effort="high"),
+        },
+    )
+    roles = dict(cfg.roles)
+    roles["release"] = replace(roles["release"], fallback=rel_fb)
+    cfg = replace(cfg, roles=roles)
+
+    assert resolve_tier_policy(cfg, "S").release_model == "gpt-6.1-mini"
+    assert resolve_tier_policy(cfg, "S").release_effort == "low"
+    assert resolve_tier_policy(cfg, "M").release_model is None
+    assert resolve_tier_policy(cfg, "M").release_effort == "medium"
+    assert resolve_tier_policy(cfg, "L").release_model == "gpt-6.2-sol"
+    assert resolve_tier_policy(cfg, "L").release_effort == "high"
+
+    store = TaskStore(cfg.db_path)
+    runner = _RecordingRunner([
+        {"tier": "S", "reason": "小改", "risk_flags": []},
+        _ok_plan(),
+        _ok_dev(),
+        _ok_audit(),
+        _ok_release(),
+    ])
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner, registry=ProcessRegistry())
+    wt = tmp_path / "wt-rel-tier"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/rel-s", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head-r", "diff --git a/a.go b/a.go\n+1\n", "hash-r")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(33, "https://github.com/x/y/pull/33")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged-r"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("m-rel-s", "rayctl fix typo"))
+        orch.handle_incoming(_msg("m-rel-s-go", "go", root_id="m-rel-s", mentioned=False))
+
+    rel_call = next(c for c in runner.calls if c["stage"] == "release")
+    assert rel_call["model"] == "gpt-6.1-mini"
+    assert rel_call["effort"] == "low"
+
+    # Direct check: fallback preserved and inactive tiering keeps legacy behavior
+    task_s = store.find_by_thread_or_root(thread_id=None, root_id="m-rel-s", parent_id=None)
+    assert task_s is not None
+    resolved_rel, _, active = orch._resolve_role_for_tier(task_s, "release", cfg.projects["rayctl"])
+    assert active is True
+    assert resolved_rel.fallback == rel_fb
+
+    off_dir = tmp_path / "off"
+    off_dir.mkdir()
+    cfg_off = _cfg_with_tiering(off_dir, triage=False, tiers={})
+    store_off = TaskStore(cfg_off.db_path)
+    orch_off = Orchestrator(cfg_off, store_off, FakeNotifier(cfg_off.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    t_off = store_off.create_task(chat_id="c", root_message_id="m-rel-off", thread_id=None, project_id="rayctl", request_text="fix", preset="fast")
+    rel_off, pol_off, active_off = orch_off._resolve_role_for_tier(t_off, "release", cfg_off.projects["rayctl"])
+    assert active_off is False and pol_off is None
+    assert rel_off == cfg_off.role_with_preset("release", "fast")
+
+
+def _make_unified_diff(file_line_counts: list[tuple[str, int]]) -> str:
+    chunks: list[str] = []
+    for path, count in file_line_counts:
+        chunks.append(f"diff --git a/{path} b/{path}")
+        chunks.append(f"--- a/{path}")
+        chunks.append(f"+++ b/{path}")
+        for idx in range(count):
+            chunks.append(f"+line_{idx} = {idx}")
+    return "\n".join(chunks) + "\n"
+
+
+def test_escalation_excludes_test_files_but_keeps_sensitive_paths_in_tests(tmp_path: Path):
+    # 1. Verify fallback unified diff text parser tracks per-file lines accurately
+    diff_s_ok = _make_unified_diff([("devflow/app.py", 38), ("tests/test_app.py", 104)])
+    parsed = parse_diff_text_stats(diff_s_ok)
+    assert parsed.file_count == 2
+    assert parsed.total_lines == 142
+    assert parsed.file_stats == (("devflow/app.py", 38, 0), ("tests/test_app.py", 104, 0))
+
+    cfg = _cfg_with_tiering(
+        tmp_path,
+        triage=True,
+        escalation=EscalationConfig(max_files_S=3, max_lines_S=120, max_files_M=10, max_lines_M=600),
+    )
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    proj = cfg.projects["rayctl"]
+    non_git_wt = tmp_path / "wt-nogit"
+    non_git_wt.mkdir()
+
+    # 2. 1 prod file (38 lines) + tests/ (104 lines) -> total 142 > 120, but prod within S threshold -> stays S
+    t1 = store.create_task(chat_id="c", root_message_id="m-excl-1", thread_id=None, project_id="rayctl", request_text="fix", preset=None)
+    t1 = store.update_task(t1.id, tier="S")
+    t1_after, _ = orch._maybe_escalate_after_dev(t1, proj, non_git_wt, "base", "head", diff_s_ok, 1)
+    assert t1_after.tier == "S"
+    assert not any(e["kind"] == "tier_escalated" for e in store.list_events(t1.id))
+
+    # 3. 4 prod files (40 lines) + tests/ (80 lines) -> prod files > 3 -> escalates S -> M with prod/test breakdown in reason
+    diff_s_to_m = _make_unified_diff([
+        ("devflow/a.py", 10),
+        ("devflow/b.py", 10),
+        ("devflow/c.py", 10),
+        ("devflow/d.py", 10),
+        ("tests/test_abcd.py", 80),
+    ])
+    t2 = store.create_task(chat_id="c", root_message_id="m-excl-2", thread_id=None, project_id="rayctl", request_text="feat", preset=None)
+    t2 = store.update_task(t2.id, tier="S")
+    t2_after, _ = orch._maybe_escalate_after_dev(t2, proj, non_git_wt, "base", "head", diff_s_to_m, 1)
+    assert t2_after.tier == "M"
+    assert "业务 4 文件 / 40 行（另有测试 80 行未计入）" in (t2_after.tier_reason or "")
+    esc_ev = next(e for e in store.list_events(t2.id) if e["kind"] == "tier_escalated")
+    assert "业务 4 文件 / 40 行（另有测试 80 行未计入）" in (esc_ev["summary"] + (esc_ev.get("payload_json") or ""))
+
+    # 4. Sensitive path inside tests/ STILL escalates to L
+    proj_sens = replace(proj, sensitive_paths=("tests/test_secret.py",))
+    diff_sens_test = _make_unified_diff([("tests/test_secret.py", 10)])
+    runner_sens = _RecordingRunner([{"status": "approve", "summary": "ok", "issues": []}])
+    orch_sens = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=runner_sens, registry=ProcessRegistry())
+    t3 = store.create_task(chat_id="c", root_message_id="m-excl-3", thread_id=None, project_id="rayctl", request_text="test", preset=None)
+    t3 = store.update_task(t3.id, tier="S")
+    t3_after, _ = orch_sens._maybe_escalate_after_dev(t3, proj_sens, non_git_wt, "base", "head", diff_sens_test, 1)
+    assert t3_after.tier == "L"
+    assert "tests/test_secret.py" in (t3_after.tier_reason or "")
+
+    # 5. Real git repo `get_diff_numstat` populates per-file `file_stats`
+    wt_git = tmp_path / "wt-git-numstat"
+    wt_git.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=wt_git, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=wt_git, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=wt_git, check=True, capture_output=True)
+    (wt_git / "src").mkdir()
+    (wt_git / "tests").mkdir()
+    (wt_git / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (wt_git / "tests" / "test_main.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=wt_git, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=wt_git, check=True, capture_output=True)
+    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt_git, check=True, capture_output=True, text=True).stdout.strip()
+
+    (wt_git / "src" / "main.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    (wt_git / "tests" / "test_main.py").write_text("def test_x():\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=wt_git, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "update"], cwd=wt_git, check=True, capture_output=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt_git, check=True, capture_output=True, text=True).stdout.strip()
+
+    git_stats = get_diff_numstat(cfg, wt_git, base_sha, head_sha)
+    assert dict((p, (a, d)) for p, a, d in git_stats.file_stats) == {
+        "src/main.py": (2, 1),
+        "tests/test_main.py": (3, 1),
+    }
+
+    # 6. config.example.yaml loads new tier/escalation/fallback fields & legacy config loads with defaults
+    example_cfg = load_config(Path(__file__).parents[1] / "config.example.yaml")
+    assert example_cfg.pipeline.tiers["S"].audit_model == "gpt-6.1-sol"
+    assert example_cfg.pipeline.tiers["S"].release_effort == "low"
+    assert example_cfg.pipeline.tiers["M"].audit_model == "gpt-6.2-sol"
+    assert example_cfg.pipeline.tiers["M"].release_effort == "medium"
+    assert example_cfg.pipeline.escalation.escalated_effort_preset is None
+    assert example_cfg.pipeline.escalation.test_path_globs == DEFAULT_ESCALATION_TEST_PATH_GLOBS
+    assert [(fb.cli, fb.model, fb.effort) for fb in example_cfg.roles["supervisor"].fallback] == [
+        ("agy", "gemini-4-neon-high", "high"),
+        ("agy", "claude-opus-5-5-high", "high"),
+        ("codex", "gpt-6.3-astra", "high"),
+    ]
+
+    legacy_path, _ = _write_temp_config(tmp_path / "legacy_cfg")
+    legacy_cfg = load_config(legacy_path)
+    assert legacy_cfg.pipeline.escalation.escalated_effort_preset is None
+    assert legacy_cfg.pipeline.escalation.test_path_globs == DEFAULT_ESCALATION_TEST_PATH_GLOBS

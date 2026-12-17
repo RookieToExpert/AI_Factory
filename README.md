@@ -15,10 +15,10 @@ cp config.example.yaml config.yaml
 
 ## 配置模型
 
-- `roles` 定义任意数量的 Bot，可设置 CLI、模型、能力模式、回退模型和系统提示词。
+- `roles` 定义任意数量的 Bot，可设置 CLI、模型、能力模式、回退模型（限流时按额度池拉黑：`agy` 中 `gemini-*` 与 `claude-*/gpt-*` 分属独立池，其他 CLI 按 CLI 分池，同池跳过、跨池继续回退）和系统提示词。
 - `projects` 定义仓库、测试命令、默认工作流和部署驱动。
 - `workflows` 定义由 agent、测试、人审、合并和部署步骤组成的可复用链路。
-- `pipeline` 控制审批、分诊与复核：启用交叉复核需同时配置 `plan_review: true` 与 `plan_reviewer` 角色；启用分诊需 `triage: true` 与 `triage` 角色；按默认分档，交叉复核只在 L 档执行，可用 `pipeline.tiers.M.plan_review: true` 让 M 档也复核。
+- `pipeline` 控制审批、分诊、分档与复核：启用交叉复核需同时配置 `plan_review: true` 与 `plan_reviewer` 角色；启用分诊需 `triage: true` 与 `triage` 角色；`pipeline.tiers` 可按 S/M/L 覆盖 `supervisor_*`、`dev_effort`、`audit_cli|model|effort|mode`、`release_model|effort` 与 `plan_review`（默认仅 L 档执行方案复核）；`pipeline.escalation` 控制开发后自动升档阈值，默认通过 `test_path_globs` 排除测试文件（敏感路径仍对全部文件生效），且 `escalated_effort_preset` 默认为 `null`（自动升至 L 时沿用任务原 preset 而不切 `heavy`）。
 - `none`、`command`、`ssh_artifact`、`github_workflow` 提供无部署、命令部署、通用构建上传部署以及 GitHub Actions 发布编排能力。
 
 ## 发布方案（Release Recipes）

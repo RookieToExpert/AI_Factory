@@ -29,6 +29,7 @@ class DiffStats:
     file_count: int
     lines_added: int
     lines_deleted: int
+    file_stats: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def total_lines(self) -> int:
@@ -272,23 +273,36 @@ def _normalize_numstat_path(raw_path: str) -> str:
 def parse_diff_text_stats(diff_text: str) -> DiffStats:
     """Fallback diff statistics parser from unified diff text when git numstat is unavailable."""
     if not diff_text:
-        return DiffStats(files=(), file_count=0, lines_added=0, lines_deleted=0)
+        return DiffStats(files=(), file_count=0, lines_added=0, lines_deleted=0, file_stats=())
     files: list[str] = []
-    seen: set[str] = set()
+    per_file: dict[str, list[int]] = {}
+    current_file: str | None = None
     added = 0
     deleted = 0
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
             path = m.group(2) if m else line.removeprefix("diff --git ").strip()
-            if path and path not in seen:
-                seen.add(path)
-                files.append(path)
+            current_file = path or None
+            if current_file and current_file not in per_file:
+                per_file[current_file] = [0, 0]
+                files.append(current_file)
         elif line.startswith("+") and not line.startswith("+++"):
             added += 1
+            if current_file and current_file in per_file:
+                per_file[current_file][0] += 1
         elif line.startswith("-") and not line.startswith("---"):
             deleted += 1
-    return DiffStats(files=tuple(files), file_count=len(files), lines_added=added, lines_deleted=deleted)
+            if current_file and current_file in per_file:
+                per_file[current_file][1] += 1
+    file_stats = tuple((f, per_file[f][0], per_file[f][1]) for f in files)
+    return DiffStats(
+        files=tuple(files),
+        file_count=len(files),
+        lines_added=added,
+        lines_deleted=deleted,
+        file_stats=file_stats,
+    )
 
 
 def get_diff_numstat(
@@ -311,6 +325,7 @@ def get_diff_numstat(
             )
             if proc.returncode == 0:
                 files: list[str] = []
+                file_stats_list: list[tuple[str, int, int]] = []
                 added_total = 0
                 deleted_total = 0
                 for raw_line in proc.stdout.splitlines():
@@ -321,17 +336,19 @@ def get_diff_numstat(
                         continue
                     add_s, del_s, path_s = parts
                     norm_path = _normalize_numstat_path(path_s)
+                    add_n = int(add_s) if add_s.isdigit() else 0
+                    del_n = int(del_s) if del_s.isdigit() else 0
+                    added_total += add_n
+                    deleted_total += del_n
                     if norm_path:
                         files.append(norm_path)
-                    if add_s.isdigit():
-                        added_total += int(add_s)
-                    if del_s.isdigit():
-                        deleted_total += int(del_s)
+                        file_stats_list.append((norm_path, add_n, del_n))
                 return DiffStats(
                     files=tuple(files),
                     file_count=len(files),
                     lines_added=added_total,
                     lines_deleted=deleted_total,
+                    file_stats=tuple(file_stats_list),
                 )
         except Exception:
             pass

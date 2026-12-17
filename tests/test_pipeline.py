@@ -19,7 +19,14 @@ from devflow.config import (
 from devflow.feishu import IncomingMessage, Notifier, _split_feishu_chunks, parse_message_text
 from devflow.git_ops import TestReport
 from devflow.pipeline import Orchestrator, _eligible_warm_dev_session, extract_preset
-from devflow.runners import CLIRunner, ModelCapacityError, ModelRateLimitError, ProcessRegistry, RunResult
+from devflow.runners import (
+    CLIRunner,
+    ModelCapacityError,
+    ModelRateLimitError,
+    ProcessRegistry,
+    RunResult,
+    quota_pool_key,
+)
 from devflow.store import TaskStore
 
 
@@ -859,6 +866,157 @@ def test_rate_limit_429_halts_same_cli_storm_and_allows_cross_cli_failover(tmp_p
     assert res.cli == "agy"
     assert seen_cross == ["codex/gpt-6.2-astra", "agy/gemini-4-neon-high"]
     mock_sleep2.assert_not_called()
+
+
+def test_quota_pool_key_branches():
+    assert quota_pool_key("agy", "gemini-4-carbon-high") == "agy:gemini"
+    assert quota_pool_key("agy", "gemini-4-neon-high") == "agy:gemini"
+    assert quota_pool_key("agy", "claude-opus-5-5-high") == "agy:claude_gpt"
+    assert quota_pool_key("agy", "gpt-6.3-astra") == "agy:claude_gpt"
+    assert quota_pool_key("agy", "other-model") == "agy:other-model"
+    assert quota_pool_key("codex", "gpt-6.2-astra") == "codex"
+    assert quota_pool_key("codex", "gpt-6.2-sol") == "codex"
+    assert quota_pool_key("claude", "claude-opus-5-5") == "claude"
+
+
+def test_quota_pool_level_failover_across_and_within_agy_pools(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    runner = CLIRunner(cfg, ProcessRegistry())
+
+    # 1. agy/gemini rate-limited -> fails over to agy/claude (different quota pool!)
+    cross_pool_role = RoleConfig(
+        "supervisor", "agy", "gemini-4-carbon-high", "high", 60, 30, 30,
+        fallback=(
+            RoleConfig("supervisor", "agy", "claude-opus-5-5-high", "high", 60, 30, 30),
+            RoleConfig("supervisor", "codex", "gpt-6.3-astra", "high", 60, 30, 30),
+        ),
+    )
+    seen_cross_pool: list[str] = []
+    failover_pairs: list[tuple[str, str]] = []
+
+    def run_cross_pool(*, role_cfg, **kwargs):
+        seen_cross_pool.append(f"{role_cfg.cli}/{role_cfg.model}")
+        if role_cfg.model == "gemini-4-carbon-high":
+            raise ModelRateLimitError("RESOURCE_EXHAUSTED: quota exceeded", had_progress=False)
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+        )
+
+    with patch.object(runner, "_run_once", side_effect=run_cross_pool), patch("devflow.runners.time.sleep") as mock_sleep:
+        res = runner.run_structured(
+            task_id="T-POOL-1",
+            stage="plan",
+            role_cfg=cross_pool_role,
+            prompt="plan",
+            schema={"type": "object"},
+            cwd=tmp_path,
+            on_failover=lambda cur, nxt, _reason: failover_pairs.append(
+                (f"{cur.cli}/{cur.model}", f"{nxt.cli}/{nxt.model}")
+            ),
+        )
+    assert res.cli == "agy" and res.model == "claude-opus-5-5-high"
+    assert seen_cross_pool == ["agy/gemini-4-carbon-high", "agy/claude-opus-5-5-high"]
+    assert failover_pairs == [("agy/gemini-4-carbon-high", "agy/claude-opus-5-5-high")]
+    mock_sleep.assert_not_called()
+
+    # 2. agy/gemini rate-limited -> same-pool agy/gemini-4-neon-high MUST be skipped
+    same_pool_only_role = RoleConfig(
+        "supervisor", "agy", "gemini-4-carbon-high", "high", 60, 30, 30,
+        fallback=(
+            RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60, 30, 30),
+        ),
+    )
+    seen_same_pool: list[str] = []
+
+    def fail_gemini(*, role_cfg, **kwargs):
+        seen_same_pool.append(f"{role_cfg.cli}/{role_cfg.model}")
+        raise ModelRateLimitError("quota_exceeded", had_progress=False)
+
+    with patch.object(runner, "_run_once", side_effect=fail_gemini), patch("devflow.runners.time.sleep") as mock_sleep2:
+        with pytest.raises(ModelRateLimitError):
+            runner.run_structured(
+                task_id="T-POOL-2",
+                stage="plan",
+                role_cfg=same_pool_only_role,
+                prompt="plan",
+                schema={"type": "object"},
+                cwd=tmp_path,
+            )
+    assert seen_same_pool == ["agy/gemini-4-carbon-high"]
+    mock_sleep2.assert_not_called()
+
+    # 3. agy/gemini rate-limited -> skips agy/gemini-4-neon-high and jumps directly to agy/claude-opus-5-5-high;
+    #    then if claude also hits rate-limit -> skips agy/gpt (same claude_gpt pool) and hits codex
+    full_chain_role = RoleConfig(
+        "supervisor", "agy", "gemini-4-carbon-high", "high", 60, 30, 30,
+        fallback=(
+            RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60, 30, 30),
+            RoleConfig("supervisor", "agy", "claude-opus-5-5-high", "high", 60, 30, 30),
+            RoleConfig("supervisor", "agy", "gpt-6.3-astra", "high", 60, 30, 30),
+            RoleConfig("supervisor", "codex", "gpt-6.3-astra", "high", 60, 30, 30),
+        ),
+    )
+    seen_chain: list[str] = []
+
+    def run_chain(*, role_cfg, **kwargs):
+        seen_chain.append(f"{role_cfg.cli}/{role_cfg.model}")
+        if role_cfg.cli == "agy":
+            raise ModelRateLimitError("RESOURCE_EXHAUSTED", had_progress=False)
+        return RunResult(
+            data={"status": "ok"},
+            raw_output="{}",
+            duration_sec=1.0,
+            cli=role_cfg.cli,
+            model=role_cfg.model,
+            effort=role_cfg.effort,
+        )
+
+    with patch.object(runner, "_run_once", side_effect=run_chain), patch("devflow.runners.time.sleep"):
+        res_chain = runner.run_structured(
+            task_id="T-POOL-3",
+            stage="plan",
+            role_cfg=full_chain_role,
+            prompt="plan",
+            schema={"type": "object"},
+            cwd=tmp_path,
+        )
+    assert res_chain.cli == "codex" and res_chain.model == "gpt-6.3-astra"
+    assert seen_chain == [
+        "agy/gemini-4-carbon-high",
+        "agy/claude-opus-5-5-high",
+        "codex/gpt-6.3-astra",
+    ]
+
+
+@pytest.mark.parametrize("err_text", ["RESOURCE_EXHAUSTED", "Quota Exceeded", "quota_exceeded"])
+def test_exec_detects_quota_rate_limit_markers_in_agy_error_result(tmp_path: Path, err_text: str):
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"print(json.dumps({{'event': 'result', 'result': {{'status': 'ERROR', 'error': {err_text!r}}}}}), flush=True)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    runner = CLIRunner(_make_cfg(tmp_path), ProcessRegistry())
+    with pytest.raises(ModelRateLimitError):
+        runner._exec(
+            task_id="T-RL-MARKER",
+            argv=[str(fake_agy)],
+            cwd=tmp_path,
+            env={},
+            timeout_sec=15,
+            idle_timeout_sec=10,
+            heartbeat_sec=0,
+            live_log=tmp_path / "agy.live.log",
+        )
 
 
 def test_codex_argv_disables_apps_and_service_tier_is_opt_in(tmp_path: Path):

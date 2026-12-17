@@ -57,9 +57,16 @@ roles:
     idle_timeout_sec: 180
     timeout_sec: 1200
     heartbeat_sec: 180
+    # 额度池级拉黑：限流时仅拉黑同额度池（agy 中 gemini-* 与 claude-*/gpt-* 分属独立池，codex 共用一池），同池跳过、跨池继续回退
     fallback:
       - cli: agy
         model: gemini-4-neon-high
+        effort: high
+      - cli: agy
+        model: claude-opus-5-5-high
+        effort: high
+      - cli: codex
+        model: gpt-6.3-astra
         effort: high
   # 方案交叉复核角色（只读核实 supervisor 产出的 Plan；pipeline.plan_review: true 时生效）
   plan_reviewer:
@@ -145,19 +152,37 @@ pipeline:
       plan_review: false
       dev_effort: medium
       audit_mode: diff_only
+      audit_model: gpt-6.1-sol
+      release_effort: low
     M:
       plan_review: false
       audit_mode: full
+      audit_model: gpt-6.2-sol
+      release_effort: medium
     L:
       plan_review: true
       audit_mode: full
       effort_preset: heavy
-  # 开发后自动兜底升档阈值（按 base_sha..head_sha 的改动文件数和增删总行数统计，只升不降）
+  # 开发后自动兜底升档阈值（按 base_sha..head_sha 中非测试业务文件的改动数与增删总行数统计，只升不降；敏感路径仍对全部文件生效）
   escalation:
     max_files_S: 3
     max_lines_S: 120
     max_files_M: 10
     max_lines_M: 600
+    # 自动升档至 L 后的 effort_preset 覆盖（null 表示沿用 task.preset 不切 heavy；可写 "heavy" 或 "fast"）
+    escalated_effort_preset: null
+    # 升档规模统计时排除的测试文件路径 glob 列表（敏感路径仍覆盖测试文件）
+    test_path_globs:
+      - "tests/**"
+      - "test/**"
+      - "**/tests/**"
+      - "**/test_*.py"
+      - "**/*_test.py"
+      - "**/*_test.go"
+      - "**/*.test.ts"
+      - "**/*.test.js"
+      - "**/*.spec.ts"
+      - "**/*.spec.js"
   max_rework: 2
   merge_method: squash
   abort_on_empty_diff: true
