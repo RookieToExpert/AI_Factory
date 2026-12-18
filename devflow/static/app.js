@@ -435,6 +435,54 @@ function closeModal() {
   $("#modal-body").innerHTML = "";
 }
 
+function bindBackdropDismiss(backdrop, onDismiss, root = typeof document !== "undefined" ? document : null) {
+  if (!backdrop || typeof onDismiss !== "function") return () => {};
+  const usePointer = (typeof window !== "undefined" && "PointerEvent" in window) || typeof PointerEvent !== "undefined";
+  const downEvent = usePointer ? "pointerdown" : "mousedown";
+  const upEvent = usePointer ? "pointerup" : "mouseup";
+  const listenerTarget = root && typeof root.addEventListener === "function" ? root : backdrop;
+  let pointerDownOnBackdrop = false;
+  let pointerUpOnBackdrop = false;
+
+  const isPrimaryEvent = (e) => (e.button == null || e.button === 0) && e.isPrimary !== false;
+  const reset = () => {
+    pointerDownOnBackdrop = false;
+    pointerUpOnBackdrop = false;
+  };
+  const onDown = (e) => {
+    if (!isPrimaryEvent(e)) {
+      reset();
+      return;
+    }
+    pointerDownOnBackdrop = e.target === backdrop;
+    pointerUpOnBackdrop = false;
+  };
+  const onUp = (e) => {
+    if (!isPrimaryEvent(e)) {
+      reset();
+      return;
+    }
+    pointerUpOnBackdrop = e.target === backdrop;
+  };
+  const onClick = (e) => {
+    const shouldDismiss = pointerDownOnBackdrop && pointerUpOnBackdrop && e.target === backdrop;
+    reset();
+    if (shouldDismiss) onDismiss();
+  };
+
+  listenerTarget.addEventListener(downEvent, onDown, true);
+  listenerTarget.addEventListener(upEvent, onUp, true);
+  if (usePointer) listenerTarget.addEventListener("pointercancel", reset, true);
+  backdrop.addEventListener("click", onClick);
+
+  return () => {
+    listenerTarget.removeEventListener(downEvent, onDown, true);
+    listenerTarget.removeEventListener(upEvent, onUp, true);
+    if (usePointer) listenerTarget.removeEventListener("pointercancel", reset, true);
+    backdrop.removeEventListener("click", onClick);
+  };
+}
+
 function stopSSE() {
   if (state.sse) {
     state.sse.close();
@@ -3113,11 +3161,9 @@ function bindGlobalEvents() {
     }
   });
   $("#drawer-close").onclick = closeDrawer;
-  $("#drawer-backdrop").onclick = closeDrawer;
+  bindBackdropDismiss($("#drawer-backdrop"), () => closeDrawer());
   $("#modal-close").onclick = closeModal;
-  $("#modal-backdrop").onclick = (e) => {
-    if (e.target.id === "modal-backdrop") closeModal();
-  };
+  bindBackdropDismiss($("#modal-backdrop"), () => closeModal());
   $("#login-form").onsubmit = (e) => {
     e.preventDefault();
     const submit = e.target.querySelector("[type=submit]");
