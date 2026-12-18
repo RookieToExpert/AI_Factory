@@ -1365,3 +1365,173 @@ eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf(
 });
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_backdrop_dismiss_prevents_drag_selection_close_in_node():
+    """Dragging text out of modal/drawer onto backdrop must not dismiss overlays, while direct clicks, X, and Esc still do."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+function makeNode(id) {
+  const listeners = new Map();
+  return {
+    id,
+    onclick: null,
+    onsubmit: null,
+    addEventListener(type, fn, capture = false) {
+      const key = `${type}:${Boolean(capture)}`;
+      if (!listeners.has(key)) listeners.set(key, []);
+      listeners.get(key).push(fn);
+    },
+    removeEventListener(type, fn, capture = false) {
+      const key = `${type}:${Boolean(capture)}`;
+      const list = listeners.get(key);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatch(type, event = {}, capture = false) {
+      const key = `${type}:${Boolean(capture)}`;
+      const list = [...(listeners.get(key) || [])];
+      for (const fn of list) fn(event);
+    },
+  };
+}
+
+const document = makeNode("document");
+const windowListeners = new Map();
+const window = {
+  PointerEvent: function PointerEvent() {},
+  addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  },
+  dispatch(type, event) {
+    for (const fn of [...(windowListeners.get(type) || [])]) fn(event);
+  },
+};
+
+const nodes = {
+  "#btn-refresh": makeNode("btn-refresh"),
+  "#btn-theme": makeNode("btn-theme"),
+  "#btn-logout": makeNode("btn-logout"),
+  "#drawer-close": makeNode("drawer-close"),
+  "#drawer-backdrop": makeNode("drawer-backdrop"),
+  "#modal-close": makeNode("modal-close"),
+  "#modal-backdrop": makeNode("modal-backdrop"),
+  "#login-form": makeNode("login-form"),
+};
+const $ = (sel) => nodes[sel] || null;
+const $$ = () => [];
+
+const modalCalls = [];
+const drawerCalls = [];
+let topOverlayClosed = 0;
+const closeModal = (...args) => modalCalls.push(args);
+const closeDrawer = (...args) => drawerCalls.push(args);
+const closeTopOverlay = () => { topOverlayClosed += 1; return true; };
+const overlayStack = [];
+const FOCUSABLE = "button,input";
+const state = { tab: "tasks", theme: "dark", auth: {} };
+const localStorage = { setItem() {} };
+const stopBoardPoll = () => {};
+const setHash = () => {};
+const render = () => {};
+const withBusy = (_btn, fn) => fn();
+const applyTheme = () => {};
+const api = async () => ({});
+const showLogin = () => {};
+const hideLogin = () => {};
+const loadAuthAndChrome = async () => true;
+const toast = () => {};
+
+eval(source.slice(source.indexOf("function bindBackdropDismiss("), source.indexOf("function stopSSE(")));
+eval(source.slice(source.indexOf("function bindGlobalEvents("), source.indexOf("function handleHashChange(")));
+
+bindGlobalEvents();
+
+const modalBackdrop = nodes["#modal-backdrop"];
+const drawerBackdrop = nodes["#drawer-backdrop"];
+const modalDialog = makeNode("dialog");
+const modalInput = makeNode("input");
+const modalTextarea = makeNode("textarea");
+const drawerPanel = makeNode("drawer");
+
+function firePointerGesture(downTarget, upTarget, clickTarget, opts = {}) {
+  const downEvt = { target: downTarget, button: opts.button ?? 0, isPrimary: opts.isPrimary ?? true };
+  document.dispatch("pointerdown", downEvt, true);
+  if (opts.cancel) {
+    document.dispatch("pointercancel", { target: downTarget }, true);
+  } else {
+    const upEvt = { target: upTarget, button: opts.upButton ?? opts.button ?? 0, isPrimary: opts.isPrimary ?? true };
+    document.dispatch("pointerup", upEvt, true);
+  }
+  if (clickTarget) {
+    clickTarget.dispatch("click", { target: clickTarget }, false);
+  }
+}
+
+// (1) Drag-select from <input> and <textarea> inside modal to #modal-backdrop -> must NOT closeModal
+firePointerGesture(modalInput, modalBackdrop, modalBackdrop);
+firePointerGesture(modalTextarea, modalBackdrop, modalBackdrop);
+assert.equal(modalCalls.length, 0);
+
+// (2) Press on #modal-backdrop and drag into .dialog then release -> must NOT closeModal
+firePointerGesture(modalBackdrop, modalDialog, modalBackdrop);
+assert.equal(modalCalls.length, 0);
+
+// (3) Press and release directly on #modal-backdrop -> MUST closeModal with no event arg
+firePointerGesture(modalBackdrop, modalBackdrop, modalBackdrop);
+assert.equal(modalCalls.length, 1);
+assert.equal(modalCalls[0].length, 0);
+
+// (4) Right-click / middle-click / non-primary pointer / pointercancel -> must NOT closeModal
+firePointerGesture(modalBackdrop, modalBackdrop, modalBackdrop, { button: 2 });
+firePointerGesture(modalBackdrop, modalBackdrop, modalBackdrop, { button: 1 });
+firePointerGesture(modalBackdrop, modalBackdrop, modalBackdrop, { isPrimary: false });
+firePointerGesture(modalBackdrop, modalBackdrop, modalBackdrop, { cancel: true });
+assert.equal(modalCalls.length, 1);
+
+// (5) #drawer-backdrop sibling interaction: press backdrop -> release in drawer, then press in drawer -> release on backdrop -> no stale state
+firePointerGesture(drawerBackdrop, drawerPanel, null);
+firePointerGesture(drawerPanel, drawerBackdrop, drawerBackdrop);
+assert.equal(drawerCalls.length, 0);
+
+// Direct click on #drawer-backdrop -> MUST closeDrawer with no event arg
+firePointerGesture(drawerBackdrop, drawerBackdrop, drawerBackdrop);
+assert.equal(drawerCalls.length, 1);
+assert.equal(drawerCalls[0].length, 0);
+
+// (6) X close buttons and Escape shortcut remain intact
+nodes["#modal-close"].onclick();
+assert.equal(modalCalls.length, 2);
+nodes["#drawer-close"].onclick();
+assert.equal(drawerCalls.length, 2);
+
+let escPrevented = false;
+window.dispatch("keydown", { key: "Escape", preventDefault() { escPrevented = true; } });
+assert.equal(topOverlayClosed, 1);
+assert.equal(escPrevented, true);
+
+// Bonus: fallback to mousedown/mouseup when PointerEvent is unavailable
+delete window.PointerEvent;
+const fallbackRoot = makeNode("fallback-root");
+const fallbackBackdrop = makeNode("fallback-backdrop");
+const fallbackChild = makeNode("fallback-child");
+let fallbackDismissed = 0;
+bindBackdropDismiss(fallbackBackdrop, () => { fallbackDismissed += 1; }, fallbackRoot);
+
+fallbackRoot.dispatch("mousedown", { target: fallbackChild, button: 0 }, true);
+fallbackRoot.dispatch("mouseup", { target: fallbackBackdrop, button: 0 }, true);
+fallbackBackdrop.dispatch("click", { target: fallbackBackdrop }, false);
+assert.equal(fallbackDismissed, 0);
+
+fallbackRoot.dispatch("mousedown", { target: fallbackBackdrop, button: 0 }, true);
+fallbackRoot.dispatch("mouseup", { target: fallbackBackdrop, button: 0 }, true);
+fallbackBackdrop.dispatch("click", { target: fallbackBackdrop }, false);
+assert.equal(fallbackDismissed, 1);
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
