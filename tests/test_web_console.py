@@ -1009,6 +1009,410 @@ def test_queued_task_visibility_across_board_overview_tasks_and_detail(tmp_path:
         handle.stop()
 
 
+def test_board_project_filter_counts_history_utc8_ts_and_tier_dedup(tmp_path: Path):
+    """Verify project-filtered board stats, UTC+8 half-open [ts_from, ts_to) history filter, and tier_metrics dedup."""
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=False)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    # Seed tasks across two projects (`rayctl` vs `other_proj`)
+    t_ray_plan = store.create_task(chat_id="c", root_message_id="p1-1", thread_id=None, project_id="rayctl", request_text="r1", preset=None)
+    store.update_task(t_ray_plan.id, status="DEVELOPING")
+
+    t_ray_go = store.create_task(chat_id="c", root_message_id="p1-2", thread_id=None, project_id="rayctl", request_text="r2", preset=None)
+    store.update_task(t_ray_go.id, status="AWAITING_GO")
+
+    t_ray_rel = store.create_task(chat_id="c", root_message_id="p1-3", thread_id=None, project_id="rayctl", request_text="r3", preset=None)
+    store.update_task(t_ray_rel.id, status="AWAITING_RELEASE")
+
+    t_ray_need = store.create_task(chat_id="c", root_message_id="p1-4", thread_id=None, project_id="rayctl", request_text="r4", preset=None)
+    store.update_task(t_ray_need.id, status="NEEDS_USER")
+
+    t_ray_rf = store.create_task(chat_id="c", root_message_id="p1-5", thread_id=None, project_id="rayctl", request_text="r5", preset=None)
+    store.update_task(t_ray_rf.id, status="RELEASE_FAILED", finished_at="2026-12-24T16:30:00Z")  # 2026-12-25 00:30:00 UTC+8
+
+    t_ray_done_prev = store.create_task(chat_id="c", root_message_id="p1-6", thread_id=None, project_id="rayctl", request_text="r6", preset=None)
+    store.update_task(t_ray_done_prev.id, status="DONE", finished_at="2026-12-24T15:59:59Z")  # 2026-12-24 23:59:59 UTC+8
+
+    t_ray_done_next = store.create_task(chat_id="c", root_message_id="p1-7", thread_id=None, project_id="rayctl", request_text="r7", preset=None)
+    store.update_task(t_ray_done_next.id, status="DONE", finished_at="2026-12-25T16:00:00Z")  # 2026-12-26 00:00:00 UTC+8
+
+    t_other_dev = store.create_task(chat_id="c", root_message_id="p2-1", thread_id=None, project_id="other_proj", request_text="o1", preset=None)
+    store.update_task(t_other_dev.id, status="DEVELOPING")
+
+    t_other_go = store.create_task(chat_id="c", root_message_id="p2-2", thread_id=None, project_id="other_proj", request_text="o2", preset=None)
+    store.update_task(t_other_go.id, status="AWAITING_GO")
+
+    t_other_done = store.create_task(chat_id="c", root_message_id="p2-3", thread_id=None, project_id="other_proj", request_text="o3", preset=None)
+    store.update_task(t_other_done.id, status="DONE", finished_at="2026-12-24T20:00:00Z")
+
+    # Seed duplicate tier_outcome events for the same task (RELEASE_FAILED -> retry -> DONE)
+    store.record_token_usage(
+        task_id=t_ray_done_prev.id,
+        project_id="rayctl",
+        stage="dev",
+        step_label="dev-r1",
+        cli="codex",
+        model="gpt-6.2-astra",
+        uncached_input_tokens=1000,
+        cached_input_tokens=4000,
+        output_tokens=500,
+        duration_sec=20.0,
+        log_file="20261224-150000-dev-codex.live.log",
+    )
+    store.log_event(
+        t_ray_done_prev.id,
+        "RELEASING",
+        "tier_outcome",
+        "RELEASE_FAILED",
+        {"tier": "M", "final_status": "RELEASE_FAILED", "total_duration_sec": 30.0, "rework_count": 1, "escalated": False},
+    )
+    store.log_event(
+        t_ray_done_prev.id,
+        "DONE",
+        "tier_outcome",
+        "DONE",
+        {"tier": "M", "final_status": "DONE", "total_duration_sec": 45.0, "rework_count": 1, "escalated": True},
+    )
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        # 1. Unfiltered board sees all tasks across both projects
+        code, board_all, _ = _http_json(f"{base}/api/board")
+        assert code == 200
+        assert board_all["active_tasks"] == 2
+        assert board_all["attention_tasks"] == 4
+        assert board_all["terminal_total"] == 4
+
+        # 2. Project-filtered board counts match `rayctl` strictly
+        code, board_ray, _ = _http_json(f"{base}/api/board?project_id=rayctl")
+        assert code == 200
+        assert board_ray["active_tasks"] == 1
+        assert board_ray["attention_tasks"] == 3  # AWAITING_GO + AWAITING_RELEASE + NEEDS_USER
+        assert board_ray["counts"].get("AWAITING_GO") == 1
+        assert board_ray["counts"].get("AWAITING_RELEASE") == 1
+        assert board_ray["counts"].get("NEEDS_USER") == 1
+        assert board_ray["counts"].get("RELEASE_FAILED") == 1
+        assert board_ray["counts"].get("DONE") == 2
+        assert board_ray["terminal_total"] == 3
+        assert sum(board_ray["counts"].values()) == 7
+
+        # 3. UTC+8 local day 2026-12-25 -> [2026-12-24T16:00:00Z, 2026-12-25T16:00:00Z)
+        code, day_res, _ = _http_json(
+            f"{base}/api/tasks?scope=terminal&paged=1&project_id=rayctl"
+            "&ts_from=2026-12-24T16:00:00Z&ts_to=2026-12-25T16:00:00Z"
+        )
+        assert code == 200
+        assert day_res["total"] == 1
+        assert [item["id"] for item in day_res["items"]] == [t_ray_rf.id]
+
+        # Offset ISO timestamps (+08:00) also normalized accurately
+        code, day_res_tz, _ = _http_json(
+            f"{base}/api/tasks?scope=terminal&paged=1&project_id=rayctl"
+            "&ts_from=2026-12-25T00:00:00%2B08:00&ts_to=2026-12-26T00:00:00%2B08:00"
+        )
+        assert code == 200 and [item["id"] for item in day_res_tz["items"]] == [t_ray_rf.id]
+
+        # Invalid/naive ts_from or ts_to rejected with 400
+        for bad in ("ts_from=2026-12-25T00:00:00", "ts_to=not-a-date", "ts_from=2026-12-25"):
+            code, _, _ = _http_json(f"{base}/api/tasks?{bad}")
+            assert code == 400, f"expected 400 for {bad}, got {code}"
+
+        # Legacy date_from/date_to still works
+        code, legacy_res, _ = _http_json(
+            f"{base}/api/tasks?scope=terminal&paged=1&project_id=rayctl&date_from=2026-12-24&date_to=2026-12-24"
+        )
+        assert code == 200
+        assert {item["id"] for item in legacy_res["items"]} == {t_ray_rf.id, t_ray_done_prev.id}
+
+        # 4. _tier_metrics deduplicates by task_id (uses latest DONE tier_outcome, does not double-count task or tokens)
+        code, tiers, _ = _http_json(f"{base}/api/metrics/tiers")
+        assert code == 200
+        assert tiers["M"]["tasks"] == 1
+        assert tiers["M"]["avg_duration_sec"] == 45.0
+        assert tiers["M"]["escalated_count"] == 1
+        assert tiers["M"]["avg_tokens"] == 5500
+        assert tiers["M"]["avg_non_cached_tokens"] == 1500
+    finally:
+        handle.stop()
+
+
+def test_log_ordering_pagination_sse_resume_terminal_eof_and_backfill(tmp_path: Path):
+    """Verify YYYYMMDD-HHMMSS log naming/ordering, bounded pagination, SSE resume/EOF, and backfill compatibility."""
+    import os
+    import threading
+    import time
+    from devflow.safe_files import list_task_log_files, read_log_page
+
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=False)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    task = store.create_task(chat_id="c", root_message_id="log-1", thread_id=None, project_id="rayctl", request_text="logs", preset=None)
+    tdir = cfg.logs_dir / task.id
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Mixed legacy HHMMSS + new YYYYMMDD-HHMMSS + cross-midnight ordering even with identical mtime
+    f_legacy = tdir / "235950-dev-codex.live.log"
+    f_day1 = tdir / "20261225-235955-dev-codex.live.log"
+    f_day2 = tdir / "20261226-000120-dev-codex.live.log"
+    f_day2_retry = tdir / "20261226-000120-dev-codex-2.live.log"
+    for p in (f_legacy, f_day1, f_day2, f_day2_retry):
+        p.write_text("[00:01:20 OUT] hello\n", encoding="utf-8")
+        os.utime(p, (1700000000, 1700000000))
+    ordered = [p.name for p in list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=True)]
+    assert ordered == [f_legacy.name, f_day1.name, f_day2.name, f_day2_retry.name]
+
+    # 2. backfill_token_usage_from_logs parses YYYYMMDD-HHMMSS without polluting step_label
+    f_day2_retry.write_text(
+        '[00:01:20 OUT] {"event":"result","result":{"status":"OK","usage":{"input_tokens":120,"cache_read_tokens":80,"output_tokens":40}}}\n',
+        encoding="utf-8",
+    )
+    f_agy_new = tdir / "20261226-000200-dev-r1-agy.live.log"
+    f_agy_new.write_text(
+        '[00:02:01 OUT] {"event":"result","result":{"status":"OK","usage":{"input_tokens":300,"cache_read_tokens":200,"output_tokens":50}}}\n',
+        encoding="utf-8",
+    )
+    res_bf = store.backfill_token_usage_from_logs(cfg.logs_dir, force=True)
+    assert res_bf["inserted"] >= 1
+    tu = store.get_task_token_usage(task.id)
+    agy_step = next(s for s in tu["steps"] if s["log_file"] == f_agy_new.name)
+    assert agy_step["step_label"] == "dev-r1"
+    assert agy_step["stage"] == "dev"
+    assert agy_step["total_tokens"] == 550
+
+    # 3. Large multi-chunk log file reverse pagination: zero drops, zero duplicates
+    big_log = tdir / "20261226-000300-dev-codex.live.log"
+    expected_useful: list[str] = []
+    raw_lines: list[str] = []
+    for i in range(1200):
+        if i % 5 == 0:
+            raw_lines.append(f"[00:03:00 ERR] codex_otel.log_only noisy line {i} " + ("x" * 120) + "\n")
+        else:
+            line = f"[00:03:00 OUT] useful line #{i:04d} payload=" + ("a" * 120)
+            raw_lines.append(line + "\n")
+            expected_useful.append(line)
+    big_log.write_text("".join(raw_lines), encoding="utf-8")
+    assert big_log.stat().st_size > 150_000
+
+    # Direct read_log_page with small chunk_size to exercise multi-chunk boundary splitting
+    collected_pages: list[list[str]] = []
+    cursor_before = None
+    for _ in range(50):
+        pg = read_log_page(big_log, before=cursor_before, limit=137, raw_mode=False, chunk_size=4096)
+        collected_pages.append(pg["lines"])
+        if not pg["has_more"]:
+            break
+        cursor_before = pg["next_before"]
+    reconstructed = [line for page in reversed(collected_pages) for line in page]
+    assert reconstructed == expected_useful
+
+    # 4. HTTP /api/tasks/<id>/logs reverse pagination + SSE Last-Event-ID resume + terminal EOF
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        code, p1, _ = _http_json(f"{base}/api/tasks/{task.id}/logs?file={big_log.name}&limit=100")
+        assert code == 200 and p1["file"] == big_log.name and p1["has_more"] is True
+        assert p1["lines"] == expected_useful[-100:]
+        code, p2, _ = _http_json(f"{base}/api/tasks/{task.id}/logs?file={big_log.name}&limit=100&before={p1['next_before']}")
+        assert code == 200 and p2["lines"] == expected_useful[-200:-100]
+
+        # SSE Last-Event-ID resume: append 2 new lines after eof_offset, reconnect with Last-Event-ID -> ONLY new lines sent
+        prev_eof = p1["eof_offset"]
+        with big_log.open("a", encoding="utf-8") as fh:
+            fh.write("[00:04:00 OUT] resumed-line-1\n[00:04:01 OUT] resumed-line-2\n")
+        req = Request(
+            f"{base}/api/tasks/{task.id}/logs/stream?file={big_log.name}&once=1",
+            headers={"Last-Event-ID": f"{big_log.name}:{prev_eof}"},
+        )
+        with urlopen(req, timeout=5) as resp:
+            resumed_sse = resp.read().decode("utf-8")
+        assert '"resumed": true' in resumed_sse
+        assert "resumed-line-1" in resumed_sse and "resumed-line-2" in resumed_sse
+        assert "useful line #1199" not in resumed_sse
+        assert "event: eof" in resumed_sse
+
+        # Terminal task SSE (WITHOUT once=1) ends immediately with event: eof
+        store.update_task(task.id, status="DONE")
+        t0 = time.monotonic()
+        with urlopen(f"{base}/api/tasks/{task.id}/logs/stream?file={big_log.name}", timeout=5) as resp:
+            term_sse = resp.read().decode("utf-8")
+        assert time.monotonic() - t0 < 2.0
+        assert "event: meta" in term_sse and "event: eof" in term_sse
+
+        # Active task transitioning to DONE while SSE is open closes cleanly with event: eof
+        t_live = store.create_task(chat_id="c", root_message_id="log-live", thread_id=None, project_id="rayctl", request_text="live", preset=None)
+        store.update_task(t_live.id, status="DEVELOPING")
+        ldir = cfg.logs_dir / t_live.id
+        ldir.mkdir(parents=True, exist_ok=True)
+        llog = ldir / "20261226-001000-dev-codex.live.log"
+        llog.write_text("[00:10:00 OUT] step-1\n", encoding="utf-8")
+
+        def _finish_soon():
+            time.sleep(0.3)
+            with llog.open("a", encoding="utf-8") as fh:
+                fh.write("[00:10:01 OUT] step-2-final\n")
+            store.update_task(t_live.id, status="DONE")
+
+        worker = threading.Thread(target=_finish_soon, daemon=True)
+        worker.start()
+        with urlopen(f"{base}/api/tasks/{t_live.id}/logs/stream", timeout=5) as resp:
+            live_sse = resp.read().decode("utf-8")
+        worker.join(timeout=2)
+        assert "step-1" in live_sse and "step-2-final" in live_sse and "event: eof" in live_sse
+    finally:
+        handle.stop()
+
+
+def test_security_file_boundaries_and_request_body_limits(tmp_path: Path):
+    """Verify symlink escape 403, invalid file type 400, compose_for degradation, and 413 payload/chunked limits."""
+    import http.client
+    import os
+
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=False)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+
+    task = store.create_task(chat_id="c", root_message_id="sec-1", thread_id=None, project_id="rayctl", request_text="sec", preset=None)
+    tdir = cfg.logs_dir / task.id
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "escape.log").symlink_to(outside)
+    (tdir / "dir_as_log.log").mkdir()
+    fifo_log = tdir / "pipe.log"
+    os.mkfifo(fifo_log)
+    (tdir / "plan.md").symlink_to(outside)
+
+    repo_dir = cfg.repos_dir / "rayctl"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / "AGENTS.md").symlink_to(outside)
+
+    # Also test MemoryStore.compose_for safely skips out-of-bounds memory symlink instead of crashing
+    cfg.memory_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.memory_dir / "global.md").symlink_to(outside)
+    assert orch.memory.compose_for("dev", "rayctl") == ""
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    port = handle.server.server_address[1]
+    try:
+        base = handle.url
+        # 1. Task log out-of-bounds symlink -> 403
+        code, _, _ = _http_json(f"{base}/api/tasks/{task.id}/logs?file=escape.log")
+        assert code == 403
+        code, _, _ = _http_json(f"{base}/api/tasks/{task.id}/logs/stream?file=escape.log&once=1")
+        assert code == 403
+
+        # 2. Disallowed file type or non-regular file (directory / FIFO) -> 400
+        for bad_file in ("plan.md", "dir_as_log.log", "pipe.log", ".."):
+            code, _, _ = _http_json(f"{base}/api/tasks/{task.id}/logs?file={bad_file}")
+            assert code == 400, f"expected 400 for file={bad_file}, got {code}"
+
+        # 3. Out-of-bounds plan.md symlink -> GET /api/tasks/<id> returns 403 (and never leaks secret)
+        code, payload, _ = _http_json(f"{base}/api/tasks/{task.id}")
+        assert code == 403 and "TOP_SECRET_VALUE" not in json.dumps(payload)
+
+        # 4. Out-of-bounds memory/global.md symlink -> PUT /api/memory returns 403; remove global symlink and verify repo AGENTS.md symlink -> GET /api/memory returns 403
+        code, _, _ = _http_json(f"{base}/api/memory", method="PUT", body={"scope": "global", "key": None, "content": "hi"})
+        assert code == 403
+        (cfg.memory_dir / "global.md").unlink()
+        code, payload, _ = _http_json(f"{base}/api/memory")
+        assert code == 403 and "TOP_SECRET_VALUE" not in json.dumps(payload)
+
+        # 5. Request body > 2 MB -> 413 + Connection: close; chunked Transfer-Encoding -> 413; invalid Content-Length -> 400
+        def raw_req(method: str, path: str, headers: dict[str, str], body: bytes | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest(method, path)
+                for k, v in headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                if body:
+                    try:
+                        conn.send(body)
+                    except OSError:
+                        pass
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, dict(resp.getheaders()), raw
+            finally:
+                conn.close()
+
+        status, hdrs, _ = raw_req(
+            "POST",
+            "/api/tasks",
+            {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": str(2 * 1024 * 1024 + 1)},
+        )
+        assert status == 413 and hdrs.get("Connection", "").lower() == "close"
+
+        status, hdrs, _ = raw_req(
+            "POST",
+            "/api/tasks",
+            {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            body=b"2\r\n{}\r\n0\r\n\r\n",
+        )
+        assert status == 413 and hdrs.get("Connection", "").lower() == "close"
+
+        status, hdrs, _ = raw_req(
+            "POST",
+            "/api/tasks",
+            {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": "-5"},
+        )
+        assert status == 400 and hdrs.get("Connection", "").lower() == "close"
+    finally:
+        handle.stop()
+
+
+def test_scheduler_real_timestamps_and_meta_api(tmp_path: Path, monkeypatch):
+    """Verify ScheduleRunner records distinct started_at/finished_at and /api/schedules/meta exposes timezone & approval."""
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=False)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    sched_runner = ScheduleRunner(orch)
+
+    store.upsert_schedule(
+        schedule_id="s-real-dur",
+        name="真实耗时测试",
+        project_id=None,
+        cron_expr="0 9 * * *",
+        mode="inspect",
+        prompt="检查系统状态",
+    )
+    ticks = iter(["2026-12-25T08:00:00Z", "2026-12-25T08:00:15Z"])
+    monkeypatch.setattr("devflow.scheduler._utc_now", lambda: next(ticks))
+
+    res = sched_runner.execute_schedule("s-real-dur")
+    assert res["status"] == "ok"
+    runs = store.list_schedule_runs("s-real-dur")
+    assert len(runs) == 1
+    assert runs[0]["started_at"] == "2026-12-25T08:00:00Z"
+    assert runs[0]["finished_at"] == "2026-12-25T08:00:15Z"
+    assert runs[0]["started_at"] != runs[0]["finished_at"]
+    sched_row = store.get_schedule("s-real-dur")
+    assert sched_row is not None and sched_row["last_run_at"] == "2026-12-25T08:00:15Z"
+
+    handle = start_web_server(orch, sched_runner, host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        code, meta, _ = _http_json(f"{base}/api/schedules/meta")
+        assert code == 200
+        assert meta["timezone"] == "Asia/Shanghai"
+        assert meta["utc_offset"].startswith("UTC")
+        assert "Asia/Shanghai" in meta["timezone_label"]
+        assert meta["require_plan_approval"] is True
+
+        # Reflect pipeline.require_plan_approval = False dynamically
+        from dataclasses import replace
+        orch.cfg = replace(orch.cfg, pipeline=replace(orch.cfg.pipeline, require_plan_approval=False))
+        code, meta2, _ = _http_json(f"{base}/api/schedules/meta")
+        assert code == 200 and meta2["require_plan_approval"] is False
+    finally:
+        handle.stop()
+
+
 def test_web_bots_roles_full_serialization_invalid_rollback_schedules_and_tasks_api(tmp_path: Path):
     import os
     import stat

@@ -144,6 +144,20 @@ def derive_fallback_title(request_text: str | None, *, max_chars: int = 48) -> s
     return candidate
 
 
+def _normalize_utc_iso(raw: str, field_name: str) -> str:
+    text = str(raw or "").strip()
+    if not text or ("T" not in text and "t" not in text and " " not in text):
+        raise ValueError(f"invalid {field_name}")
+    parse_val = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(parse_val)
+    except ValueError as exc:
+        raise ValueError(f"invalid {field_name}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"invalid {field_name}")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 _ALLOWED_TASK_SORTS: dict[str, str] = {
     "created_at": "created_at",
     "finished_at": "COALESCE(finished_at, updated_at)",
@@ -919,9 +933,16 @@ class TaskStore:
                 rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
             return [Task(**dict(r)) for r in rows]
 
-    def task_status_counts(self) -> dict[str, int]:
+    def task_status_counts(self, project_id: str | None = None) -> dict[str, int]:
         with self._lock, self._connect() as conn:
-            return {str(r["status"]): int(r["count"]) for r in conn.execute("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")}
+            if project_id:
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) AS count FROM tasks WHERE project_id = ? GROUP BY status",
+                    (project_id,),
+                )
+            else:
+                rows = conn.execute("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")
+            return {str(r["status"]): int(r["count"]) for r in rows}
 
     def schedule_count(self) -> int:
         with self._lock, self._connect() as conn:
@@ -931,8 +952,8 @@ class TaskStore:
         with self._lock, self._connect() as conn:
             return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
 
-    def count_tasks_by_status(self) -> dict[str, int]:
-        return self.task_status_counts()
+    def count_tasks_by_status(self, project_id: str | None = None) -> dict[str, int]:
+        return self.task_status_counts(project_id=project_id)
 
     def count_tasks_with_worktree(self) -> int:
         with self._lock, self._connect() as conn:
@@ -948,6 +969,8 @@ class TaskStore:
         days: int | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
+        ts_from: str | None = None,
+        ts_to: str | None = None,
         sort: str = "created_at",
         order: str = "desc",
         limit=50,
@@ -983,7 +1006,11 @@ class TaskStore:
             cutoff = (datetime.now(timezone.utc) - timedelta(days=days_int)).strftime("%Y-%m-%dT%H:%M:%SZ")
             clauses += ["COALESCE(finished_at, updated_at) >= ?"]
             params += [cutoff]
-        if date_from:
+        if ts_from:
+            norm_from = _normalize_utc_iso(ts_from, "ts_from")
+            clauses += ["COALESCE(finished_at, updated_at) >= ?"]
+            params += [norm_from]
+        elif date_from:
             df = str(date_from).strip()
             if not _DATE_RE.fullmatch(df):
                 raise ValueError("invalid date_from")
@@ -993,7 +1020,11 @@ class TaskStore:
                 raise ValueError("invalid date_from") from exc
             clauses += ["COALESCE(finished_at, updated_at) >= ?"]
             params += [f"{df}T00:00:00Z"]
-        if date_to:
+        if ts_to:
+            norm_to = _normalize_utc_iso(ts_to, "ts_to")
+            clauses += ["COALESCE(finished_at, updated_at) < ?"]
+            params += [norm_to]
+        elif date_to:
             dt = str(date_to).strip()
             if not _DATE_RE.fullmatch(dt):
                 raise ValueError("invalid date_to")
@@ -1296,13 +1327,28 @@ class TaskStore:
             cur = conn.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
             return cur.rowcount > 0
 
-    def record_schedule_run(self, schedule_id: str, status: str, summary: str, task_id: str | None = None) -> int:
+    def record_schedule_run(
+        self,
+        schedule_id: str,
+        status: str,
+        summary: str,
+        task_id: str | None = None,
+        *,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> int:
         now = _utc_now()
+        started = started_at or now
+        finished = finished_at or now
         with self._lock, self._connect() as conn:
-            cur = conn.execute("INSERT INTO schedule_runs(schedule_id,status,summary,task_id,started_at,finished_at) VALUES(?,?,?,?,?,?)",
-                               (schedule_id, status, summary, task_id, now, now))
-            conn.execute("UPDATE schedules SET last_run_at=?, last_status=?, last_summary=?, updated_at=? WHERE id=?",
-                         (now, status, summary, now, schedule_id))
+            cur = conn.execute(
+                "INSERT INTO schedule_runs(schedule_id,status,summary,task_id,started_at,finished_at) VALUES(?,?,?,?,?,?)",
+                (schedule_id, status, summary, task_id, started, finished),
+            )
+            conn.execute(
+                "UPDATE schedules SET last_run_at=?, last_status=?, last_summary=?, updated_at=? WHERE id=?",
+                (finished, status, summary, finished, schedule_id),
+            )
             return int(cur.lastrowid)
 
     def list_schedule_runs(self, schedule_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
@@ -2089,7 +2135,7 @@ class TaskStore:
             except OSError:
                 pass
 
-        fname_re = re.compile(r"^(\d{6})-(.+)-(agy|codex|claude)(?:-\d+)?\.live\.log$")
+        fname_re = re.compile(r"^((?:\d{8}-)?\d{6})-(.+)-(agy|codex|claude)(?:-\d+)?\.live\.log$")
         sys_meta_re = re.compile(r"app-server\s+thread=\S+\s+model=(\S+)(?:\s+effort=(\S+))?")
 
         scanned = 0
