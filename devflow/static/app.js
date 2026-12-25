@@ -1573,31 +1573,52 @@ async function refreshDrawer({ silent = false } = {}) {
 
 function renderDrawerActions(task) {
   const box = $("#drawer-actions");
+  const bindReplyInput = () => {
+    const submitReply = () => {
+      const input = $("#act-text");
+      const txt = input ? input.value.trim() : "";
+      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
+    };
+    $("#act-reply").onclick = submitReply;
+    const input = $("#act-text");
+    if (input) {
+      input.onkeydown = (e) => {
+        if (!e || e.isComposing || e.keyCode === 229 || e.key !== "Enter") return;
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        submitReply();
+      };
+    }
+  };
   if (task.status === "AWAITING_GO") {
     box.innerHTML = `
-      <div class="toolbar-group">
-        <button id="act-go" class="btn btn-ok">OK 批准开工 (go)</button>
-        <button id="act-cancel" class="btn btn-danger">关闭 取消任务</button>
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
+          <button id="act-go" class="btn btn-ok">批准开工 (go)</button>
+        </div>
+        <div class="drawer-action-secondary">
+          <button id="act-cancel" class="btn btn-danger">取消任务</button>
+        </div>
       </div>
-      <div class="toolbar-group">
+      <div class="drawer-reply-bar">
         <input id="act-text" placeholder="输入修改意见，让总指挥修订方案…">
         <button id="act-reply" class="btn btn-primary">提交修订</button>
       </div>
     `;
     $("#act-go").onclick = () => withBusy($("#act-go"), () => sendTaskAction(task.id, "go", "go"));
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
-    $("#act-reply").onclick = () => {
-      const txt = $("#act-text").value.trim();
-      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
-    };
+    bindReplyInput();
   } else if (task.status === "AWAITING_RELEASE") {
     const rp = task.release_plan || {};
     const shaHint = task.merged_sha ? `（已合入 ${String(task.merged_sha).slice(0, 8)}）` : "";
     box.innerHTML = `
-      <div class="small" style="color:var(--signal)">代码已合并${esc(shaHint)}，等待人工确认执行发布：方案 <code>${esc(rp.recipe || "-")}</code>${rp.irreversible ? "（不可撤回）" : ""}</div>
-      <div class="toolbar-group">
-        <button id="act-release" class="btn btn-ok">执行发布 (release)</button>
-        <button id="act-skip-release" class="btn">跳过发布并归档</button>
+      <div class="drawer-action-note small" style="color:var(--signal)">代码已合并${esc(shaHint)}，等待人工确认执行发布：方案 <code>${esc(rp.recipe || "-")}</code>${rp.irreversible ? "（不可撤回）" : ""}</div>
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
+          <button id="act-release" class="btn btn-ok">执行发布 (release)</button>
+        </div>
+        <div class="drawer-action-secondary">
+          <button id="act-skip-release" class="btn">跳过发布并归档</button>
+        </div>
       </div>
     `;
     $("#act-release").onclick = async () => {
@@ -1613,10 +1634,12 @@ function renderDrawerActions(task) {
   } else if (task.status === "RELEASE_FAILED") {
     const shaHint = task.merged_sha ? `（已合入 ${String(task.merged_sha).slice(0, 8)}，不回滚）` : "";
     box.innerHTML = `
-      <div class="drawer-terminal-bar">
-        <div class="small" style="color:var(--danger)">发布失败${esc(shaHint)}${task.error_message ? `：${esc(String(task.error_message).slice(0, 180))}` : ""}</div>
-        <div class="toolbar-group">
+      <div class="drawer-action-note small" style="color:var(--danger)">发布失败${esc(shaHint)}${task.error_message ? `：${esc(String(task.error_message).slice(0, 180))}` : ""}</div>
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
           <button id="act-release" class="btn btn-ok btn-sm">重试发布 (release)</button>
+        </div>
+        <div class="drawer-action-secondary">
           <button id="act-skip-release" class="btn btn-sm">跳过发布并归档</button>
         </div>
       </div>
@@ -1633,35 +1656,44 @@ function renderDrawerActions(task) {
     };
   } else if (task.status === "NEEDS_USER") {
     box.innerHTML = `
-      ${task.last_question ? `<div class="small" style="color:var(--signal)">暂停 ${esc(task.last_question)}</div>` : ""}
-      <div class="toolbar-group">
-        <button id="act-retry" class="btn btn-ok">运行 继续 (retry)</button>
-        <button id="act-cancel" class="btn btn-danger">关闭 取消任务</button>
+      ${task.last_question ? `<div class="drawer-action-note small" style="color:var(--signal)">暂停：${esc(task.last_question)}</div>` : ""}
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
+          <button id="act-retry" class="btn btn-ok">继续 (retry)</button>
+        </div>
+        <div class="drawer-action-secondary">
+          <button id="act-cancel" class="btn btn-danger">取消任务</button>
+        </div>
       </div>
-      <div class="toolbar-group">
+      <div class="drawer-reply-bar">
         <input id="act-text" placeholder="输入指示或回答问题，从断点继续…">
         <button id="act-reply" class="btn btn-primary">发送指示</button>
       </div>
     `;
     $("#act-retry").onclick = () => withBusy($("#act-retry"), () => sendTaskAction(task.id, "retry", "retry"));
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
-    $("#act-reply").onclick = () => {
-      const txt = $("#act-text").value.trim();
-      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
-    };
+    bindReplyInput();
   } else if (task.status === "QUEUED") {
     box.innerHTML = `
-      <div class="toolbar-group">
-        <span class="badge" data-tone="idle">排队中：等待规划并发槽位</span>
-        <button id="act-cancel" class="btn btn-danger">取消排队 (cancel)</button>
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
+          <span class="badge" data-tone="idle">排队中：等待规划并发槽位</span>
+        </div>
+        <div class="drawer-action-secondary">
+          <button id="act-cancel" class="btn btn-danger">取消排队 (cancel)</button>
+        </div>
       </div>
     `;
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个排队中的任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
   } else if (["PLANNING", "DEVELOPING", "AUDITING", "RELEASING"].includes(task.status)) {
     box.innerHTML = `
-      <div class="toolbar-group">
-        <span class="badge badge-accent">运行中：${esc(task.status)}</span>
-        <button id="act-cancel" class="btn btn-danger">停止 强停任务 (cancel)</button>
+      <div class="drawer-action-row">
+        <div class="drawer-action-primary">
+          <span class="badge badge-accent">运行中：${esc(task.status)}</span>
+        </div>
+        <div class="drawer-action-secondary">
+          <button id="act-cancel" class="btn btn-danger">强停任务 (cancel)</button>
+        </div>
       </div>
     `;
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
@@ -2330,9 +2362,9 @@ function openProjectModal(proj) {
     <form id="proj-form">
       <div class="field">
         <label>GitHub 仓库（owner/repo 或完整 URL）</label>
-        <div class="toolbar-group">
+        <div class="input-action-row">
           <input name="repository" value="${esc(p.repository)}" placeholder="https://github.com/owner/repo" required>
-          <button type="button" id="btn-probe" class="btn">探测 自动探测</button>
+          <button type="button" id="btn-probe" class="btn">自动探测</button>
         </div>
       </div>
       <div class="field-row">

@@ -1535,3 +1535,198 @@ fallbackBackdrop.dispatch("click", { target: fallbackBackdrop }, false);
 assert.equal(fallbackDismissed, 1);
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_drawer_actions_layout_contrast_and_interactions_in_node():
+    """Verify vertical layered drawer actions, light/dark --ok-fg contrast, input-action-row, and Enter/IME/draft behavior."""
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+
+    # 1. Theme foreground contrast for ok buttons (including hover state overriding .btn:hover)
+    root_line = [line for line in css.splitlines() if line.startswith(":root{")][0]
+    light_line = [line for line in css.splitlines() if line.startswith("html[data-theme=light]{")][0]
+    assert "--ok-fg:#07140b" in root_line
+    assert "--ok-fg:#ffffff" in light_line
+    assert ".btn[data-variant=ok]{border-color:var(--ok);background:var(--ok);color:var(--ok-fg)}" in css
+    assert ".btn-ok{border-color:var(--ok);background:var(--ok);color:var(--ok-fg)}" in css
+    ok_hover_rule = ".btn.btn-ok:hover,.btn-ok:hover,.btn[data-variant=ok]:hover{border-color:var(--ok);background:color-mix(in srgb,var(--ok) 88%,var(--text));color:var(--ok-fg)}"
+    primary_hover_rule = ".btn.btn-primary:hover,.btn-primary:hover,.btn[data-variant=primary]:hover{border-color:var(--signal);background:color-mix(in srgb,var(--signal) 88%,var(--text));color:var(--signal-fg)}"
+    danger_hover_rule = ".btn.btn-danger:hover,.btn-danger:hover,.btn[data-variant=danger]:hover{border-color:var(--danger);background:color-mix(in srgb,var(--danger) 88%,#000);color:#ffffff}"
+    assert ok_hover_rule in css
+    assert primary_hover_rule in css
+    assert danger_hover_rule in css
+    assert css.index(".btn:hover{") < css.index(ok_hover_rule)
+
+    # 2. Vertical layered .drawer-actions & inline input-action-row rules + preserved flex-shrink contract
+    assert ".drawer-header,.drawer-actions,.tabs,.subtabs{flex-shrink:0}" in css
+    assert ".drawer-actions{display:flex;flex-direction:column;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}" in css
+    assert ".drawer-action-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%}" in css
+    assert ".drawer-action-primary,.drawer-action-secondary{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}" in css
+    assert ".drawer-action-note{width:100%;line-height:1.5;overflow-wrap:anywhere}" in css
+    assert ".drawer-reply-bar,.input-action-row{display:flex;align-items:center;gap:8px;width:100%}" in css
+    assert ".drawer-reply-bar input,.input-action-row input{flex:1 1 200px;width:auto;min-width:0}" in css
+    assert ".drawer-reply-bar .btn,.input-action-row .btn{flex-shrink:0}" in css
+    assert "@media(max-width:520px)" in css
+
+    # 3. Project modal repository probe row reuses .input-action-row
+    proj_modal_slice = js[js.index("function openProjectModal("):]
+    assert '<div class="input-action-row">' in proj_modal_slice
+    assert 'id="btn-probe"' in proj_modal_slice
+
+    # 4. Node execution tests across all renderDrawerActions states, XSS escaping, Enter/IME, and draft retention
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+
+const nodes = new Map();
+function makeEl(id) {
+  return { id, innerHTML: "", value: "", dataset: {}, onclick: null, onkeydown: null, oninput: null };
+}
+function resetNodes() {
+  nodes.clear();
+  nodes.set("#drawer-actions", makeEl("drawer-actions"));
+}
+function $(sel) {
+  const box = nodes.get("#drawer-actions");
+  if (sel === "#drawer-actions") return box;
+  if (!sel.startsWith("#")) return null;
+  const id = sel.slice(1);
+  if (!box.innerHTML.includes(`id="${id}"`)) return null;
+  if (!nodes.has(sel)) nodes.set(sel, makeEl(id));
+  return nodes.get(sel);
+}
+const $$ = () => [];
+const withBusy = (_btn, fn) => fn();
+let confirmResult = true;
+const confirmDialog = async () => confirmResult;
+const sent = [];
+const sendTaskAction = (...args) => sent.push(args);
+const resynced = [];
+const resyncTaskIssue = (...args) => resynced.push(args);
+
+eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexOf("async function resyncTaskIssue(")));
+
+(async () => {
+  // AWAITING_GO: layered row + reply bar + Enter submit + IME composition guard
+  resetNodes();
+  renderDrawerActions({ id: "T-GO", status: "AWAITING_GO" });
+  const goHtml = $("#drawer-actions").innerHTML;
+  assert.ok(goHtml.includes('class="drawer-action-row"'));
+  assert.ok(goHtml.includes('class="drawer-action-primary"'));
+  assert.ok(goHtml.includes('class="drawer-action-secondary"'));
+  assert.ok(goHtml.includes('class="drawer-reply-bar"'));
+  assert.ok(goHtml.includes('id="act-go"') && goHtml.includes('id="act-cancel"'));
+  assert.ok(goHtml.includes('id="act-text"') && goHtml.includes('id="act-reply"'));
+
+  $("#act-go").onclick();
+  assert.deepEqual(sent.at(-1), ["T-GO", "go", "go"]);
+
+  // Whitespace-only Enter does not submit
+  $("#act-text").value = "   ";
+  let prevented = false;
+  $("#act-text").onkeydown({ key: "Enter", isComposing: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(sent.length, 1);
+
+  // IME composing Enter (isComposing=true or keyCode=229) must NOT submit
+  $("#act-text").value = "修订意见";
+  prevented = false;
+  $("#act-text").onkeydown({ key: "Enter", isComposing: true, preventDefault() { prevented = true; } });
+  $("#act-text").onkeydown({ key: "Enter", isComposing: false, keyCode: 229, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(sent.length, 1);
+
+  // Non-composing Enter submits reply
+  $("#act-text").onkeydown({ key: "Enter", isComposing: false, keyCode: 13, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(sent.at(-1), ["T-GO", "reply", "修订意见"]);
+
+  // Cancel button
+  await $("#act-cancel").onclick();
+  assert.deepEqual(sent.at(-1), ["T-GO", "cancel", "cancel"]);
+
+  // NEEDS_USER: note with XSS escaping + action row + reply bar + Enter submit
+  resetNodes();
+  renderDrawerActions({ id: "T-NU", status: "NEEDS_USER", last_question: "请确认 <script>alert(1)</script>" });
+  const nuHtml = $("#drawer-actions").innerHTML;
+  assert.ok(nuHtml.includes('class="drawer-action-note small"'));
+  assert.ok(!nuHtml.includes("<script>alert(1)</script>"));
+  assert.ok(nuHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(nuHtml.includes('class="drawer-action-row"'));
+  assert.ok(nuHtml.includes('class="drawer-reply-bar"'));
+  assert.ok(nuHtml.includes('id="act-retry"') && nuHtml.includes('id="act-cancel"'));
+  $("#act-retry").onclick();
+  assert.deepEqual(sent.at(-1), ["T-NU", "retry", "retry"]);
+  $("#act-text").value = "继续执行";
+  $("#act-text").onkeydown({ key: "Enter", isComposing: false, preventDefault() {} });
+  assert.deepEqual(sent.at(-1), ["T-NU", "reply", "继续执行"]);
+
+  // AWAITING_RELEASE: note + action row
+  resetNodes();
+  renderDrawerActions({
+    id: "T-AR",
+    status: "AWAITING_RELEASE",
+    merged_sha: "abcdef1234567890",
+    release_plan: { recipe: "prod<tag>", irreversible: true },
+  });
+  const arHtml = $("#drawer-actions").innerHTML;
+  assert.ok(arHtml.includes('class="drawer-action-note small"'));
+  assert.ok(arHtml.includes("abcdef12"));
+  assert.ok(arHtml.includes("prod&lt;tag&gt;"));
+  assert.ok(!arHtml.includes("prod<tag>"));
+  assert.ok(arHtml.includes('class="drawer-action-row"'));
+  assert.ok(arHtml.includes('id="act-release"') && arHtml.includes('id="act-skip-release"'));
+  await $("#act-release").onclick();
+  assert.deepEqual(sent.at(-1), ["T-AR", "release", "release"]);
+  await $("#act-skip-release").onclick();
+  assert.deepEqual(sent.at(-1), ["T-AR", "skip_release", "跳过发布"]);
+
+  // RELEASE_FAILED: note with XSS escaping + action row
+  resetNodes();
+  renderDrawerActions({
+    id: "T-RF",
+    status: "RELEASE_FAILED",
+    merged_sha: "1234567890abcdef",
+    error_message: "boom <img src=x onerror=1>",
+  });
+  const rfHtml = $("#drawer-actions").innerHTML;
+  assert.ok(rfHtml.includes('class="drawer-action-note small"'));
+  assert.ok(rfHtml.includes("&lt;img src=x onerror=1&gt;"));
+  assert.ok(!rfHtml.includes("<img src=x"));
+  assert.ok(rfHtml.includes('class="drawer-action-row"'));
+  assert.ok(rfHtml.includes('id="act-release"') && rfHtml.includes('id="act-skip-release"'));
+
+  // QUEUED: action row preserving 取消排队 and #act-cancel
+  resetNodes();
+  renderDrawerActions({ id: "T-Q", status: "QUEUED" });
+  const qHtml = $("#drawer-actions").innerHTML;
+  assert.ok(qHtml.includes('class="drawer-action-row"'));
+  assert.ok(qHtml.includes("取消排队"));
+  assert.ok(qHtml.includes('id="act-cancel"'));
+
+  // DEVELOPING: action row with badge + #act-cancel
+  resetNodes();
+  renderDrawerActions({ id: "T-DEV", status: "DEVELOPING" });
+  const devHtml = $("#drawer-actions").innerHTML;
+  assert.ok(devHtml.includes('class="drawer-action-row"'));
+  assert.ok(devHtml.includes("运行中：DEVELOPING"));
+  assert.ok(devHtml.includes('id="act-cancel"'));
+
+  // Terminal state: drawer-terminal-bar + resync button
+  resetNodes();
+  renderDrawerActions({ id: "T-END", status: "FAILED", issue_number: 7, can_resync_issue: true, error_message: "<b>err</b>" });
+  const endHtml = $("#drawer-actions").innerHTML;
+  assert.ok(endHtml.includes('class="drawer-terminal-bar"'));
+  assert.ok(endHtml.includes("&lt;b&gt;err&lt;/b&gt;"));
+  assert.ok(endHtml.includes('id="act-resync-issue"'));
+  $("#act-resync-issue").onclick();
+  assert.deepEqual(resynced.at(-1), ["T-END", 7]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
