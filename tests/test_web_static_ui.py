@@ -1542,13 +1542,20 @@ def test_drawer_actions_layout_contrast_and_interactions_in_node():
     css = (STATIC / "styles.css").read_text(encoding="utf-8")
     js = (STATIC / "app.js").read_text(encoding="utf-8")
 
-    # 1. Theme foreground contrast for ok buttons
+    # 1. Theme foreground contrast for ok buttons (including hover state overriding .btn:hover)
     root_line = [line for line in css.splitlines() if line.startswith(":root{")][0]
     light_line = [line for line in css.splitlines() if line.startswith("html[data-theme=light]{")][0]
     assert "--ok-fg:#07140b" in root_line
     assert "--ok-fg:#ffffff" in light_line
     assert ".btn[data-variant=ok]{border-color:var(--ok);background:var(--ok);color:var(--ok-fg)}" in css
     assert ".btn-ok{border-color:var(--ok);background:var(--ok);color:var(--ok-fg)}" in css
+    ok_hover_rule = ".btn.btn-ok:hover,.btn-ok:hover,.btn[data-variant=ok]:hover{border-color:var(--ok);background:color-mix(in srgb,var(--ok) 88%,var(--text));color:var(--ok-fg)}"
+    primary_hover_rule = ".btn.btn-primary:hover,.btn-primary:hover,.btn[data-variant=primary]:hover{border-color:var(--signal);background:color-mix(in srgb,var(--signal) 88%,var(--text));color:var(--signal-fg)}"
+    danger_hover_rule = ".btn.btn-danger:hover,.btn-danger:hover,.btn[data-variant=danger]:hover{border-color:var(--danger);background:color-mix(in srgb,var(--danger) 88%,#000);color:#ffffff}"
+    assert ok_hover_rule in css
+    assert primary_hover_rule in css
+    assert danger_hover_rule in css
+    assert css.index(".btn:hover{") < css.index(ok_hover_rule)
 
     # 2. Vertical layered .drawer-actions & inline input-action-row rules + preserved flex-shrink contract
     assert ".drawer-header,.drawer-actions,.tabs,.subtabs{flex-shrink:0}" in css
