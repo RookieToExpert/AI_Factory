@@ -116,9 +116,14 @@ def _checkout_sha_if_moved(
     merged_sha: str,
 ) -> Iterator[Path]:
     """Use a temporary detached worktree at `merged_sha` if `repo_dir` HEAD has advanced."""
-    if not repo_dir or not (repo_dir / ".git").exists() or not merged_sha:
+    if not repo_dir or not (repo_dir / ".git").exists():
         yield repo_dir
         return
+    target_sha = str(merged_sha or "").strip()
+    if not target_sha:
+        raise ReleaseExecutionError(
+            "无法确认目标提交（为空）存在，已暂停发布（禁止退回默认分支 HEAD）"
+        )
     env = build_subprocess_env(cfg)
     head_proc = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
@@ -129,14 +134,15 @@ def _checkout_sha_if_moved(
         shell=False,
     )
     if head_proc.returncode != 0:
-        yield repo_dir
-        return
+        raise ReleaseExecutionError(
+            f"无法确认目标提交 {target_sha} 存在（git rev-parse HEAD 失败），已暂停发布（禁止退回默认分支 HEAD）"
+        )
     current_head = (head_proc.stdout or "").strip()
-    if current_head == merged_sha:
+    if current_head == target_sha:
         yield repo_dir
         return
     exists_proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "cat-file", "-e", f"{merged_sha}^{{commit}}"],
+        ["git", "-C", str(repo_dir), "cat-file", "-e", f"{target_sha}^{{commit}}"],
         env=env,
         text=True,
         capture_output=True,
@@ -144,13 +150,14 @@ def _checkout_sha_if_moved(
         shell=False,
     )
     if exists_proc.returncode != 0:
-        yield repo_dir
-        return
+        raise ReleaseExecutionError(
+            f"无法确认目标提交 {target_sha} 存在，已暂停发布（禁止退回默认分支 HEAD）"
+        )
 
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"devflow-release-{merged_sha[:8]}-"))
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"devflow-release-{target_sha[:8]}-"))
     wt_dir = tmp_root / "wt"
     add_proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_dir), merged_sha],
+        ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_dir), target_sha],
         env=env,
         text=True,
         capture_output=True,
@@ -159,8 +166,8 @@ def _checkout_sha_if_moved(
     )
     if add_proc.returncode != 0:
         shutil.rmtree(tmp_root, ignore_errors=True)
-        raise RuntimeError(
-            f"failed to checkout merged SHA {merged_sha[:8]} in temporary worktree: "
+        raise ReleaseExecutionError(
+            f"无法检出目标提交 {target_sha[:8]} 到临时工作区，已暂停发布："
             f"{(add_proc.stderr or add_proc.stdout).strip()[-300:]}"
         )
     try:

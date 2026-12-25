@@ -272,6 +272,14 @@ a{color:var(--signal)}
 .rd-diff-add{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent)}
 .rd-diff-del{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent)}
 .rd-diff-hunk{color:var(--run)}
+.bot-access-line{margin-top:6px;line-height:1.45}
+.bot-access-alert{margin-top:8px;padding:7px 10px;border-radius:var(--r-control);border:1px solid var(--line);background:var(--surface-2);line-height:1.45}
+.bot-access-conflict{border-color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,var(--surface-2));color:var(--danger);font-weight:500}
+.bot-access-warn{border-color:var(--signal);background:color-mix(in srgb,var(--signal) 12%,var(--surface-2));color:var(--signal)}
+.bot-access-note{border-color:var(--line-strong);color:var(--text-2)}
+.wf-warn-banner{margin-top:6px;padding:7px 10px;border:1px solid var(--signal);border-radius:var(--r-control);background:color-mix(in srgb,var(--signal) 12%,var(--surface-2));color:var(--signal);line-height:1.45}
+.project-lock-badge{display:inline-flex;align-items:center;gap:4px;border-color:var(--signal);color:var(--signal);background:color-mix(in srgb,var(--signal) 10%,transparent)}
+.project-lock-icon,.project-lock-icon svg{width:12px;height:12px;flex:0 0 12px}
 
 /* Bot modal structured fallback editor & Models read-only role summary cards */
 .bot-modal-form{display:flex;flex-direction:column;gap:14px}

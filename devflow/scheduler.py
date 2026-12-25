@@ -130,21 +130,23 @@ class ScheduleRunner:
             raise KeyError(schedule_id)
         try:
             if row["mode"] == "task":
-                project_id = row.get("project_id")
+                project_id = str(row.get("project_id") or "").strip() or None
                 if project_id and project_id not in self.orch.cfg.projects:
                     raise ValueError(f"unknown project_id: {project_id}")
+                project_locked = bool(project_id)
                 request_text = compose_task_request_text(
                     self.orch.cfg,
                     row["prompt"],
-                    project_id=project_id,
+                    project_id=None,
                     preset=row.get("preset"),
                 )
                 root = f"schedule-{uuid.uuid4().hex[:12]}"
                 message_id = root
                 if self.orch.notifier.enabled:
+                    feishu_text = f"[项目: {project_id}] {request_text}" if project_locked else request_text
                     message_id = self.orch.notifier.send_chat(
                         self.orch.cfg.feishu.chat_id,
-                        request_text,
+                        feishu_text,
                         f"schedule-{schedule_id}-{root}",
                     )
                 msg = IncomingMessage(
@@ -156,6 +158,8 @@ class ScheduleRunner:
                     self.orch.cfg.feishu.owner_open_id,
                     request_text,
                     True,
+                    project_id=project_id,
+                    project_locked=project_locked,
                 )
                 self.orch.handle_incoming(msg)
                 task = self.orch.store.find_by_thread_or_root(thread_id=message_id, root_id=message_id, parent_id=None)

@@ -194,6 +194,7 @@ class Task:
     merged_sha: str | None = None
     release_status: str | None = None
     release_result_json: str | None = None
+    project_locked: int = 0
 
     @property
     def release_result(self) -> dict[str, Any] | None:
@@ -471,10 +472,16 @@ class TaskStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN dev_round INTEGER NOT NULL DEFAULT 0")
             if "issue_number" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN issue_number INTEGER")
+            if "project_locked" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN project_locked INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_finished_at ON tasks(finished_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_issue ON tasks(project_id, issue_number)")
 
-            # Idempotent backfill for legacy rows: title from plan_json, finished_at from terminal updated_at
+            # Idempotent backfill for legacy rows: title from plan_json, finished_at from terminal updated_at, project_locked for issues
+            conn.execute(
+                "UPDATE tasks SET project_locked = 1 "
+                "WHERE issue_number IS NOT NULL AND project_locked = 0"
+            )
             plan_rows = conn.execute(
                 "SELECT id, plan_json FROM tasks "
                 "WHERE (title IS NULL OR trim(title) = '') AND plan_json IS NOT NULL AND trim(plan_json) != ''"
@@ -527,19 +534,34 @@ class TaskStore:
         request_text: str,
         preset: str | None,
         release_text: str | None = None,
+        project_locked: bool = False,
     ) -> Task:
         now = _utc_now()
         clean_release = (str(release_text).strip() or None) if release_text is not None else None
+        locked_int = 1 if project_locked else 0
         with self._lock, self._connect() as conn:
             task_id = self._next_task_id_in_conn(conn)
             conn.execute(
                 """
                 INSERT INTO tasks (
                     id, chat_id, root_message_id, thread_id, project_id,
-                    request_text, preset, status, user_notes_json, release_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?, ?)
+                    request_text, preset, status, user_notes_json, release_text,
+                    project_locked, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PLANNING', '[]', ?, ?, ?, ?)
                 """,
-                (task_id, chat_id, root_message_id, thread_id, project_id, request_text, preset, clean_release, now, now),
+                (
+                    task_id,
+                    chat_id,
+                    root_message_id,
+                    thread_id,
+                    project_id,
+                    request_text,
+                    preset,
+                    clean_release,
+                    locked_int,
+                    now,
+                    now,
+                ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row)  # type: ignore[return-value]
@@ -699,8 +721,8 @@ class TaskStore:
                 INSERT INTO tasks (
                     id, chat_id, root_message_id, thread_id, project_id,
                     request_text, preset, status, user_notes_json, title,
-                    issue_number, issue_url, release_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)
+                    issue_number, issue_url, release_text, project_locked, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     task_id,
@@ -1100,6 +1122,118 @@ class TaskStore:
             )
             if cur.rowcount != 1:
                 return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def cancel_task_if_active(self, task_id: str, reason: str = "cancelled") -> Task | None:
+        """Atomically transition a non-terminal task to CANCELLED. Returns None if already terminal or missing."""
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'CANCELLED',
+                    error_message = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'RELEASE_FAILED')
+                """,
+                (reason, now, now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def claim_awaiting_go(self, task_id: str) -> Task | None:
+        """Atomically transition AWAITING_GO -> DEVELOPING so concurrent approvals run delivery at most once."""
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'DEVELOPING',
+                    paused_stage = NULL,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'AWAITING_GO'
+                """,
+                (now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def claim_needs_user_resume(self, task_id: str, to_status: str) -> Task | None:
+        """Atomically transition NEEDS_USER -> target active stage."""
+        target = str(to_status or "").strip().upper()
+        if target not in ACTIVE_STATES:
+            raise ValueError(f"invalid resume target status: {to_status!r}")
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    paused_stage = NULL,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'NEEDS_USER'
+                """,
+                (target, now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def skip_release_if_pending(
+        self,
+        task_id: str,
+        release_result_json: str,
+        reason: str = "跳过发布",
+    ) -> Task | None:
+        """Atomically archive a merged task awaiting/failing release as DONE (mutually exclusive with claim_task_release)."""
+        _ = reason
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'DONE',
+                    paused_stage = NULL,
+                    release_status = 'skipped',
+                    release_result_json = ?,
+                    error_message = NULL,
+                    last_question = NULL,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND (
+                    status IN ('AWAITING_RELEASE', 'RELEASE_FAILED')
+                    OR (
+                        status = 'NEEDS_USER'
+                        AND paused_stage = 'RELEASING'
+                        AND merged_sha IS NOT NULL
+                        AND trim(merged_sha) != ''
+                    )
+                  )
+                """,
+                (release_result_json, now, now, task_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def clear_worktree_path(self, task_id: str) -> Task | None:
+        """Clear worktree_path without bumping updated_at."""
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE tasks SET worktree_path = NULL WHERE id = ?", (task_id,))
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row)
 

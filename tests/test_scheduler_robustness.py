@@ -102,10 +102,13 @@ def test_execute_schedule_task_mode_composes_project_and_preset_and_rejects_unkn
 
     assert res["status"] == "ok"
     assert len(received) == 1
-    assert received[0].text == "#heavy rayctl: 检查并修复过期依赖"
+    assert received[0].text == "#heavy 检查并修复过期依赖"
+    assert received[0].project_id == "rayctl"
+    assert received[0].project_locked is True
     task = store.get_task(res["task_id"])
     assert task is not None
     assert task.project_id == "rayctl"
+    assert task.project_locked == 1
     assert task.preset == "heavy"
 
     # 2. Unknown project_id -> records failed schedule run and does not call handle_incoming

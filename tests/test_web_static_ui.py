@@ -1736,6 +1736,92 @@ eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexO
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
 
 
+def test_web_ui_409_handling_workflow_labels_bot_access_and_project_lock():
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+
+    # 1. Static presence checks for new badges, select, warning banner, and CSS rules
+    assert "当前执行链路" in js
+    assert "规划/受限（未接入自动交付）" in js
+    assert '<select name="default_workflow">' in js
+    assert 'id="proj-wf-warning"' in js
+    assert "已锁定项目" in js
+    assert "操作被拒绝：" in js
+    assert ".bot-access-conflict" in css
+    assert ".wf-warn-banner" in css
+    assert ".project-lock-badge" in css
+
+    # 2. Node execution test for sendTaskAction 409 refresh, renderWorkflows, and renderBots
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("function formatAccessLabel("), source.indexOf("function openBotModal(")));
+eval(source.slice(source.indexOf("async function renderWorkflows("), source.indexOf("function openWorkflowModal(")));
+
+const state = { tab: "tasks", bots: [], workflows: [] };
+const toasts = [];
+const toast = (msg, tone) => toasts.push([msg, tone]);
+let refreshedDrawer = 0;
+let refreshedBoard = 0;
+const refreshDrawer = () => { refreshedDrawer += 1; };
+const refreshTasksBoard = () => { refreshedBoard += 1; };
+const render = () => {};
+const confirmDialog = async () => true;
+const withBusy = (_el, fn) => fn();
+const $ = () => ({ onclick: null });
+const $$ = () => [];
+
+let apiImpl = async () => ({});
+const api = (...args) => apiImpl(...args);
+
+eval(source.slice(source.indexOf("async function sendTaskAction("), source.indexOf("async function renderDrawerBody(")));
+
+(async () => {
+  // 409 error shows "操作被拒绝：" error toast and triggers drawer + board refresh
+  apiImpl = async () => {
+    const e = new Error("任务已处于终态（DONE），无法取消。");
+    e.status = 409;
+    throw e;
+  };
+  await sendTaskAction("DF-1", "cancel", "cancel");
+  assert.deepEqual(toasts.at(-1), ["操作被拒绝：任务已处于终态（DONE），无法取消。", "error"]);
+  assert.equal(refreshedDrawer, 1);
+  assert.equal(refreshedBoard, 1);
+
+  // Workflows rendering shows execution labels and escapes HTML
+  apiImpl = async () => [
+    { id: "standard_delivery", name: "Standard", description: "desc", builtin: true, executable: true, execution_status: "executable", execution_label: "当前执行链路", steps: [] },
+    { id: "quick_fix", name: "Quick<Fix>", description: "desc2", builtin: true, executable: false, execution_status: "restricted", execution_label: "规划/受限（未接入自动交付）", steps: [] },
+  ];
+  const wfBox = { innerHTML: "" };
+  await renderWorkflows(wfBox);
+  assert.ok(wfBox.innerHTML.includes("当前执行链路"));
+  assert.ok(wfBox.innerHTML.includes("规划/受限（未接入自动交付）"));
+  assert.ok(wfBox.innerHTML.includes("Quick&lt;Fix&gt;"));
+  assert.ok(!wfBox.innerHTML.includes("Quick<Fix>"));
+
+  // Bots rendering shows required/effective access and conflict banner
+  apiImpl = async () => [
+    { id: "dev", name: "DevBot", cli: "codex", model: "m", effort: "high", mode: "read_only", required_access: "workspace_write", effective_access: "blocked", access_conflict: true, has_feishu_binding: false, description: "" },
+    { id: "supervisor", name: "SupBot", cli: "agy", model: "m", effort: "high", mode: "workspace_write", required_access: "read_only", effective_access: "read_only", access_conflict: false, has_feishu_binding: true, description: "" },
+  ];
+  const botBox = { innerHTML: "" };
+  await renderBots(botBox);
+  assert.ok(botBox.innerHTML.includes("阶段要求：可写 · 实际执行：已阻断（配置冲突）"));
+  assert.ok(botBox.innerHTML.includes("bot-access-conflict"));
+  assert.ok(botBox.innerHTML.includes("阶段要求：只读 · 实际执行：只读"));
+  assert.ok(botBox.innerHTML.includes("实际只读执行"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
 def test_argv_lines_round_trip_and_validation_in_node():
     """Verify formatArgvLines/parseArgvLines lossless round-trip and strict rejection of shell-quoted lines."""
     js_path = STATIC / "app.js"

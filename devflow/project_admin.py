@@ -14,7 +14,10 @@ from .config import (
     DEFAULT_ISSUE_LABELS,
     DEFAULT_ISSUE_TITLE_PREFIX,
     GitHubIssuesConfig,
+    effective_access,
+    is_access_conflict,
     load_config,
+    required_access_for_role,
 )
 from .config_io import SkipWrite, update_config_yaml
 from .git_ops import ensure_clean_mirror
@@ -416,7 +419,10 @@ def _format_bot_response(bot_id: str, merged: dict[str, Any], *, has_binding: bo
     idle_sec = int(merged.get("idle_timeout_sec", 180))
     hb_sec = int(merged.get("heartbeat_sec", 180))
     role_tier = str(merged.get("service_tier", ""))
-    role_mode = str(merged.get("mode", "workspace_write" if bot_id == "dev" else "read_only"))
+    role_mode = str(merged.get("mode", "workspace_write" if bot_id in {"dev", "release"} else "read_only"))
+    req_access = required_access_for_role(bot_id, fallback_mode=role_mode)
+    eff_access = effective_access(bot_id, role_mode)
+    conflict = is_access_conflict(bot_id, role_mode)
     fb_list: list[dict[str, Any]] = []
     for fb in (merged.get("fallback") or []):
         if not isinstance(fb, dict):
@@ -441,6 +447,9 @@ def _format_bot_response(bot_id: str, merged: dict[str, Any], *, has_binding: bo
         "description": str(merged.get("description", "")),
         "system_prompt": str(merged.get("system_prompt", "")),
         "mode": role_mode,
+        "required_access": req_access,
+        "effective_access": eff_access,
+        "access_conflict": conflict,
         "cli": merged["cli"],
         "model": merged["model"],
         "effort": merged["effort"],
@@ -484,7 +493,7 @@ def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dic
         if "mode" in payload:
             merged["mode"] = _validate_mode(payload["mode"])
         elif is_new:
-            merged["mode"] = "workspace_write" if bot_id == "dev" else "read_only"
+            merged["mode"] = "workspace_write" if bot_id in {"dev", "release"} else "read_only"
 
         for num_key in _ROLE_NUM_KEYS:
             if num_key in payload:
@@ -535,7 +544,6 @@ def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dic
         return _format_bot_response(bot_id, merged, has_binding=has_binding)
 
     return update_config_yaml(cfg_path, _mutate)
-
 
 def save_role_config(cfg_path: Path, role: str, payload: dict[str, Any]) -> dict[str, Any]:
     return save_bot_config(cfg_path, role, payload)
