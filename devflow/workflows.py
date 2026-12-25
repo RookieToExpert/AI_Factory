@@ -8,6 +8,48 @@ import re
 import yaml
 
 VALID_STEP_KINDS = frozenset({"agent_readonly", "agent_code", "test_gate", "human_gate", "pr_merge", "deploy_hook"})
+EXECUTABLE_WORKFLOWS = frozenset({"standard_delivery"})
+
+
+def workflow_execution_status(wf_id: str | None, registry: dict[str, "WorkflowConfig"] | None = None) -> str:
+    """Classify a workflow ID as 'executable', 'restricted', or 'unknown'."""
+    wid = str(wf_id or "").strip() or "standard_delivery"
+    reg = default_workflows() if not registry else registry
+    if wid not in reg:
+        return "unknown"
+    if wid in EXECUTABLE_WORKFLOWS:
+        return "executable"
+    return "restricted"
+
+
+def workflow_execution_label(status: str) -> str:
+    if status == "executable":
+        return "当前执行链路"
+    if status == "unknown":
+        return "未知工作流（未接入自动交付）"
+    return "规划/受限（未接入自动交付）"
+
+
+def workflow_block_reason(project: Any, registry: dict[str, "WorkflowConfig"] | None = None) -> str | None:
+    """Return a Chinese blocking reason when project's default_workflow cannot be executed automatically."""
+    wf_id = str(getattr(project, "default_workflow", "") or "standard_delivery").strip()
+    status = workflow_execution_status(wf_id, registry)
+    if status == "executable":
+        return None
+    pid = str(getattr(project, "id", "") or "unknown")
+    if status == "unknown":
+        return (
+            f"⛔ 项目 `{pid}` 配置的默认工作流 `{wf_id}` 未在系统中注册（未知工作流），"
+            "已暂停执行且不会创建 worktree、改动代码或合并 PR。"
+            "请在 Web 控制台「项目管理」或 `config.yaml` 中将该项目的 `default_workflow` 切换为 `standard_delivery`，"
+            "完成后回复 `retry` 继续，或回复 `cancel` 终止。"
+        )
+    return (
+        f"⛔ 项目 `{pid}` 当前配置的默认工作流 `{wf_id}` 属于「规划/受限（未接入自动交付）」工作流"
+        "（当前自动交付引擎仅可执行 `standard_delivery`），已暂停执行以避免静默按标准交付流程改动代码与合并 PR。"
+        "如需执行自动交付，请在 Web 控制台「项目管理」或 `config.yaml` 中将 `default_workflow` 切换为 `standard_delivery`，"
+        "然后回复 `retry` 继续，或回复 `cancel` 终止。"
+    )
 
 @dataclass(frozen=True)
 class WorkflowStep:

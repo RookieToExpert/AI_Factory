@@ -34,6 +34,44 @@ class BotConfig:
         return entries["FEISHU_APP_ID"], entries["FEISHU_APP_SECRET"]
 
 
+STAGE_ACCESS: dict[str, str] = {
+    "supervisor": "read_only",
+    "triage": "read_only",
+    "plan_reviewer": "read_only",
+    "dev": "workspace_write",
+    "audit": "read_only",
+    "release": "workspace_write",
+}
+
+
+def required_access_for_role(role_id: str, *, fallback_mode: str = "read_only") -> str:
+    """Return the access level required by the pipeline stage for a role."""
+    rid = str(role_id or "").strip()
+    if rid in STAGE_ACCESS:
+        return STAGE_ACCESS[rid]
+    return "workspace_write" if fallback_mode == "workspace_write" else "read_only"
+
+
+def effective_access(role_id: str, mode: str) -> str:
+    """Return the effective runtime access level for `(role_id, mode)`."""
+    rid = str(role_id or "").strip()
+    m = str(mode or "").strip()
+    if rid not in STAGE_ACCESS:
+        return "workspace_write" if m == "workspace_write" else "read_only"
+    req = STAGE_ACCESS[rid]
+    if req == "read_only":
+        return "read_only"
+    if rid == "dev":
+        return "blocked" if m == "read_only" else "workspace_write"
+    # release runs acceptance in isolated worktree (writable); legacy read_only only warns
+    return "workspace_write"
+
+
+def is_access_conflict(role_id: str, mode: str) -> bool:
+    """Return True when configured role mode blocks execution at runtime."""
+    return str(role_id or "").strip() == "dev" and str(mode or "").strip() == "read_only"
+
+
 @dataclass(frozen=True)
 class RoleConfig:
     role: str
@@ -47,8 +85,13 @@ class RoleConfig:
     name: str = ""
     description: str = ""
     system_prompt: str = ""
-    mode: str = "read_only"
+    mode: str = ""
     service_tier: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.mode:
+            default_mode = "workspace_write" if self.role in {"dev", "release"} else "read_only"
+            object.__setattr__(self, "mode", default_mode)
 
     @property
     def display_name(self) -> str:
@@ -433,6 +476,8 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         t_sec = int(r.get("timeout_sec", 1200))
         idle_sec = int(r.get("idle_timeout_sec", 180))
         hb_sec = int(r.get("heartbeat_sec", 180))
+        default_role_mode = "workspace_write" if role in {"dev", "release"} else "read_only"
+        resolved_role_mode = str(r.get("mode", default_role_mode))
         fb = tuple(
             RoleConfig(
                 role=role,
@@ -443,7 +488,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
                 idle_timeout_sec=int(f.get("idle_timeout_sec", idle_sec)),
                 heartbeat_sec=int(f.get("heartbeat_sec", hb_sec)),
                 name=str(f.get("name", role)), description=str(f.get("description", "")),
-                system_prompt=str(f.get("system_prompt", "")), mode=str(f.get("mode", "read_only")),
+                system_prompt=str(f.get("system_prompt", "")), mode=str(f.get("mode", resolved_role_mode)),
                 service_tier=str(f.get("service_tier", r.get("service_tier", ""))),
             )
             for f in (r.get("fallback") or [])
@@ -458,7 +503,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             heartbeat_sec=hb_sec,
             fallback=fb,
             name=str(r.get("name", "")), description=str(r.get("description", "")),
-            system_prompt=str(r.get("system_prompt", "")), mode=str(r.get("mode", "workspace_write" if role == "dev" else "read_only")),
+            system_prompt=str(r.get("system_prompt", "")), mode=resolved_role_mode,
             service_tier=str(r.get("service_tier", "")),
         )
     p_raw = raw.get("pipeline", {}) or {}

@@ -96,8 +96,20 @@ class ScheduleRunner:
                         row["prompt"],
                         f"schedule-{schedule_id}-{root}",
                     )
-                msg = IncomingMessage(message_id, self.orch.cfg.feishu.chat_id, None, None, message_id,
-                                      self.orch.cfg.feishu.owner_open_id, row["prompt"], True)
+                sched_pid = str(row.get("project_id") or "").strip() or None
+                sched_locked = bool(sched_pid and sched_pid in self.orch.cfg.projects)
+                msg = IncomingMessage(
+                    message_id,
+                    self.orch.cfg.feishu.chat_id,
+                    None,
+                    None,
+                    message_id,
+                    self.orch.cfg.feishu.owner_open_id,
+                    row["prompt"],
+                    True,
+                    project_id=sched_pid if sched_locked else None,
+                    project_locked=sched_locked,
+                )
                 self.orch.handle_incoming(msg)
                 task = self.orch.store.find_by_thread_or_root(thread_id=message_id, root_id=message_id, parent_id=None)
                 summary = f"created task {task.id}" if task else "task submitted"

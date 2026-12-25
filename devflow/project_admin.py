@@ -223,7 +223,7 @@ def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dic
     if not _BOT_ID.fullmatch(bot_id): raise ValueError("invalid bot_id")
     cli = str(payload.get("cli", ""))
     if cli not in {"agy", "codex", "claude"}: raise ValueError("invalid cli")
-    mode = str(payload.get("mode", "workspace_write" if bot_id == "dev" else "read_only"))
+    mode = str(payload.get("mode", "workspace_write" if bot_id in {"dev", "release"} else "read_only"))
     if mode not in {"read_only", "workspace_write"}: raise ValueError("invalid mode")
     item = {"cli": cli, "model": str(payload.get("model", "")), "effort": str(payload.get("effort", "medium")),
             "timeout_sec": int(payload.get("timeout_sec", 1200)), "idle_timeout_sec": int(payload.get("idle_timeout_sec", 180)),

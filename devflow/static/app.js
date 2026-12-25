@@ -63,6 +63,7 @@ const ICONS = {
   arrowRight: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
   sortAsc: '<path d="M12 19V5m-5 5 5-5 5 5"/>',
   sortDesc: '<path d="M12 5v14m-5-5 5 5 5-5"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
 };
 function icon(name) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`; }
 const STATUS_META = {
@@ -637,10 +638,34 @@ window.addEventListener("focus", () => {
   focusRefreshTimer = setTimeout(() => refreshTasksBoard(true), 100);
 });
 
+function formatAccessLabel(access) {
+  if (access === "workspace_write") return "可写";
+  if (access === "read_only") return "只读";
+  if (access === "blocked") return "已阻断（配置冲突）";
+  return String(access || "-");
+}
+
+function workflowExecBadge(status, label) {
+  const isExec = status === "executable";
+  const text = label || (isExec ? "当前执行链路" : "规划/受限（未接入自动交付）");
+  return `<span class="badge ${isExec ? "badge-ok" : "badge-warn"}">${esc(text)}</span>`;
+}
+
 async function renderBots(container) {
   const bots = await api("/api/bots");
   state.bots = bots;
-  container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small">${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div><div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`).join("")}</div>`;
+  container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => {
+    const reqAccess = b.required_access || b.mode;
+    const effAccess = b.effective_access || b.mode;
+    const conflictHtml = b.access_conflict
+      ? `<div class="bot-access-alert bot-access-conflict small">配置冲突：开发阶段要求可写（workspace_write），当前配置为只读（read_only），进入开发阶段前将被阻断。</div>`
+      : (b.id === "release" && b.mode === "read_only"
+        ? `<div class="bot-access-alert bot-access-warn small">兼容提示：发布前验收需要在隔离 worktree 写入临时产物，建议改为 workspace_write。</div>`
+        : (b.mode !== effAccess
+          ? `<div class="bot-access-alert bot-access-note small">提示：该阶段实际只读执行（配置为 ${esc(b.mode)} 不会放开写入权限）。</div>`
+          : ""));
+    return `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small bot-access-line">阶段要求：${esc(formatAccessLabel(reqAccess))} · 实际执行：${esc(formatAccessLabel(effAccess))} · 配置：${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div>${conflictHtml}<div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`;
+  }).join("")}</div>`;
   $("#btn-add-bot").onclick = () => openBotModal();
   $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
   $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }); }; });
@@ -667,7 +692,11 @@ function openBotModal(bot = {}) {
 async function renderWorkflows(container) {
   const workflows = await api("/api/workflows");
   state.workflows = workflows;
-  container.innerHTML = `<div class="toolbar"><button id="btn-add-workflow" class="btn btn-primary">+ 新建工作流</button></div><div class="grid">${workflows.map((w) => `<article class="card"><div class="task-top"><h3>${esc(w.name)}</h3><span class="badge">${esc(w.id)}</span></div><p class="muted">${esc(w.description || "")}</p><div class="pipeline">${w.steps.map((s) => `<span class="badge">${esc(s.id)} · ${esc(s.kind)}${s.bot_id ? ` · ${esc(s.bot_id)}` : ""}</span>`).join(" → ")}</div>${w.builtin ? "" : `<button class="btn btn-sm btn-danger" data-delete-workflow="${esc(w.id)}">删除</button>`}</article>`).join("")}</div>`;
+  container.innerHTML = `<div class="toolbar"><button id="btn-add-workflow" class="btn btn-primary">+ 新建工作流</button></div><div class="grid">${workflows.map((w) => {
+    const execStatus = w.execution_status || (w.id === "standard_delivery" ? "executable" : "restricted");
+    const execBadge = workflowExecBadge(execStatus, w.execution_label);
+    return `<article class="card"><div class="task-top"><h3>${esc(w.name)}</h3><div class="toolbar-group"><span class="badge">${esc(w.id)}</span>${execBadge}</div></div><p class="muted">${esc(w.description || "")}</p><div class="pipeline">${w.steps.map((s) => `<span class="badge">${esc(s.id)} · ${esc(s.kind)}${s.bot_id ? ` · ${esc(s.bot_id)}` : ""}</span>`).join(" → ")}</div>${w.builtin ? "" : `<button class="btn btn-sm btn-danger" data-delete-workflow="${esc(w.id)}">删除</button>`}</article>`;
+  }).join("")}</div>`;
   $("#btn-add-workflow").onclick = () => openWorkflowModal();
   $$('[data-delete-workflow]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个工作流？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/workflows/${encodeURIComponent(el.dataset.deleteWorkflow)}`, { method: "DELETE" }); render(); } catch (e) { toast(e.message, "error"); } }); }; });
 }
@@ -1523,8 +1552,11 @@ async function refreshDrawer({ silent = false } = {}) {
       ? ` · <a href="${esc(drawerIssueUrl)}" target="_blank" rel="noopener" class="badge issue-link mono">Issue #${drawerIssueNum}</a>`
       : ` · <span class="badge issue-link mono">Issue #${drawerIssueNum}</span>`)
     : "";
+  const projectLockHtml = task.project_locked
+    ? ` <span class="badge project-lock-badge" title="该项目由提交来源锁定，规划与修订不会切换到其他项目"><span class="icon project-lock-icon" aria-hidden="true">${icon("lock")}</span>已锁定项目</span>`
+    : "";
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
-  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
+  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${projectLockHtml}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
   const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
@@ -1736,17 +1768,31 @@ async function resyncTaskIssue(taskId, issueNumber) {
 
 async function sendTaskAction(taskId, action, text) {
   try {
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, {
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, {
       method: "POST",
       body: JSON.stringify({ action, text }),
     });
-    toast(`已发送操作：${action}`);
+    const actionReceipts = {
+      go: "已批准开工，开始执行交付",
+      cancel: "任务已取消",
+      retry: "已提交重试，任务恢复执行",
+      release: "已触发执行发布",
+      skip_release: "已跳过发布并归档完成",
+      reply: "已发送回复",
+    };
+    toast(res?.message || actionReceipts[action] || `已完成操作：${action}`);
     setTimeout(() => {
       refreshDrawer({ silent: true });
       if (state.tab === "tasks") refreshTasksBoard(true); else render();
     }, 600);
   } catch (err) {
-    toast("操作失败：" + err.message);
+    if (err && err.status === 409) {
+      toast("操作被拒绝：" + err.message, "error");
+      refreshDrawer({ silent: false });
+      if (state.tab === "tasks") refreshTasksBoard(true); else render();
+      return;
+    }
+    toast("操作失败：" + (err?.message || "未知错误"), "error");
   }
 }
 
@@ -2038,8 +2084,12 @@ function connectLogSSE(taskId) {
 
 /* ==================== TAB 2: PROJECTS ==================== */
 async function renderProjects(container) {
-  const projects = await api("/api/projects");
+  const [projects, workflows] = await Promise.all([
+    api("/api/projects"),
+    api("/api/workflows").catch(() => state.workflows || []),
+  ]);
   state.projects = projects;
+  if (Array.isArray(workflows) && workflows.length) state.workflows = workflows;
   container.innerHTML = `
     <div class="toolbar">
       <div class="muted">共托管 ${projects.length} 个项目，保存后立即热重载，4 个 Bot 同步生效。</div>
@@ -2061,7 +2111,7 @@ async function renderProjects(container) {
             ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
             ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
             ${(p.sensitive_paths || []).length ? `<div class="small"><strong>敏感路径：</strong><code>${esc(p.sensitive_paths.join(" · "))}</code></div>` : ""}
-            <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")}</div>
+            <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")} ${workflowExecBadge(p.workflow_execution_status || ((p.default_workflow || "standard_delivery") === "standard_delivery" ? "executable" : "restricted"), p.workflow_execution_label)}</div>
             ${(() => {
               const rel = p.release && typeof p.release === "object" ? p.release : null;
               const recipes = rel && rel.recipes && typeof rel.recipes === "object" ? rel.recipes : null;
@@ -2347,6 +2397,24 @@ async function applyReleaseDraftToForm({ draftState, textarea, serverRelease, ha
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
   const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], deploy: { type: "none" } };
+  const curWf = String(p.default_workflow || "standard_delivery").trim() || "standard_delivery";
+  const knownWorkflows = (Array.isArray(state.workflows) && state.workflows.length)
+    ? state.workflows
+    : [
+      { id: "standard_delivery", name: "Standard delivery", execution_status: "executable", execution_label: "当前执行链路" },
+      { id: "quick_fix", name: "Quick fix", execution_status: "restricted", execution_label: "规划/受限（未接入自动交付）" },
+      { id: "readonly_audit", name: "Read-only audit", execution_status: "restricted", execution_label: "规划/受限（未接入自动交付）" },
+    ];
+  const wfOptionsList = [...knownWorkflows];
+  if (!wfOptionsList.some((w) => w.id === curWf)) {
+    wfOptionsList.push({ id: curWf, name: curWf, execution_status: "unknown", execution_label: "未知工作流（未接入自动交付）" });
+  }
+  const wfSelectOptions = wfOptionsList.map((w) => {
+    const status = w.execution_status || (w.id === "standard_delivery" ? "executable" : "restricted");
+    const label = w.execution_label || (status === "executable" ? "当前执行链路" : "规划/受限（未接入自动交付）");
+    return `<option value="${esc(w.id)}" ${w.id === curWf ? "selected" : ""}>${esc(w.name || w.id)} (${esc(w.id)}) — ${esc(label)}</option>`;
+  }).join("");
+  const curWfExec = curWf === "standard_delivery";
   const gi = p.github_issues || {
     enabled: false,
     labels: ["devflow"],
@@ -2371,7 +2439,11 @@ function openProjectModal(proj) {
         <div class="field"><label>项目 ID（小写字母/数字/-/_）</label><input name="id" value="${esc(p.id)}" ${isEdit ? "readonly" : ""} required></div>
         <div class="field"><label>显示名称</label><input name="label" value="${esc(p.label)}" required></div>
       </div>
-      <div class="field"><label>默认工作流</label><input name="default_workflow" value="${esc(p.default_workflow || "standard_delivery")}"></div>
+      <div class="field">
+        <label>默认工作流</label>
+        <select name="default_workflow">${wfSelectOptions}</select>
+        <div id="proj-wf-warning" class="wf-warn-banner small ${curWfExec ? "hidden" : ""}">注意：当前所选工作流属于「规划/受限（未接入自动交付）」，该项目的任务将在规划/交付前暂停，需切换为 <code>standard_delivery</code> 后才可执行自动交付。</div>
+      </div>
       <div class="field-row">
         <div class="field"><label>默认分支</label><input name="default_branch" value="${esc(p.default_branch || "main")}"></div>
         <div class="field"><label>触发别名（逗号分隔）</label><input name="aliases" value="${esc((p.aliases || []).join(", "))}"></div>
@@ -2432,6 +2504,13 @@ function openProjectModal(proj) {
     const form = root.querySelector("#proj-form");
     const submitBtn = form.querySelector("[type=submit]");
     root.querySelector("#proj-cancel").onclick = closeModal;
+    const wfSelect = form.default_workflow;
+    const wfWarn = root.querySelector("#proj-wf-warning");
+    if (wfSelect && wfWarn) {
+      wfSelect.onchange = () => {
+        wfWarn.classList.toggle("hidden", (wfSelect.value || "").trim() === "standard_delivery");
+      };
+    }
 
     const draftState = {
       hasResult: false,

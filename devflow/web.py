@@ -18,12 +18,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import uuid
 
+from .config import effective_access, is_access_conflict, required_access_for_role
 from .feishu import IncomingMessage
 from .github_issues import IssueResyncConflictError, IssueResyncRejectedError, IssueSyncRunner
 from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
-from .workflows import save_workflow, delete_workflow
+from .workflows import (
+    EXECUTABLE_WORKFLOWS,
+    delete_workflow,
+    save_workflow,
+    workflow_execution_label,
+    workflow_execution_status,
+)
 from .scheduler import ScheduleRunner, validate_cron
-from .git_ops import verify_project_baseline
+from .git_ops import prune_worktrees, remove_worktree, verify_project_baseline
 from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -358,14 +365,55 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     return d
 
 def _bot_dict(bot_id, v, has_binding=False):
-    return {"id": bot_id, "role": bot_id, "name": v.display_name, "description": v.description, "system_prompt": v.system_prompt, "mode": v.mode, "cli": v.cli, "model": v.model, "effort": v.effort, "timeout_sec": v.timeout_sec, "idle_timeout_sec": v.idle_timeout_sec, "heartbeat_sec": v.heartbeat_sec, "fallback": [{"cli": x.cli, "model": x.model, "effort": x.effort} for x in v.fallback], "has_feishu_binding": bool(has_binding)}
+    req_access = required_access_for_role(bot_id, fallback_mode=v.mode)
+    eff_access = effective_access(bot_id, v.mode)
+    conflict = is_access_conflict(bot_id, v.mode)
+    return {
+        "id": bot_id,
+        "role": bot_id,
+        "name": v.display_name,
+        "description": v.description,
+        "system_prompt": v.system_prompt,
+        "mode": v.mode,
+        "required_access": req_access,
+        "effective_access": eff_access,
+        "access_conflict": conflict,
+        "cli": v.cli,
+        "model": v.model,
+        "effort": v.effort,
+        "timeout_sec": v.timeout_sec,
+        "idle_timeout_sec": v.idle_timeout_sec,
+        "heartbeat_sec": v.heartbeat_sec,
+        "fallback": [{"cli": x.cli, "model": x.model, "effort": x.effort} for x in v.fallback],
+        "has_feishu_binding": bool(has_binding),
+    }
 
 def _workflow_dict(w):
-    return {"id": w.id, "name": w.name, "description": w.description, "builtin": w.builtin, "steps": [{"id": s.id, "kind": s.kind, "bot_id": s.bot_id, "description": s.description, "max_loops": s.max_loops, "on_reject": s.on_reject} for s in w.steps]}
+    exec_status = workflow_execution_status(w.id, {w.id: w})
+    return {
+        "id": w.id,
+        "name": w.name,
+        "description": w.description,
+        "builtin": w.builtin,
+        "executable": exec_status == "executable",
+        "execution_status": exec_status,
+        "execution_label": workflow_execution_label(exec_status),
+        "steps": [
+            {
+                "id": s.id,
+                "kind": s.kind,
+                "bot_id": s.bot_id,
+                "description": s.description,
+                "max_loops": s.max_loops,
+                "on_reject": s.on_reject,
+            }
+            for s in w.steps
+        ],
+    }
 
 
 _BOARD_TASK_KEYS = (
-    "id", "title", "display_title", "status", "paused_stage", "project_id",
+    "id", "title", "display_title", "status", "paused_stage", "project_id", "project_locked",
     "created_at", "updated_at", "finished_at", "request_text", "pr_number",
     "pr_url", "issue_number", "issue_url", "can_resync_issue", "has_plan_md", "latest_log_file", "last_question", "error_message",
     "release_text", "merged_sha", "release_status", "release_plan", "release_result",
@@ -647,16 +695,41 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
 def _cleanup_terminal_worktrees(orch) -> list[str]:
     allowed = orch.cfg.worktrees_dir.resolve()
     cleaned: list[str] = []
+    touched_projects: set[str] = set()
     for task in orch.store.list_tasks(1000):
         if task.status not in TERMINAL_STATES or not task.worktree_path:
             continue
         path = Path(task.worktree_path).resolve()
-        if path == allowed or allowed not in path.parents or not path.exists():
-            continue
-        shutil.rmtree(path, ignore_errors=True)
+        in_bounds = path != allowed and allowed in path.parents
         if not path.exists():
-            orch.store.update_task(task.id, worktree_path=None, touch_updated_at=False)
+            orch.store.clear_worktree_path(task.id)
             cleaned.append(task.id)
+            if task.project_id and task.project_id in orch.cfg.projects:
+                touched_projects.add(task.project_id)
+            continue
+        if not in_bounds:
+            continue
+        if task.project_id and task.project_id in orch.cfg.projects:
+            project = orch.cfg.projects[task.project_id]
+            touched_projects.add(task.project_id)
+            try:
+                with orch._mirror_lock(task.project_id):
+                    remove_worktree(orch.cfg, project, path)
+            except Exception:
+                shutil.rmtree(path, ignore_errors=True)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            orch.store.clear_worktree_path(task.id)
+            cleaned.append(task.id)
+    for pid in sorted(touched_projects):
+        project = orch.cfg.projects.get(pid)
+        if project is not None:
+            try:
+                with orch._mirror_lock(pid):
+                    prune_worktrees(orch.cfg, project)
+            except Exception:
+                pass
     return cleaned
 
 
@@ -964,7 +1037,8 @@ def make_handler(orch, scheduler, issue_syncer=None):
                             last_commit = subprocess.run(["git", "-C", str(mirror), "log", "-1", "--format=%cI"], capture_output=True, text=True, timeout=5).stdout.strip() or None
                         except (OSError, subprocess.SubprocessError):
                             pass
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    wf_status = workflow_execution_status(p.default_workflow, orch.cfg.workflows)
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"workflow_execution_status":wf_status,"workflow_execution_label":workflow_execution_label(wf_status),"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
@@ -1000,13 +1074,13 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 request_text = str(body.get("request_text", "")).strip()
                 if not request_text:
                     return self._send(400, {"error": "request_text is required"})
-                project_id = body.get("project_id")
+                raw_pid = body.get("project_id")
+                project_id = str(raw_pid).strip() if raw_pid is not None and str(raw_pid).strip() else None
                 if project_id and project_id not in orch.cfg.projects:
                     return self._send(400, {"error": "unknown project_id"})
+                project_locked = bool(project_id)
                 preset = str(body.get("preset", "")).strip()
                 release_text = str(body.get("release_text", "") or "").strip()
-                if project_id and not orch.cfg.match_project_hint(request_text):
-                    request_text = f"{project_id}: {request_text}"
                 if preset:
                     request_text = f"#{preset} {request_text}"
                 if release_text:
@@ -1019,33 +1093,60 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 root=f"web-{uuid.uuid4().hex[:12]}"
                 message_id = root
                 if orch.notifier.enabled:
+                    feishu_text = f"[项目: {project_id}] {request_text}" if project_locked else request_text
                     try:
                         message_id = orch.notifier.send_chat(
-                            cfg.feishu.chat_id, request_text, f"web-task-{root}"
+                            cfg.feishu.chat_id, feishu_text, f"web-task-{root}"
                         )
                     except Exception as exc:
                         return self._send(502, {"error": f"Feishu message failed: {exc}"})
-                msg=IncomingMessage(message_id, cfg.feishu.chat_id, None,None,message_id,cfg.feishu.owner_open_id,request_text,True)
+                msg=IncomingMessage(
+                    message_id,
+                    cfg.feishu.chat_id,
+                    None,
+                    None,
+                    message_id,
+                    cfg.feishu.owner_open_id,
+                    request_text,
+                    True,
+                    project_id=project_id,
+                    project_locked=project_locked,
+                )
                 threading.Thread(target=orch.handle_incoming,args=(msg,),daemon=True).start(); return self._send(202,{"root_message_id":message_id})
             m = re.fullmatch(r"/api/tasks/([^/]+)/action", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
                     return self._send(400, {"error": "invalid task id"})
-                t = orch.store.get_task(m.group(1))
-                if not t: return self._send(404, {"error": "not found"})
-                action = str(body.get("action", "")); text = str(body.get("text", action))
-                if action == "cancel": orch.cancel_task(t.id, reason="Web Console cancel")
-                elif action in {"go", "retry", "reply", "release", "skip_release"}:
-                    if action == "release":
-                        msg_text = "release"
-                    elif action == "skip_release":
-                        msg_text = "跳过发布"
-                    else:
-                        msg_text = text
-                    msg = IncomingMessage(f"web-{uuid.uuid4().hex[:12]}", t.chat_id, t.root_message_id, t.root_message_id, t.thread_id or t.root_message_id, cfg.feishu.owner_open_id, msg_text, False)
+                action = str(body.get("action", "")).strip()
+                text = str(body.get("text", action))
+                if action == "reply":
+                    t = orch.store.get_task(m.group(1))
+                    if not t:
+                        return self._send(404, {"error": "not found"})
+                    msg = IncomingMessage(
+                        f"web-{uuid.uuid4().hex[:12]}",
+                        t.chat_id,
+                        t.root_message_id,
+                        t.root_message_id,
+                        t.thread_id or t.root_message_id,
+                        cfg.feishu.owner_open_id,
+                        text,
+                        False,
+                    )
                     threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
-                else: return self._send(400, {"error": "invalid action"})
-                return self._send(202, {"ok": True})
+                    return self._send(202, {"ok": True, "status": t.status})
+                res = orch.prepare_control_action(
+                    m.group(1),
+                    action,
+                    text=text,
+                    trigger_id=f"web-{uuid.uuid4().hex[:12]}",
+                )
+                if not res.ok:
+                    return self._send(res.http_status, {"error": res.message, "status": res.current_status})
+                if res.background is not None:
+                    threading.Thread(target=res.background, daemon=True).start()
+                    return self._send(202, {"ok": True, "status": res.current_status, "message": res.message})
+                return self._send(200, {"ok": True, "status": res.current_status, "message": res.message})
             if path == "/api/projects/probe":
                 try:return self._send(200,probe_github_repo(cfg,str(body.get("repository", ""))))
                 except Exception as e:return self._send(400,{"error":str(e)})

@@ -9,7 +9,7 @@ State graph (strictly unidirectional except bounded AUDITING -> DEVELOPING):
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fnmatch
 import json
@@ -42,6 +42,7 @@ from .release import (
 from .web import task_web_url
 from .git_ops import (
     DiffStats,
+    MergeShaUnverifiedError,
     commit_worktree_changes,
     create_worktree,
     ensure_clean_mirror,
@@ -55,6 +56,7 @@ from .git_ops import (
     verify_release_checkout,
     verify_and_clean_worktree,
 )
+from .workflows import workflow_block_reason, workflow_execution_status
 from .prompts import (
     AUDIT_SCHEMA,
     DEV_SCHEMA,
@@ -111,6 +113,8 @@ _APPROVE_WORDS = frozenset({"go", "ok", "yes", "y", "确认", "批准", "同意"
 _CANCEL_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了"})
 _RELEASE_WORDS = frozenset({"release", "发布", "确认发布", "执行发布", "重试发布"})
 _SKIP_RELEASE_WORDS = frozenset({"skip_release", "skip-release", "跳过发布", "不发了", "这次不发了", "只合并"})
+_RETRY_WORDS = frozenset({"retry", "重试", "resume", "继续"})
+_CONTROL_WORDS = _APPROVE_WORDS | _RELEASE_WORDS | _SKIP_RELEASE_WORDS | _RETRY_WORDS
 _APPLY_RELEASE_DRAFT_WORDS = frozenset({"应用", "apply", "保存", "确认应用", "确认保存"})
 _CANCEL_RELEASE_DRAFT_WORDS = frozenset({"stop", "cancel", "abort", "取消", "停止", "终止", "算了", "放弃"})
 _RELEASE_DESIGN_LINE_RE = re.compile(r"^\s*发布方案\s*[:：]\s*(\S+)(.*)$")
@@ -119,6 +123,15 @@ _HELP_WORDS = frozenset({"help", "帮助", "?"})
 _TRIVIAL_ACK_WORDS = frozenset({
     "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
 })
+
+
+@dataclass
+class ControlActionResult:
+    ok: bool
+    http_status: int
+    message: str
+    current_status: str
+    background: Callable[[], Any] | None = None
 
 
 _WARM_DEV_SESSION_TTL_SEC = 600
@@ -559,7 +572,12 @@ class Orchestrator:
         if not clean_text:
             return
 
-        project_hint = self.cfg.match_project_hint(clean_text)
+        if msg.project_locked and msg.project_id and msg.project_id in self.cfg.projects:
+            project_hint: str | None = msg.project_id
+            is_locked = True
+        else:
+            project_hint = self.cfg.match_project_hint(clean_text)
+            is_locked = False
         task = self.store.create_task(
             chat_id=msg.chat_id,
             root_message_id=msg.message_id,
@@ -568,15 +586,21 @@ class Orchestrator:
             request_text=clean_text,
             preset=preset,
             release_text=release_text,
+            project_locked=is_locked,
         )
         self.store.log_event(task.id, "PLANNING", "created", f"收到需求: {clean_text[:120]}")
         tier_tag_label = f" [档位: #{manual_tier}]" if manual_tier else (f" [档位: #{preset}]" if preset else "")
+        proj_ack = (
+            f"（已锁定项目：`{project_hint}`）"
+            if is_locked
+            else (f"（候选项目：`{project_hint}`）" if project_hint else "")
+        )
         self.notifier.post(
             role="supervisor",
             parent_message_id=task.root_message_id,
             text=(
                 f"收到任务 `{task.id}`"
-                + (f"（候选项目：`{project_hint}`）" if project_hint else "")
+                + proj_ack
                 + tier_tag_label
                 + "，总指挥正在读取项目架构并生成方案（Plan）..."
             ),
@@ -1082,6 +1106,17 @@ class Orchestrator:
             feedback = msg.text.strip()
             if not feedback or normalized in _TRIVIAL_ACK_WORDS:
                 return
+            if normalized in _CONTROL_WORDS:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"`{task.id}` 当前已是终态 `{task.status}`，控制指令 `{feedback}` 已忽略；"
+                        "如需重开请直接描述新的反馈。"
+                    ),
+                    dedup_key=f"terminal-ctrl-ignored-{msg.message_id}",
+                )
+                return
             prev_status = task.status
             prev_pr = f"（上次 PR：{task.pr_url}）" if task.pr_url else ""
             self.store.append_user_note(
@@ -1151,13 +1186,16 @@ class Orchestrator:
 
         if task.status == "AWAITING_GO":
             if normalized in _APPROVE_WORDS:
-                self.notifier.post(
-                    role="supervisor",
-                    parent_message_id=task.root_message_id,
-                    text=f"`{task.id}` 方案已确认，开始自动执行：开发 → 审核 → 合并发布。",
-                    dedup_key=f"go-{msg.message_id}",
-                )
-                self.run_delivery_stages(task.id)
+                claimed = self.store.claim_awaiting_go(task.id)
+                if claimed is None:
+                    self.notifier.post(
+                        role="supervisor",
+                        parent_message_id=task.root_message_id,
+                        text=f"`{task.id}` 状态已变化，已忽略重复确认。",
+                        dedup_key=f"go-dup-{msg.message_id}",
+                    )
+                    return
+                self._start_approved_delivery(task.id, trigger_id=msg.message_id)
             else:
                 cmd_tier, rest_text = extract_tier_command(msg.text)
                 if cmd_tier is not None:
@@ -1193,18 +1231,21 @@ class Orchestrator:
 
         if task.status == "NEEDS_USER":
             stage = task.paused_stage or "PLANNING"
-            # Legacy deploy post-merge retry: code is already merged, only re-run deploy!
+            # Legacy deploy post-merge skip
             if stage == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
                 if normalized in _SKIP_RELEASE_WORDS:
                     self.skip_post_merge_release(task.id, reason="用户回复跳过部署")
                     return
-                if normalized not in {"retry", "继续", "resume"} and normalized not in _RELEASE_WORDS:
-                    self.store.append_user_note(task.id, "RELEASING", msg.text.strip())
-                self.run_post_merge_release(
-                    task.id,
-                    trigger_msg_id=msg.message_id,
-                    allow_legacy_needs_user=True,
+                ok = self._resume_from_needs_user(
+                    task, msg.text.strip(), normalized, msg.mentioned_roles, msg.message_id
                 )
+                if not ok:
+                    self.notifier.post(
+                        role="supervisor",
+                        parent_message_id=task.root_message_id,
+                        text=f"`{task.id}` 状态已变化，已忽略重复操作。",
+                        dedup_key=f"resume-dup-{msg.message_id}",
+                    )
                 return
             cmd_tier, rest_text = extract_tier_command(msg.text)
             if cmd_tier is not None:
@@ -1231,40 +1272,244 @@ class Orchestrator:
             else:
                 reply_text = msg.text.strip()
                 reply_norm = normalized
-            target_roles = [r for r in msg.mentioned_roles if r != "supervisor"]
-            target_role = target_roles[0] if target_roles else ""
-            if target_role == "audit" and task.head_sha:
-                stage = "AUDITING"
-            elif target_role == "dev":
-                stage = "DEVELOPING"
-            elif target_role == "release" and task.pr_url and not (
-                task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
-            ):
-                stage = "RELEASING"
-            if reply_norm not in {"retry", "继续", "resume"}:
-                self.store.append_user_note(task.id, f"{stage}@{target_role}" if target_role else stage, reply_text)
-            self.registry.clear_cancel(task.id)
-            # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
-            if stage == "DEVELOPING" and task.rework_count >= self.cfg.pipeline.max_rework:
-                self.store.update_task(task.id, rework_count=max(0, self.cfg.pipeline.max_rework - 1))
-            is_conflict_resume = (
-                stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+            ok = self._resume_from_needs_user(
+                task, reply_text, reply_norm, msg.mentioned_roles, msg.message_id
             )
+            if not ok:
+                self.notifier.post(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=f"`{task.id}` 状态已变化，已忽略重复恢复请求。",
+                    dedup_key=f"resume-dup-{msg.message_id}",
+                )
+
+    def _start_approved_delivery(self, task_id: str, trigger_id: str = "") -> Task:
+        task = self.store.get_task(task_id)
+        assert task is not None
+        self.notifier.post(
+            role="supervisor",
+            parent_message_id=task.root_message_id,
+            text=f"`{task.id}` 方案已确认，开始自动执行：开发 → 审核 → 合并发布。",
+            dedup_key=f"go-{trigger_id or task.id}",
+        )
+        return self.run_delivery_stages(task.id)
+
+    def _prepare_needs_user_resume(
+        self,
+        task: Task,
+        msg_text: str,
+        normalized: str,
+        mentioned_roles: tuple[str, ...],
+        trigger_id: str,
+    ) -> tuple[Task, Callable[[], Any]] | None:
+        stage = task.paused_stage or "PLANNING"
+        if stage == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
+            claimed = self.claim_post_merge_release(task.id, allow_legacy_needs_user=True)
+            if claimed is None:
+                return None
+            if normalized not in _RETRY_WORDS and normalized not in _RELEASE_WORDS and msg_text.strip():
+                self.store.append_user_note(task.id, "RELEASING", msg_text.strip())
+            return claimed, lambda: self.execute_claimed_release(task.id, claimed, trigger_id=trigger_id)
+
+        target_roles = [r for r in mentioned_roles if r != "supervisor"]
+        target_role = target_roles[0] if target_roles else ""
+        if target_role == "audit" and task.head_sha:
+            stage = "AUDITING"
+        elif target_role == "dev":
+            stage = "DEVELOPING"
+        elif target_role == "release" and task.pr_url and not (
+            task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+        ):
+            stage = "RELEASING"
+        if stage not in ACTIVE_STATES:
+            stage = "PLANNING"
+
+        was_conflict_resume = (
+            stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+        )
+        prev_rework = task.rework_count
+
+        claimed = self.store.claim_needs_user_resume(task.id, stage)
+        if claimed is None:
+            return None
+        if normalized not in _RETRY_WORDS and msg_text.strip():
+            self.store.append_user_note(
+                task.id, f"{stage}@{target_role}" if target_role else stage, msg_text.strip()
+            )
+        self.registry.clear_cancel(task.id)
+        # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
+        if stage == "DEVELOPING" and prev_rework >= self.cfg.pipeline.max_rework:
+            self.store.update_task(task.id, rework_count=max(0, self.cfg.pipeline.max_rework - 1))
+
+        def _run_resumed() -> Task:
             resume_text = (
                 f"🔀 `{task.id}` 已收到你的指示，将在原分支交由开发 Bot 解决与最新主干的合并冲突并复测..."
-                if is_conflict_resume
+                if was_conflict_resume
                 else f"`{task.id}` 已收到你的指示，从 `{stage}` 阶段继续执行..."
             )
             self.notifier.post(
                 role="supervisor",
-                parent_message_id=task.root_message_id,
+                parent_message_id=claimed.root_message_id,
                 text=resume_text,
-                dedup_key=f"resume-{msg.message_id}",
+                dedup_key=f"resume-{trigger_id or claimed.updated_at}",
             )
             if stage == "PLANNING":
-                self.run_plan_stage(task.id)
-            else:
-                self.run_delivery_stages(task.id, start_stage=stage)
+                return self.run_plan_stage(task.id)
+            return self.run_delivery_stages(task.id, start_stage=stage)
+
+        return claimed, _run_resumed
+
+    def _resume_from_needs_user(
+        self,
+        task: Task,
+        msg_text: str,
+        normalized: str,
+        mentioned_roles: tuple[str, ...],
+        trigger_id: str,
+    ) -> bool:
+        prepared = self._prepare_needs_user_resume(
+            task, msg_text, normalized, mentioned_roles, trigger_id
+        )
+        if prepared is None:
+            return False
+        _, runner = prepared
+        runner()
+        return True
+
+    def prepare_control_action(
+        self,
+        task_id: str,
+        action: str,
+        *,
+        text: str = "",
+        trigger_id: str = "",
+    ) -> ControlActionResult:
+        """Synchronously validate and atomically CAS-claim a Web/API control action."""
+        act = str(action or "").strip()
+        task = self.store.get_task(task_id)
+        if task is None:
+            return ControlActionResult(False, 404, f"未找到任务 {task_id}", "")
+
+        if act == "cancel":
+            if task.status in TERMINAL_STATES:
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"任务已处于终态（{task.status}），无法取消。",
+                    task.status,
+                )
+            reason = str(text or "").strip()
+            if not reason or reason.lower() == "cancel":
+                reason = "Web Console cancel"
+            updated = self.cancel_task(task_id, reason=reason)
+            if updated is None:
+                latest = self.store.get_task(task_id)
+                cur = latest.status if latest else task.status
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"任务已处于终态（{cur}），无法取消。",
+                    cur,
+                )
+            return ControlActionResult(True, 200, "任务已取消。", updated.status, None)
+
+        if act == "go":
+            claimed = self.store.claim_awaiting_go(task_id)
+            if claimed is None:
+                latest = self.store.get_task(task_id)
+                cur = latest.status if latest else task.status
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"当前任务状态为 {cur}，仅在待确认方案（AWAITING_GO）时可批准开工（go）。",
+                    cur,
+                )
+            trig = trigger_id or f"web-go-{uuid.uuid4().hex[:12]}"
+            return ControlActionResult(
+                True,
+                202,
+                "已批准开工，开始执行交付流程。",
+                claimed.status,
+                lambda: self._start_approved_delivery(task_id, trigger_id=trig),
+            )
+
+        if act == "release":
+            claimed = self.claim_post_merge_release(task_id, allow_legacy_needs_user=True)
+            if claimed is None:
+                latest = self.store.get_task(task_id)
+                cur = latest.status if latest else task.status
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"当前任务状态为 {cur}，无法执行发布（仅待确认发布或发布失败状态可执行）。",
+                    cur,
+                )
+            trig = trigger_id or f"web-rel-{uuid.uuid4().hex[:12]}"
+            return ControlActionResult(
+                True,
+                202,
+                "已触发执行发布。",
+                claimed.status,
+                lambda: self.execute_claimed_release(task_id, claimed, trigger_id=trig),
+            )
+
+        if act == "skip_release":
+            updated = self.skip_post_merge_release(task_id, reason="Web Console 跳过发布")
+            if updated is None:
+                latest = self.store.get_task(task_id)
+                cur = latest.status if latest else task.status
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"当前任务状态为 {cur}，无法跳过发布（仅待确认发布或发布失败状态可执行）。",
+                    cur,
+                )
+            return ControlActionResult(True, 200, "已跳过发布并归档完成。", updated.status, None)
+
+        if act == "retry":
+            if task.status == "RELEASE_FAILED":
+                claimed = self.claim_post_merge_release(task_id, allow_legacy_needs_user=False)
+                if claimed is None:
+                    latest = self.store.get_task(task_id)
+                    cur = latest.status if latest else task.status
+                    return ControlActionResult(
+                        False,
+                        409,
+                        f"当前任务状态为 {cur}，无法重试发布。",
+                        cur,
+                    )
+                trig = trigger_id or f"web-retry-{uuid.uuid4().hex[:12]}"
+                return ControlActionResult(
+                    True,
+                    202,
+                    "已触发重试发布。",
+                    claimed.status,
+                    lambda: self.execute_claimed_release(task_id, claimed, trigger_id=trig),
+                )
+            if task.status == "NEEDS_USER":
+                trig = trigger_id or f"web-retry-{uuid.uuid4().hex[:12]}"
+                msg_text = str(text or "retry")
+                norm = msg_text.strip().lower().strip("。！!., ")
+                prepared = self._prepare_needs_user_resume(task, msg_text, norm, (), trig)
+                if prepared is None:
+                    latest = self.store.get_task(task_id)
+                    cur = latest.status if latest else task.status
+                    return ControlActionResult(
+                        False,
+                        409,
+                        f"当前任务状态为 {cur}，无法继续重试。",
+                        cur,
+                    )
+                claimed, bg = prepared
+                return ControlActionResult(True, 202, "已从断点恢复执行。", claimed.status, bg)
+            return ControlActionResult(
+                False,
+                409,
+                f"当前任务状态为 {task.status}，不支持重试（仅暂停待介入或发布失败状态可重试）。",
+                task.status,
+            )
+
+        return ControlActionResult(False, 400, f"不支持的控制动作：{act}", task.status)
 
     # ------------------------------------------------------------------
     # GitHub Issue lifecycle comment helper (non-blocking, sanitized)
@@ -1317,23 +1562,33 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Cancel / Fail / Status helpers
     # ------------------------------------------------------------------
-    def cancel_task(self, task_id: str, reason: str = "cancelled") -> None:
+    def cancel_task(self, task_id: str, reason: str = "cancelled") -> Task | None:
+        prev = self.store.get_task(task_id)
+        if not prev:
+            return None
+        updated = self.store.cancel_task_if_active(task_id, reason=reason)
+        if updated is None:
+            return None
         killed = self.registry.cancel(task_id)
-        task = self.store.get_task(task_id)
-        if not task:
-            return
-        updated = self.store.update_task(task_id, status="CANCELLED", error_message=reason)
-        self.store.log_event(task_id, task.status, "cancelled", f"{reason} (killed_proc={killed})")
+        self.registry.clear_activity(task_id)
+        self.store.log_event(task_id, prev.status, "cancelled", f"{reason} (killed_proc={killed})")
         self._log_tier_outcome(task_id, "CANCELLED")
-        if task.project_id and task.worktree_path and task.project_id in self.cfg.projects:
-            try:
-                with self._mirror_lock(task.project_id):
-                    remove_worktree(self.cfg, self.cfg.projects[task.project_id], Path(task.worktree_path))
-            except Exception:
-                log.exception("Worktree cleanup failed for %s", task_id)
+        wt_raw = updated.worktree_path
+        if wt_raw:
+            wt_path = Path(wt_raw)
+            if updated.project_id and updated.project_id in self.cfg.projects:
+                try:
+                    with self._mirror_lock(updated.project_id):
+                        remove_worktree(self.cfg, self.cfg.projects[updated.project_id], wt_path)
+                except Exception:
+                    log.exception("Worktree cleanup failed for %s", task_id)
+            if not wt_path.exists():
+                cleared = self.store.clear_worktree_path(task_id)
+                if cleared is not None:
+                    updated = cleared
         self._post_notification(
             role="supervisor",
-            parent_message_id=task.root_message_id,
+            parent_message_id=updated.root_message_id,
             text=f"🛑 `{task_id}` 已终止（{reason}）。" + ("已强杀运行中的子进程。" if killed else ""),
             dedup_key=f"cancelled-{task_id}",
         )
@@ -1343,6 +1598,35 @@ class Orchestrator:
             detail=reason,
             dedup_key=f"cancelled-{task_id}",
         )
+        return updated
+
+    def _is_task_project_locked(self, task: Task) -> bool:
+        return bool(getattr(task, "project_locked", 0) or task.issue_number is not None)
+
+    def _locked_project_id(self, task: Task) -> str | None:
+        if self._is_task_project_locked(task) and task.project_id and task.project_id in self.cfg.projects:
+            return task.project_id
+        return None
+
+    def _check_workflow_executable(self, task_id: str, project: ProjectConfig, stage: str) -> bool:
+        reason = workflow_block_reason(project, self.cfg.workflows)
+        if reason is None:
+            return True
+        wf_id = str(project.default_workflow or "standard_delivery").strip()
+        wf_status = workflow_execution_status(wf_id, self.cfg.workflows)
+        self.store.log_event(
+            task_id,
+            stage,
+            "workflow_blocked",
+            f"工作流 `{wf_id}` ({wf_status}) 未接入自动交付，已暂停",
+            {
+                "project_id": project.id,
+                "default_workflow": wf_id,
+                "execution_status": wf_status,
+            },
+        )
+        self._pause_for_user(task_id, stage, "supervisor", reason)
+        return False
 
     def fail_task(self, task_id: str, reason: str = "failed") -> None:
         killed = self.registry.cancel(task_id)
@@ -2172,6 +2456,20 @@ class Orchestrator:
                     task = self.store.update_task(task_id, status="PLANNING", paused_stage=None, error_message=None)
             plan_ro_warnings: list[str] = []
 
+            if self._is_task_project_locked(task):
+                if not task.project_id or task.project_id not in self.cfg.projects:
+                    self._pause_for_user(
+                        task_id,
+                        "PLANNING",
+                        "supervisor",
+                        f"⛔ 任务已锁定项目 `{task.project_id or '-'}`，但该项目已不在当前配置中，已暂停且禁止自动切换到其他项目。请恢复项目配置后回复 `retry`，或 `cancel` 终止。",
+                    )
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                if not self._check_workflow_executable(task_id, self.cfg.projects[task.project_id], "PLANNING"):
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
+
+            locked_pid = self._locked_project_id(task)
+
             try:
                 add_dirs: list[Path] = []
                 mirror_dir: Path | None = None
@@ -2210,6 +2508,11 @@ class Orchestrator:
                 )
                 if task.release_text:
                     release_hint_block += f"\n\n## 原始发布说明\n{task.release_text}"
+                lock_hint_block = (
+                    f"\n\n## 目标项目锁定\n目标项目已由用户锁定为 `{locked_pid}`，`project_id` 必须为 `{locked_pid}`，严禁切换到其他项目。"
+                    if locked_pid
+                    else ""
+                )
                 if resume_sid:
                     latest_note = task.user_notes[-1]["text"] if task.user_notes else ""
                     if latest_note:
@@ -2217,20 +2520,21 @@ class Orchestrator:
                             f"请结合用户最新补充/修订意见，直接基于前面已查到的代码与线上事实更新方案并输出严格 JSON：\n"
                             f"用户补充：{latest_note}\n"
                             f"（不要重复之前已经做过的探查，除非绝对必要。若用户修改了发布方式，如「这次不发了」/「只合并」，请同步更新 `release_plan`。）"
-                            f"{release_hint_block}"
+                            f"{lock_hint_block}{release_hint_block}"
                         )
                     else:
                         prompt = (
                             "刚才会话因上限暂停。请直接基于前面已经查到的所有代码和线上探查事实，"
                             "不要重复之前的探查，直接收敛并输出最终严格 JSON Plan。"
-                            f"{release_hint_block}"
+                            f"{lock_hint_block}{release_hint_block}"
                         )
                 else:
                     prompt = build_plan_prompt(self.cfg, task.request_text, task.project_id, task.user_notes,
                                                memory_context=self.memory.compose_for("supervisor", task.project_id), bot_name=role_cfg.display_name, custom_system_prompt=role_cfg.system_prompt,
                                                host_capabilities=format_host_capabilities(detect_host_capabilities(self.cfg)),
                                                attachments=[str(p) for p in attach_paths],
-                                               release_text=task.release_text or "")
+                                               release_text=task.release_text or "",
+                                               locked_project_id=locked_pid)
 
                 extra_plan_kwargs: dict[str, Any] = {"images": attach_paths} if attach_paths else {}
                 res = self.runner.run_structured(
@@ -2275,10 +2579,19 @@ class Orchestrator:
                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
-            if task.issue_number is not None and task.project_id and task.project_id in self.cfg.projects:
-                pid = task.project_id
+            if locked_pid:
+                raw_pid = str(plan.get("project_id", "")).strip()
+                pid = locked_pid
                 plan = dict(plan)
                 plan["project_id"] = pid
+                if raw_pid != pid:
+                    self.store.log_event(
+                        task_id,
+                        "PLANNING",
+                        "project_lock_enforced",
+                        f"项目已锁定为 `{pid}`，已强制覆盖模型返回的 `{raw_pid or '(空)'}`",
+                        {"locked_project_id": pid, "model_project_id": raw_pid, "stage": "plan"},
+                    )
             else:
                 pid = str(plan.get("project_id", "")).strip()
             if pid not in self.cfg.projects:
@@ -2293,6 +2606,10 @@ class Orchestrator:
 
             review_record: dict[str, Any] | None = None
             target_project = self.cfg.projects[pid]
+            if task.project_id != pid:
+                task = self.store.update_task(task_id, project_id=pid)
+            if not self._check_workflow_executable(task_id, target_project, "PLANNING"):
+                return self.store.get_task(task_id)  # type: ignore[return-value]
             tier_active = self._is_tier_execution_active(task, target_project)
             tier_policy = resolve_tier_policy(self.cfg, task.effective_tier) if tier_active else None
             plan_round = sum(
@@ -2357,7 +2674,10 @@ class Orchestrator:
                         refreshed = self.store.get_task(task_id) or task
                         revise_resume_sid = refreshed.plan_session_id if role_cfg.cli == "agy" else None
                         if revise_resume_sid:
-                            revise_prompt = build_plan_revision_prompt(review_data=review_data)
+                            revise_prompt = build_plan_revision_prompt(
+                                review_data=review_data,
+                                locked_project_id=locked_pid,
+                            )
                         else:
                             base_plan_prompt = build_plan_prompt(
                                 self.cfg,
@@ -2370,11 +2690,13 @@ class Orchestrator:
                                 host_capabilities=host_caps,
                                 attachments=[str(p) for p in attach_paths],
                                 release_text=task.release_text or "",
+                                locked_project_id=locked_pid,
                             )
                             revise_prompt = build_plan_revision_prompt(
                                 review_data=review_data,
                                 base_plan_prompt=base_plan_prompt,
                                 previous_plan=plan,
+                                locked_project_id=locked_pid,
                             )
                         try:
                             revise_res = self.runner.run_structured(
@@ -2419,10 +2741,19 @@ class Orchestrator:
                                 q = revised_plan.get("question") or revised_plan.get("summary") or "总指挥修订方案时需要你补充需求细节。"
                                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"{q}{ro_suffix}")
                                 return self.store.get_task(task_id)  # type: ignore[return-value]
-                            if task.issue_number is not None and task.project_id and task.project_id in self.cfg.projects:
-                                new_pid = task.project_id
+                            if locked_pid:
+                                raw_new_pid = str(revised_plan.get("project_id", "")).strip()
+                                new_pid = locked_pid
                                 revised_plan = dict(revised_plan)
                                 revised_plan["project_id"] = new_pid
+                                if raw_new_pid != new_pid:
+                                    self.store.log_event(
+                                        task_id,
+                                        "PLANNING",
+                                        "project_lock_enforced",
+                                        f"方案修订阶段项目已锁定为 `{new_pid}`，已强制覆盖模型返回的 `{raw_new_pid or '(空)'}`",
+                                        {"locked_project_id": new_pid, "model_project_id": raw_new_pid, "stage": "plan-revise"},
+                                    )
                             else:
                                 new_pid = str(revised_plan.get("project_id", "")).strip()
                             if new_pid not in self.cfg.projects:
@@ -2455,6 +2786,8 @@ class Orchestrator:
                 review_record = {"status": "skipped", "reason": f"{task.effective_tier} 档不需要复核"}
 
             target_project = self.cfg.projects[pid]
+            if not self._check_workflow_executable(task_id, target_project, "PLANNING"):
+                return self.store.get_task(task_id)  # type: ignore[return-value]
             validation = validate_release_plan(
                 target_project,
                 plan.get("release_plan"),
@@ -2562,6 +2895,9 @@ class Orchestrator:
                 release_plan,
             )
 
+        if not self._check_workflow_executable(task_id, project, start_stage):
+            return self.store.get_task(task_id)  # type: ignore[return-value]
+
         # Prepare or reuse isolated worktree (short mirror lock avoids git index.lock contention)
         wt_path: Path | None = Path(task.worktree_path) if task.worktree_path else None
         branch = task.branch_name
@@ -2621,6 +2957,20 @@ class Orchestrator:
                 is_conflict_round = bool(merge_conflict_note)
                 task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
                 dev_role, _, _ = self._resolve_role_for_tier(task, "dev", project)
+                if dev_role.mode == "read_only":
+                    block_msg = (
+                        f"⛔ 开发 Bot `{dev_role.role}` 当前配置为 `read_only`，但开发阶段需要写入隔离 worktree，"
+                        "已阻断执行。请在 Bot 中心将其模式改为 `workspace_write` 后回复 `retry` 继续。"
+                    )
+                    self.store.log_event(
+                        task_id,
+                        "DEVELOPING",
+                        "bot_access_blocked",
+                        f"dev role `{dev_role.role}` mode=read_only blocked",
+                        {"role": dev_role.role, "mode": dev_role.mode, "required_access": "workspace_write"},
+                    )
+                    self._pause_for_user(task_id, "DEVELOPING", "supervisor", block_msg)
+                    return self.store.get_task(task_id)  # type: ignore[return-value]
                 dev_start_attempt = sum(
                     1
                     for event in self.store.list_events(task_id, limit=10000)
@@ -3102,6 +3452,19 @@ class Orchestrator:
                             )
 
                     rel_role, _, _ = self._resolve_role_for_tier(task, "release", project)
+                    if rel_role.mode == "read_only":
+                        self.store.log_event(
+                            task_id,
+                            "RELEASING",
+                            "bot_mode_mismatch",
+                            f"发布 Bot `{rel_role.role}` 配置为 read_only，但发布前实测验收需要在隔离 worktree 中写入临时产物（兼容执行，建议改为 workspace_write）",
+                            {
+                                "role": rel_role.role,
+                                "mode": rel_role.mode,
+                                "required_access": "workspace_write",
+                                "effective_access": "workspace_write",
+                            },
+                        )
                     release_cwd = wt_path
                     if not last_diff_text and wt_path and (wt_path / ".git").exists() and base_sha and task.head_sha:
                         try:
@@ -3231,6 +3594,14 @@ class Orchestrator:
                         self.registry.set_activity(task_id, stage="release", step_label="merge", activity="锁定 SHA 合并 PR")
                         with self._mirror_lock(project.id):
                             merged_sha = merge_pr_locked(self.cfg, project, task.pr_number, task.head_sha)
+                    except MergeShaUnverifiedError as exc:
+                        self._pause_for_user(
+                            task_id,
+                            "RELEASING",
+                            "release",
+                            f"PR 已合并但未能确认合并提交（已暂停且未写入 merged_sha）：{exc}。请核实后回复 `retry` 重新解析合并提交。",
+                        )
+                        return self.store.get_task(task_id)  # type: ignore[return-value]
                     except Exception as exc:
                         self._pause_for_user(task_id, "RELEASING", "release", f"合并或部署失败：{exc}")
                         return self.store.get_task(task_id)  # type: ignore[return-value]
@@ -3388,35 +3759,37 @@ class Orchestrator:
             acceptance_checks=checks,
         )
 
-    def run_post_merge_release(
+    def claim_post_merge_release(
         self,
         task_id: str,
         *,
-        trigger_msg_id: str = "",
         allow_legacy_needs_user: bool = False,
     ) -> Task | None:
-        """Atomically claim and execute post-merge release for AWAITING_RELEASE or RELEASE_FAILED tasks."""
+        """Atomically claim a merged task for post-merge release."""
         task = self.store.get_task(task_id)
         if task is None:
             return None
         project = self.cfg.projects.get(task.project_id or "") if task.project_id else None
         if project is None:
-            return task
+            return None
         rel_status_tag = "legacy_running" if not project.has_explicit_release else "running"
-        claimed = self.store.claim_task_release(
+        return self.store.claim_task_release(
             task_id,
             allow_legacy_needs_user=allow_legacy_needs_user,
             release_status=rel_status_tag,
         )
-        if claimed is None:
-            self.notifier.post(
-                role="release",
-                parent_message_id=task.root_message_id,
-                text=f"`{task_id}` 发布正在执行中或当前状态不可触发发布，已忽略重复请求。",
-                dedup_key=f"release-busy-{trigger_msg_id or task_id}",
-            )
-            return self.store.get_task(task_id)
 
+    def execute_claimed_release(
+        self,
+        task_id: str,
+        claimed: Task,
+        *,
+        trigger_id: str = "",
+    ) -> Task | None:
+        """Execute post-merge release for an already CAS-claimed task."""
+        project = self.cfg.projects.get(claimed.project_id or "") if claimed.project_id else None
+        if project is None:
+            return self.store.get_task(task_id)
         merged_sha = str(claimed.merged_sha or claimed.head_sha or "").strip()
         if not merged_sha:
             err = "缺少已合并的 Commit SHA（merged_sha），无法执行发布。"
@@ -3435,7 +3808,7 @@ class Orchestrator:
             role="release",
             parent_message_id=claimed.root_message_id,
             text=f"🚀 `{task_id}` 开始执行发布（方案：`{recipe_name}` · Commit `{merged_sha[:8]}`）...",
-            dedup_key=f"release-start-{trigger_msg_id or claimed.updated_at}",
+            dedup_key=f"release-start-{trigger_id or claimed.updated_at}",
         )
         try:
             return self._execute_post_merge_release(
@@ -3447,15 +3820,39 @@ class Orchestrator:
         finally:
             self.registry.clear_activity(task_id)
 
-    def skip_post_merge_release(self, task_id: str, *, reason: str = "跳过发布") -> Task | None:
-        """Archive an AWAITING_RELEASE / RELEASE_FAILED / legacy post-merge task as DONE without releasing."""
+    def run_post_merge_release(
+        self,
+        task_id: str,
+        *,
+        trigger_msg_id: str = "",
+        allow_legacy_needs_user: bool = False,
+    ) -> Task | None:
+        """Atomically claim and execute post-merge release for AWAITING_RELEASE or RELEASE_FAILED tasks."""
         task = self.store.get_task(task_id)
         if task is None:
             return None
-        if task.status not in {"AWAITING_RELEASE", "RELEASE_FAILED"} and not (
-            task.status == "NEEDS_USER" and task.paused_stage == "RELEASING" and task.merged_sha
-        ):
+        project = self.cfg.projects.get(task.project_id or "") if task.project_id else None
+        if project is None:
             return task
+        claimed = self.claim_post_merge_release(
+            task_id,
+            allow_legacy_needs_user=allow_legacy_needs_user,
+        )
+        if claimed is None:
+            self.notifier.post(
+                role="release",
+                parent_message_id=task.root_message_id,
+                text=f"`{task_id}` 发布正在执行中或当前状态不可触发发布，已忽略重复请求。",
+                dedup_key=f"release-busy-{trigger_msg_id or task_id}",
+            )
+            return self.store.get_task(task_id)
+        return self.execute_claimed_release(task_id, claimed, trigger_id=trigger_msg_id)
+
+    def skip_post_merge_release(self, task_id: str, *, reason: str = "跳过发布") -> Task | None:
+        """Atomically archive an AWAITING_RELEASE / RELEASE_FAILED / legacy post-merge task as DONE without releasing."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            return None
         merged_sha = str(task.merged_sha or task.head_sha or "")
         rel_result = {
             "ok": True,
@@ -3464,15 +3861,13 @@ class Orchestrator:
             "merged_sha": merged_sha,
             "summary": f"代码已合并（`{merged_sha[:8]}`），{reason}。",
         }
-        updated = self.store.update_task(
+        updated = self.store.skip_release_if_pending(
             task_id,
-            status="DONE",
-            paused_stage=None,
-            release_status="skipped",
-            release_result_json=json.dumps(rel_result, ensure_ascii=False),
-            error_message=None,
-            last_question=None,
+            json.dumps(rel_result, ensure_ascii=False),
+            reason=reason,
         )
+        if updated is None:
+            return None
         self.store.log_event(task_id, "RELEASING", "release_skipped", rel_result["summary"], {"release_result": rel_result})
         self._log_tier_outcome(task_id, "DONE")
         self.notifier.post(

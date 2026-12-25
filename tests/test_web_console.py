@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 from pathlib import Path
+import shutil
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import yaml
@@ -17,10 +18,12 @@ from devflow.config import (
     ProxyConfig,
     RoleConfig,
     WebConfig,
+    load_config,
 )
 from devflow.feishu import Notifier
 from devflow.memory import MemoryStore
 from devflow.pipeline import Orchestrator
+from devflow.project_admin import save_bot_config
 from devflow.prompts import build_plan_prompt
 from devflow.runners import ProcessRegistry, RunResult
 from devflow.scheduler import ScheduleRunner, cron_matches, validate_cron
@@ -997,13 +1000,270 @@ def test_queued_task_visibility_across_board_overview_tasks_and_detail(tmp_path:
         assert detail["current_activity"] == "排队等待规划并发槽位"
         assert detail["live_started_at"] is None
 
-        # Cancel queued task via action endpoint
+        # Cancel queued task via action endpoint (synchronous CAS returns 200)
         code, act, _ = _http_json(
             f"{base}/api/tasks/{t_q1.id}/action",
             method="POST",
             body={"action": "cancel"},
         )
-        assert code == 202 and act["ok"] is True
+        assert code == 200 and act["ok"] is True
+        assert act["status"] == "CANCELLED"
         assert store.get_task(t_q1.id).status == "CANCELLED"
+    finally:
+        handle.stop()
+
+
+def test_web_action_terminal_cancel_returns_409_and_preserves_state_and_notifications(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+
+    notified: list[dict] = []
+    issue_calls: list[tuple] = []
+
+    class _RecordingNotifier:
+        enabled = True
+
+        def __init__(self, feishu_cfg):
+            self.cfg = feishu_cfg
+
+        def post(self, **kwargs):
+            notified.append(kwargs)
+            return "om_rec"
+
+        def send_chat(self, *args, **kwargs):
+            return "om_root"
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        _RecordingNotifier(cfg.feishu),
+        runner=_DummyRunner(),
+        registry=ProcessRegistry(),
+        issue_commenter=lambda *a, **kw: (issue_calls.append((a, kw)), True)[1],
+    )
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        for idx, term in enumerate(("DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"), 1):
+            t = store.create_issue_task(
+                chat_id="oc_test",
+                root_message_id=f"r-term-{idx}",
+                thread_id=f"r-term-{idx}",
+                project_id="rayctl",
+                request_text=f"task {term}",
+                preset=None,
+                issue_number=900 + idx,
+                issue_url=f"https://github.com/RookieToExpert/rayctl/issues/{900 + idx}",
+                title=f"task {term}",
+            )
+            assert t is not None
+            orig_err = None if term == "DONE" else f"orig err {term}"
+            store.update_task(
+                t.id,
+                status=term,
+                error_message=orig_err,
+                finished_at="2026-02-02T00:00:00Z",
+            )
+            code, body, _ = _http_json(
+                f"{base}/api/tasks/{t.id}/action",
+                method="POST",
+                body={"action": "cancel"},
+            )
+            assert code == 409
+            assert body["status"] == term
+            assert "终态" in body["error"]
+            after = store.get_task(t.id)
+            assert after is not None
+            assert after.status == term
+            assert after.finished_at == "2026-02-02T00:00:00Z"
+            assert after.error_message == orig_err
+
+        assert notified == []
+        assert issue_calls == []
+
+        # Unknown task returns 404, unknown action returns 400
+        code404, _, _ = _http_json(f"{base}/api/tasks/DF-9999-999/action", method="POST", body={"action": "cancel"})
+        assert code404 == 404
+        t_active = store.create_task(
+            chat_id="oc_test",
+            root_message_id="r-act-400",
+            thread_id="r-act-400",
+            project_id="rayctl",
+            request_text="active",
+            preset=None,
+        )
+        code400, _, _ = _http_json(f"{base}/api/tasks/{t_active.id}/action", method="POST", body={"action": "bogus"})
+        assert code400 == 400
+    finally:
+        handle.stop()
+
+
+def test_web_action_concurrent_go_and_cleanup_terminal_worktrees(tmp_path: Path):
+    import threading
+    from unittest.mock import patch
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_DummyRunner(),
+        registry=ProcessRegistry(),
+    )
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        t_go = store.create_task(
+            chat_id="oc_test",
+            root_message_id="r-http-go",
+            thread_id="r-http-go",
+            project_id="rayctl",
+            request_text="go race",
+            preset=None,
+        )
+        store.update_task(t_go.id, status="AWAITING_GO")
+
+        delivery_calls: list[str] = []
+        done_ev = threading.Event()
+
+        def _fake_delivery(tid: str, start_stage: str = "DEVELOPING"):
+            delivery_calls.append(tid)
+            done_ev.set()
+            return store.get_task(tid)
+
+        barrier = threading.Barrier(2)
+        codes: list[int] = []
+
+        def _fire():
+            barrier.wait(timeout=5)
+            c, _, _ = _http_json(f"{base}/api/tasks/{t_go.id}/action", method="POST", body={"action": "go"})
+            codes.append(c)
+
+        with patch.object(orch, "run_delivery_stages", side_effect=_fake_delivery):
+            th1 = threading.Thread(target=_fire)
+            th2 = threading.Thread(target=_fire)
+            th1.start()
+            th2.start()
+            th1.join(timeout=5)
+            th2.join(timeout=5)
+            done_ev.wait(timeout=5)
+
+        assert sorted(codes) == [202, 409]
+        assert delivery_calls == [t_go.id]
+
+        # Test _cleanup_terminal_worktrees via API:
+        # 1) Ghost path (does not exist on disk) -> DB cleared + included in cleaned_task_ids
+        ghost_wt = cfg.worktrees_dir / "DF-ghost-rayctl"
+        t_ghost = store.create_task(
+            chat_id="oc_test",
+            root_message_id="r-ghost",
+            thread_id="r-ghost",
+            project_id="rayctl",
+            request_text="ghost",
+            preset=None,
+        )
+        store.update_task(t_ghost.id, status="DONE", worktree_path=str(ghost_wt))
+
+        # 2) In-bounds existing worktree -> calls remove_worktree + prune_worktrees + DB cleared
+        real_wt = cfg.worktrees_dir / "DF-real-rayctl"
+        real_wt.mkdir(parents=True, exist_ok=True)
+        (real_wt / "f.txt").write_text("x", encoding="utf-8")
+        t_real = store.create_task(
+            chat_id="oc_test",
+            root_message_id="r-real",
+            thread_id="r-real",
+            project_id="rayctl",
+            request_text="real",
+            preset=None,
+        )
+        store.update_task(t_real.id, status="CANCELLED", worktree_path=str(real_wt))
+
+        # 3) Out-of-bounds existing directory -> untouched on disk and in DB
+        outside_dir = tmp_path / "outside_precious"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        (outside_dir / "keep.txt").write_text("keep", encoding="utf-8")
+        t_out = store.create_task(
+            chat_id="oc_test",
+            root_message_id="r-out",
+            thread_id="r-out",
+            project_id="rayctl",
+            request_text="outside",
+            preset=None,
+        )
+        store.update_task(t_out.id, status="FAILED", worktree_path=str(outside_dir))
+
+        removed_paths: list[Path] = []
+        pruned_projects: list[str] = []
+
+        def _fake_remove(c, p, wt):
+            removed_paths.append(Path(wt))
+            shutil.rmtree(wt, ignore_errors=True)
+
+        def _fake_prune(c, p):
+            pruned_projects.append(p.id)
+
+        with (
+            patch("devflow.web.remove_worktree", side_effect=_fake_remove),
+            patch("devflow.web.prune_worktrees", side_effect=_fake_prune),
+        ):
+            code, res, _ = _http_json(f"{base}/api/system/cleanup-worktrees", method="POST", body={})
+
+        assert code == 200
+        assert set(res["cleaned_task_ids"]) == {t_ghost.id, t_real.id}
+        assert store.get_task(t_ghost.id).worktree_path is None
+        assert store.get_task(t_real.id).worktree_path is None
+        assert removed_paths == [real_wt.resolve()]
+        assert pruned_projects == ["rayctl"]
+        assert outside_dir.exists() and (outside_dir / "keep.txt").exists()
+        assert store.get_task(t_out.id).worktree_path == str(outside_dir)
+    finally:
+        handle.stop()
+
+
+def test_web_bots_workflows_and_projects_expose_access_and_execution_metadata(tmp_path: Path):
+    cfg_path, _ = _write_temp_config(tmp_path)
+    save_bot_config(
+        cfg_path,
+        "dev",
+        {"cli": "codex", "model": "gpt-6.2-astra", "effort": "high", "mode": "read_only"},
+    )
+    cfg = load_config(cfg_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(
+        cfg,
+        store,
+        Notifier(cfg.feishu, enabled=False),
+        runner=_DummyRunner(),
+        registry=ProcessRegistry(),
+    )
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        code, bots, _ = _http_json(f"{base}/api/bots")
+        assert code == 200
+        by_id = {b["id"]: b for b in bots}
+        assert by_id["dev"]["required_access"] == "workspace_write"
+        assert by_id["dev"]["effective_access"] == "blocked"
+        assert by_id["dev"]["access_conflict"] is True
+        assert by_id["supervisor"]["required_access"] == "read_only"
+        assert by_id["supervisor"]["effective_access"] == "read_only"
+        assert by_id["supervisor"]["access_conflict"] is False
+
+        code, wfs, _ = _http_json(f"{base}/api/workflows")
+        assert code == 200
+        wf_by_id = {w["id"]: w for w in wfs}
+        assert wf_by_id["standard_delivery"]["executable"] is True
+        assert wf_by_id["standard_delivery"]["execution_status"] == "executable"
+        assert wf_by_id["standard_delivery"]["execution_label"] == "当前执行链路"
+        assert wf_by_id["quick_fix"]["executable"] is False
+        assert wf_by_id["quick_fix"]["execution_status"] == "restricted"
+        assert "规划/受限" in wf_by_id["quick_fix"]["execution_label"]
+        assert wf_by_id["readonly_audit"]["executable"] is False
+
+        code, projs, _ = _http_json(f"{base}/api/projects")
+        assert code == 200
+        assert projs[0]["workflow_execution_status"] == "executable"
+        assert projs[0]["workflow_execution_label"] == "当前执行链路"
     finally:
         handle.stop()

@@ -9,10 +9,18 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from typing import Callable
 import uuid
 
 from .config import AppConfig, ProjectConfig
 from .runners import build_subprocess_env
+
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class MergeShaUnverifiedError(RuntimeError):
+    """Raised when a merged PR's exact merge commit SHA cannot be verified in GitHub or local mirror."""
 
 
 @dataclass
@@ -216,6 +224,13 @@ def remove_worktree(cfg: AppConfig, project: ProjectConfig, wt_path: Path | None
         _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=git_cwd, env=env, check=False)
         _run(["git", "worktree", "prune"], cwd=git_cwd, env=env, check=False)
     shutil.rmtree(wt_path, ignore_errors=True)
+
+
+def prune_worktrees(cfg: AppConfig, project: ProjectConfig) -> None:
+    """Prune stale worktree administrative metadata in a project's mirror repository."""
+    repo_dir = cfg.repos_dir / project.id
+    if (repo_dir / ".git").exists() or (repo_dir / "HEAD").exists():
+        _run(["git", "worktree", "prune"], cwd=repo_dir, env=build_subprocess_env(cfg), timeout=30, check=False)
 
 
 def commit_worktree_changes(
@@ -553,35 +568,153 @@ def rebase_worktree_onto_default(
     return True, new_head, origin_sha
 
 
+def resolve_pr_merge_commit(
+    cfg: AppConfig,
+    project: ProjectConfig,
+    pr_number: int,
+    *,
+    attempts: int = 5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Resolve the exact 40-char mergeCommit.oid for a PR from GitHub with bounded retry."""
+    env = build_subprocess_env(cfg)
+    repo_dir = cfg.repos_dir / project.id
+    run_cwd = repo_dir if repo_dir.is_dir() else None
+    last_oid = ""
+    total = max(1, int(attempts))
+    for i in range(total):
+        proc = _run(
+            [
+                "gh", "pr", "view", str(pr_number),
+                "--repo", project.repository,
+                "--json", "state,mergeCommit,headRefOid",
+            ],
+            cwd=run_cwd,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                info = json.loads(proc.stdout or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                info = {}
+            mc = info.get("mergeCommit") if isinstance(info, dict) else None
+            oid = str(mc.get("oid") or "").strip() if isinstance(mc, dict) else ""
+            last_oid = oid
+            if _SHA40_RE.fullmatch(oid):
+                return oid
+        if i + 1 < total:
+            sleep(min(2.0, 0.5 * (i + 1)))
+    raise MergeShaUnverifiedError(
+        f"无法通过 GitHub 确认 PR #{pr_number} 的合并提交 SHA（mergeCommit.oid={last_oid!r}）"
+    )
+
+
+def ensure_commit_in_mirror(cfg: AppConfig, project: ProjectConfig, sha: str) -> Path:
+    """Verify `sha` exists as a commit object in the local mirror, fetching it once if needed."""
+    target = str(sha or "").strip()
+    if not _SHA40_RE.fullmatch(target):
+        raise MergeShaUnverifiedError(f"非法的合并提交 SHA：{target!r}")
+    env = build_subprocess_env(cfg)
+    repo_dir = cfg.repos_dir / project.id
+    if not (repo_dir / ".git").exists():
+        repo_dir = ensure_clean_mirror(cfg, project)
+    check_proc = _run(
+        ["git", "cat-file", "-e", f"{target}^{{commit}}"],
+        cwd=repo_dir,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if check_proc.returncode == 0:
+        return repo_dir
+    _run(
+        [*_git_auth_args(), "fetch", "origin", target],
+        cwd=repo_dir,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    recheck = _run(
+        ["git", "cat-file", "-e", f"{target}^{{commit}}"],
+        cwd=repo_dir,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if recheck.returncode != 0:
+        raise MergeShaUnverifiedError(
+            f"本地镜像中不存在合并提交 `{target}`（已尝试 fetch origin {target} 仍失败）"
+        )
+    return repo_dir
+
+
 def merge_pr_locked(
     cfg: AppConfig,
     project: ProjectConfig,
     pr_number: int,
     expected_head_sha: str,
 ) -> str:
-    """Merge PR ONLY if remote head still matches the exact audited commit SHA."""
+    """Merge PR ONLY if remote head still matches the exact audited commit SHA, returning exact mergeCommit.oid."""
     env = build_subprocess_env(cfg)
+    repo_dir = cfg.repos_dir / project.id
+    run_cwd = repo_dir if repo_dir.is_dir() else None
     method_flag = {
         "squash": "--squash",
         "merge": "--merge",
         "rebase": "--rebase",
     }.get(cfg.pipeline.merge_method, "--squash")
 
-    _run(
+    already_merged = False
+    merged_sha = ""
+    view_proc = _run(
         [
-            "gh", "pr", "merge", str(pr_number),
+            "gh", "pr", "view", str(pr_number),
             "--repo", project.repository,
-            method_flag,
-            "--delete-branch",
-            "--match-head-commit", expected_head_sha,
+            "--json", "state,mergeCommit,headRefOid",
         ],
-        cwd=cfg.repos_dir / project.id,
+        cwd=run_cwd,
         env=env,
-        timeout=90,
+        timeout=60,
+        check=False,
     )
-    # Sync local mirror to the merged main commit
-    repo_dir = ensure_clean_mirror(cfg, project)
-    merged_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, timeout=30).stdout.strip()
+    if view_proc.returncode == 0:
+        try:
+            info = json.loads(view_proc.stdout or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            info = {}
+        if isinstance(info, dict) and str(info.get("state") or "").upper() == "MERGED":
+            pr_head = str(info.get("headRefOid") or "").strip()
+            if expected_head_sha and pr_head and pr_head != expected_head_sha:
+                raise MergeShaUnverifiedError(
+                    f"PR #{pr_number} 已处于 MERGED 状态，但 headRefOid (`{pr_head[:8]}`) 与待审 SHA (`{expected_head_sha[:8]}`) 不一致"
+                )
+            already_merged = True
+            mc = info.get("mergeCommit")
+            candidate = str(mc.get("oid") or "").strip() if isinstance(mc, dict) else ""
+            if _SHA40_RE.fullmatch(candidate):
+                merged_sha = candidate
+
+    if not already_merged:
+        _run(
+            [
+                "gh", "pr", "merge", str(pr_number),
+                "--repo", project.repository,
+                method_flag,
+                "--delete-branch",
+                "--match-head-commit", expected_head_sha,
+            ],
+            cwd=run_cwd,
+            env=env,
+            timeout=90,
+        )
+
+    if not merged_sha:
+        merged_sha = resolve_pr_merge_commit(cfg, project, pr_number)
+
+    ensure_clean_mirror(cfg, project)
+    ensure_commit_in_mirror(cfg, project, merged_sha)
     return merged_sha
 
 

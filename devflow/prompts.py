@@ -370,6 +370,7 @@ def build_plan_prompt(
     host_capabilities: str = "",
     attachments: list[str] | None = None,
     release_text: str = "",
+    locked_project_id: str | None = None,
 ) -> str:
     proj_lines = []
     for pid, p in cfg.projects.items():
@@ -383,11 +384,19 @@ def build_plan_prompt(
         notes_block = "\n\n## 用户补充意见/历史澄清\n" + "\n".join(
             f"- [{n['stage']}] {n['text']}" for n in user_notes
         )
-    hint_line = f"推断候选项目：`{project_hint}`（请核实是否正确）。" if project_hint else "请根据需求判断属于哪个项目。"
+    effective_hint = locked_project_id or project_hint
+    if locked_project_id:
+        hint_line = (
+            f"目标项目已由用户锁定为 `{locked_project_id}`，`project_id` 必须为 `{locked_project_id}`，严禁切换到其他项目。"
+        )
+    elif project_hint:
+        hint_line = f"推断候选项目：`{project_hint}`（请核实是否正确）。"
+    else:
+        hint_line = "请根据需求判断属于哪个项目。"
 
     memory_block = f"\n\n{memory_context}" if memory_context else ""
     host_block = f"\n\n## 当前宿主机环境能力\n{host_capabilities}" if host_capabilities else ""
-    recipes_md = format_recipes_for_prompt(cfg, project_hint)
+    recipes_md = format_recipes_for_prompt(cfg, effective_hint)
     recipes_block = f"\n\n## 已登记项目发布方案（Release Recipes）\n{recipes_md}" if recipes_md else ""
     release_text_block = (
         f"\n\n## 用户发布说明（请据此生成结构化 release_plan）\n{release_text.strip()}"
@@ -504,6 +513,7 @@ def build_plan_revision_prompt(
     review_data: dict[str, Any],
     base_plan_prompt: str | None = None,
     previous_plan: dict[str, Any] | None = None,
+    locked_project_id: str | None = None,
 ) -> str:
     summary = str(review_data.get("summary") or "").strip()
     issues = [i for i in (review_data.get("issues") or []) if isinstance(i, dict)]
@@ -519,6 +529,11 @@ def build_plan_revision_prompt(
             f"   - 建议：{suggestion}"
         )
     issues_block = "\n".join(issue_lines) if issue_lines else "- （复核者未列出具体条目，请参考复核摘要审视方案）"
+    lock_line = (
+        f"\n4. 目标项目已由用户锁定为 `{locked_project_id}`，`project_id` 必须为 `{locked_project_id}`。"
+        if locked_project_id
+        else ""
+    )
     revision_instructions = f"""## 方案交叉复核意见（请逐条处理并输出修订后的最终 Plan JSON）
 - 复核结论：`revise`
 - 复核摘要：{summary or '（无）'}
@@ -528,7 +543,7 @@ def build_plan_revision_prompt(
 ## 修订要求（仅此一轮，请一次性收敛）
 1. 针对上述每一条问题逐条核实并处理：**采纳则直接修改方案对应字段，不采纳则说明具体代码/需求依据**。
 2. 在输出 JSON 的 `review_responses` 数组中按条给出简洁中文处理说明（例如 `"[采纳] #1 ..."` 或 `"[不采纳] #2 ..."`）。
-3. 严格保持 `PLAN_SCHEMA` 全部必填字段完整合法，只读分析、严禁修改任何代码文件。"""
+3. 严格保持 `PLAN_SCHEMA` 全部必填字段完整合法，只读分析、严禁修改任何代码文件。{lock_line}"""
 
     if base_plan_prompt:
         prev_block = ""
