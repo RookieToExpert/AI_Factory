@@ -95,6 +95,23 @@ fi
 
 CONFIG_PATH="${DEVFLOW_CONFIG:-$DEVFLOW_DIR/config.yaml}"
 DIST_DIR="${DEVFLOW_PAGES_DIST:-$DEVFLOW_DIR/pages-dist}"
+STATE_FILE="${DEVFLOW_PAGES_STATE:-$DEVFLOW_DIR/.pages-last-deployed}"
+
+"$PYTHON_BIN" - "$DIST_DIR" "$STATE_FILE" <<'PY' || refuse "Invalid DEVFLOW_PAGES_STATE path"
+from pathlib import Path
+import sys
+
+dist_raw = Path(sys.argv[1]).expanduser()
+state_raw = Path(sys.argv[2]).expanduser()
+if state_raw.is_symlink():
+    raise SystemExit(f"state file must not be a symlink: {state_raw}")
+if state_raw.exists() and not state_raw.is_file():
+    raise SystemExit(f"state file must be a regular file: {state_raw}")
+dist_resolved = dist_raw.parent.resolve() / dist_raw.name
+state_resolved = state_raw.parent.resolve() / state_raw.name
+if state_resolved == dist_resolved or dist_resolved in state_resolved.parents:
+    raise SystemExit(f"state file must reside outside DIST_DIR: {state_raw}")
+PY
 
 if [[ -d "$DEVFLOW_DIR/devflow" ]]; then
   export PYTHONPATH="${DEVFLOW_DIR}${PYTHONPATH:+:$PYTHONPATH}"
@@ -110,11 +127,45 @@ fi
 
 rc=0
 "${export_cmd[@]}" || rc=$?
-if [[ "$rc" -eq 3 ]]; then
-  echo "快照无变化"
-  exit 0
-elif [[ "$rc" -ne 0 ]]; then
+if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
   refuse "export-static failed with exit code ${rc}"
+fi
+
+BUNDLE_VERSION="$("$PYTHON_BIN" - "$DIST_DIR" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+dist = Path(sys.argv[1])
+data_js = dist / "data.js"
+if not data_js.is_file() or data_js.is_symlink():
+    raise SystemExit("missing data.js in dist")
+raw = data_js.read_text(encoding="utf-8").strip()
+if not raw.startswith("window.DEVFLOW_SNAPSHOT"):
+    raise SystemExit("invalid data.js prefix")
+payload = raw.split("=", 1)[1].strip()
+if payload.endswith(";"):
+    payload = payload[:-1].strip()
+data = json.loads(payload)
+version = data.get("bundle_version") or data.get("snapshot_version")
+if not isinstance(version, str) or not version:
+    raise SystemExit("missing bundle_version in data.js")
+print(version)
+PY
+)" || refuse "Failed to read bundle_version from $DIST_DIR/data.js"
+
+DEPLOY_KEY="${PAGES_PROJECT}:${BUNDLE_VERSION}"
+
+if [[ "$rc" -eq 3 ]]; then
+  LAST_DEPLOYED=""
+  if [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]]; then
+    LAST_DEPLOYED="$(tr -d '\r\n' < "$STATE_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -n "$LAST_DEPLOYED" && "$LAST_DEPLOYED" == "$DEPLOY_KEY" ]]; then
+    echo "快照无变化"
+    exit 0
+  fi
+  echo "快照无变化，但尚未成功部署版本 ${DEPLOY_KEY}，继续校验并重试部署..."
 fi
 
 "$PYTHON_BIN" - "$DIST_DIR" "$FIRST_DEPLOY" <<'PY' || refuse "Dist directory verification failed"
@@ -159,7 +210,15 @@ if first_deploy:
     if payload.endswith(";"):
         payload = payload[:-1].strip()
     data = json.loads(payload)
-    if data.get("tasks") or data.get("projects") or data.get("counts") or data.get("model_health"):
+    if (
+        data.get("tasks")
+        or data.get("projects")
+        or data.get("counts")
+        or data.get("model_health")
+        or int(data.get("total_tasks", 0)) != 0
+        or int(data.get("exported_tasks", 0)) != 0
+        or bool(data.get("truncated", False))
+    ):
         raise SystemExit("first-deploy requires an empty placeholder snapshot")
 PY
 
@@ -173,3 +232,9 @@ else
 fi
 
 npx --yes wrangler@3 pages deploy "$DIST_DIR" --project-name "$PAGES_PROJECT" --branch main --commit-dirty=true
+
+state_dir="$(dirname "$STATE_FILE")"
+mkdir -p "$state_dir"
+tmp_state="$(mktemp "${state_dir}/.pages-last-deployed.tmp.XXXXXX")"
+printf '%s\n' "$DEPLOY_KEY" > "$tmp_state"
+mv -f "$tmp_state" "$STATE_FILE"
