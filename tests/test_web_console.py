@@ -1007,3 +1007,185 @@ def test_queued_task_visibility_across_board_overview_tasks_and_detail(tmp_path:
         assert store.get_task(t_q1.id).status == "CANCELLED"
     finally:
         handle.stop()
+
+
+def test_web_bots_roles_full_serialization_invalid_rollback_schedules_and_tasks_api(tmp_path: Path):
+    import os
+    import stat
+    import time
+
+    cfg_path, cfg = _write_temp_config(tmp_path)
+    os.chmod(cfg_path, 0o640)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    base = handle.url
+    try:
+        # 1. PUT /api/bots/dev with effort=max, service_tier, and rich fallback
+        code, updated, _ = _http_json(
+            f"{base}/api/bots/dev",
+            method="PUT",
+            body={
+                "cli": "codex",
+                "model": "gpt-6.2-astra",
+                "effort": "max",
+                "timeout_sec": 2400,
+                "idle_timeout_sec": 240,
+                "heartbeat_sec": 200,
+                "service_tier": "priority",
+                "name": "核心开发",
+                "description": "负责主开发",
+                "system_prompt": "保持整洁",
+                "mode": "workspace_write",
+                "fallback": [
+                    {
+                        "cli": "codex",
+                        "model": "gpt-6.2-sol",
+                        "effort": "max",
+                        "timeout_sec": 1800,
+                        "idle_timeout_sec": 210,
+                        "heartbeat_sec": 190,
+                        "service_tier": "flex",
+                        "system_prompt": "回退提示",
+                    }
+                ],
+            },
+        )
+        assert code == 200
+        assert updated["effort"] == "max"
+        assert updated["service_tier"] == "priority"
+        assert updated["fallback"][0]["service_tier"] == "flex"
+        assert updated["fallback"][0]["timeout_sec"] == 1800
+
+        # 2. Identity-only PUT /api/bots/dev preserves fallback & service_tier & timeouts
+        code, id_only, _ = _http_json(
+            f"{base}/api/bots/dev",
+            method="PUT",
+            body={"name": "新开发名", "description": "新描述"},
+        )
+        assert code == 200
+        assert id_only["name"] == "新开发名"
+        assert id_only["effort"] == "max"
+        assert id_only["service_tier"] == "priority"
+        assert id_only["timeout_sec"] == 2400
+        assert id_only["fallback"][0]["service_tier"] == "flex"
+        assert id_only["fallback"][0]["system_prompt"] == "回退提示"
+
+        # 3. GET /api/bots and GET /api/roles both expose complete fallback fields & service_tier
+        code, bots, _ = _http_json(f"{base}/api/bots")
+        assert code == 200
+        dev_bot = next(b for b in bots if b["id"] == "dev")
+        assert dev_bot["effort"] == "max"
+        assert dev_bot["service_tier"] == "priority"
+        assert dev_bot["fallback"][0]["timeout_sec"] == 1800
+        assert dev_bot["fallback"][0]["idle_timeout_sec"] == 210
+        assert dev_bot["fallback"][0]["heartbeat_sec"] == 190
+        assert dev_bot["fallback"][0]["service_tier"] == "flex"
+
+        code, roles, _ = _http_json(f"{base}/api/roles")
+        assert code == 200
+        assert set(roles.keys()) >= {"supervisor", "dev", "audit", "release"}
+        dev_role = roles["dev"]
+        assert dev_role["role"] == "dev"
+        assert dev_role["effort"] == "max"
+        assert dev_role["service_tier"] == "priority"
+        assert dev_role["name"] == "新开发名"
+        assert dev_role["fallback"][0]["timeout_sec"] == 1800
+        assert dev_role["fallback"][0]["service_tier"] == "flex"
+
+        # 4. Invalid fallback (missing effort) returns 400 and leaves config.yaml bytes, mode, and orch.cfg untouched
+        before_bytes = cfg_path.read_bytes()
+        before_mode = stat.S_IMODE(cfg_path.stat().st_mode)
+        code, err, _ = _http_json(
+            f"{base}/api/roles/dev",
+            method="PUT",
+            body={"fallback": [{"cli": "codex", "model": "gpt-6.2-sol"}]},
+        )
+        assert code == 400 and err.get("error")
+        assert cfg_path.read_bytes() == before_bytes
+        assert stat.S_IMODE(cfg_path.stat().st_mode) == before_mode
+        assert list(tmp_path.glob("*.tmp")) == []
+        assert orch.cfg.roles["dev"].effort == "max"
+        assert orch.cfg.roles["dev"].fallback[0].service_tier == "flex"
+
+        # 5. Project argv with spaces preserved verbatim; empty argv rejected
+        code, proj_res, _ = _http_json(
+            f"{base}/api/projects/rayctl",
+            method="PUT",
+            body={
+                "label": "rayctl",
+                "repository": "RookieToExpert/rayctl",
+                "aliases": ["rayctl"],
+                "test_commands": [["pytest", "-k", "not slow"]],
+                "deploy": {"type": "none"},
+            },
+        )
+        assert code == 200
+        assert proj_res["test_commands"] == [["pytest", "-k", "not slow"]]
+        assert orch.cfg.projects["rayctl"].test_commands == (("pytest", "-k", "not slow"),)
+
+        # 6. Schedules PUT omitting preset preserves DB value; invalid preset or unknown project returns 400
+        code, sched, _ = _http_json(
+            f"{base}/api/schedules",
+            method="POST",
+            body={
+                "id": "sched-keep",
+                "name": "Keep Preset",
+                "project_id": "rayctl",
+                "cron_expr": "0 9 * * *",
+                "mode": "task",
+                "prompt": "检查依赖",
+                "preset": "heavy",
+            },
+        )
+        assert code == 200 and sched["preset"] == "heavy"
+
+        # PUT omitting preset keeps "heavy"
+        code, sched2, _ = _http_json(
+            f"{base}/api/schedules/sched-keep",
+            method="PUT",
+            body={
+                "name": "Keep Preset Renamed",
+                "project_id": "rayctl",
+                "cron_expr": "0 10 * * *",
+                "mode": "task",
+                "prompt": "检查依赖",
+            },
+        )
+        assert code == 200 and sched2["preset"] == "heavy" and sched2["name"] == "Keep Preset Renamed"
+
+        # Invalid preset or unknown project_id -> 400
+        code, _, _ = _http_json(
+            f"{base}/api/schedules/sched-keep",
+            method="PUT",
+            body={"cron_expr": "0 10 * * *", "preset": "bad preset!"},
+        )
+        assert code == 400
+        code, _, _ = _http_json(
+            f"{base}/api/schedules",
+            method="POST",
+            body={"name": "Bad Proj", "project_id": "missing_proj", "cron_expr": "0 9 * * *", "mode": "task", "prompt": "x"},
+        )
+        assert code == 400
+
+        # 7. POST /api/tasks composes project prefix & #preset identically to pre-refactor behavior
+        captured_texts: list[str] = []
+        orig_handle = orch.handle_incoming
+
+        def _capture_incoming(msg):
+            captured_texts.append(msg.text)
+            return orig_handle(msg)
+
+        orch.handle_incoming = _capture_incoming  # type: ignore[method-assign]
+        code, task_resp, _ = _http_json(
+            f"{base}/api/tasks",
+            method="POST",
+            body={"project_id": "rayctl", "preset": "fast", "request_text": "排查慢查询"},
+        )
+        assert code == 202 and task_resp.get("root_message_id")
+        deadline = time.time() + 5
+        while time.time() < deadline and not captured_texts:
+            time.sleep(0.05)
+        assert captured_texts == ["#fast rayctl: 排查慢查询"]
+    finally:
+        handle.stop()

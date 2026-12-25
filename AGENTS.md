@@ -11,6 +11,7 @@
 devflow/
 ├── main.py           # CLI 入口：serve / web / web-token / add-project / doctor / init-repos / status / run
 ├── config.py         # YAML 配置加载（AppConfig / ProjectConfig / RoleConfig / WebConfig / FeishuConfig）
+├── config_io.py      # 带进程/文件锁、唯一临时文件、权限保留与预校验的原子配置事务层
 ├── store.py          # SQLite 单一事实源（tasks / events / schedules / schedule_runs，含幂等迁移）
 ├── pipeline.py       # 确定性状态机 Orchestrator（含熔断、单调 dev_round、Fail-Fast 测试反馈、per-project 锁）
 ├── prompts.py        # 结构化 JSON Schema 与 Prompt 构造（含智能 Audit Diff 预算与收敛纪律）
