@@ -1719,15 +1719,47 @@ eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexO
   assert.ok(devHtml.includes("运行中：DEVELOPING"));
   assert.ok(devHtml.includes('id="act-cancel"'));
 
-  // Terminal state: drawer-terminal-bar + resync button
+  // Terminal state: drawer-terminal-bar + resync button + reopen bar (DONE/FAILED/CANCELLED)
   resetNodes();
   renderDrawerActions({ id: "T-END", status: "FAILED", issue_number: 7, can_resync_issue: true, error_message: "<b>err</b>" });
   const endHtml = $("#drawer-actions").innerHTML;
   assert.ok(endHtml.includes('class="drawer-terminal-bar"'));
   assert.ok(endHtml.includes("&lt;b&gt;err&lt;/b&gt;"));
   assert.ok(endHtml.includes('id="act-resync-issue"'));
+  assert.ok(endHtml.includes('id="act-reopen"'));
   $("#act-resync-issue").onclick();
   assert.deepEqual(resynced.at(-1), ["T-END", 7]);
+  $("#act-text").value = "补充反馈重开";
+  $("#act-reopen").onclick();
+  assert.deepEqual(sent.at(-1), ["T-END", "reopen", "补充反馈重开"]);
+
+  // RELEASE_FAILED must NOT show reopen bar
+  assert.ok(!rfHtml.includes('id="act-reopen"'));
+
+  // AWAITING_GO S/M/L quick tier switcher (downgrade allowed)
+  resetNodes();
+  renderDrawerActions({ id: "T-TIER", status: "AWAITING_GO", tier: "L" });
+  assert.ok($("#drawer-actions").innerHTML.includes('id="act-tier-S"'));
+  $("#act-tier-S").onclick();
+  assert.deepEqual(sent.at(-1), ["T-TIER", "set_tier", "S", { tier: "S" }]);
+
+  // NEEDS_USER in DEVELOPING: allowed_resume_stages selector & downgrade disabled
+  resetNodes();
+  renderDrawerActions({
+    id: "T-NU2",
+    status: "NEEDS_USER",
+    paused_stage: "DEVELOPING",
+    tier: "M",
+    allowed_resume_stages: ["PLANNING", "DEVELOPING"],
+  });
+  const nu2Html = $("#drawer-actions").innerHTML;
+  assert.ok(nu2Html.includes('id="act-resume-stage"'));
+  assert.ok(nu2Html.includes('value="PLANNING"') && nu2Html.includes('value="DEVELOPING"'));
+  assert.ok(!nu2Html.includes('value="AUDITING"') && !nu2Html.includes('value="RELEASING"'));
+  assert.ok(nu2Html.includes('id="act-tier-S"') && nu2Html.includes("disabled"));
+  $("#act-resume-stage").value = "PLANNING";
+  $("#act-retry").onclick();
+  assert.deepEqual(sent.at(-1), ["T-NU2", "retry", "retry", { resume_stage: "PLANNING" }]);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -2013,6 +2045,194 @@ function openModal(_title, html, onMount) {
   assert.equal(apiCalls[1].body.clear_release, true);
   assert.deepEqual(apiCalls[1].body.deploy, { type: "command", commands: [["echo", "ok"]] });
   assert.equal("release" in apiCalls[1].body, false);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_structured_cards_diff_header_models_policy_schedules_and_sync_all_in_node():
+    """Verify structured review/test cards, full-lifecycle diff header, models health/policy, schedules modal, and sync-all in Node."""
+    js_path = STATIC / "app.js"
+    js = js_path.read_text(encoding="utf-8")
+    assert "JSON.stringify(task.last_review" not in js
+    assert "btn-sync-all-issues" in js
+    assert "模型运行健康（含 429 限流）" in js
+    assert "Pipeline 有效策略（只读）" in js
+
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function fmtTime")));
+
+const state = {
+  tab: "tasks",
+  drawerTaskId: "DF-1",
+  drawerSub: "plan",
+  drawerBodyRequest: 0,
+  sse: null,
+  tokenDays: "all",
+  tokenView: "model",
+  projects: [],
+};
+const body = { innerHTML: "" };
+const content = { innerHTML: "" };
+const nodes = { "#drawer-body": body, "#content": content, "#btn-clean-wt": {}, "#btn-add-sched": {} };
+const $ = (sel) => nodes[sel] || null;
+const $$ = () => [];
+const fmtTime = (v) => String(v || "-");
+const fmtTokens = (v) => String(v || 0);
+const fmtPct = (v) => ((Number(v || 0) * 100).toFixed(1) + "%");
+const stageLabel = (s) => String(s || "");
+const statusBadge = (s) => `<span>${esc(s)}</span>`;
+const stopSSE = () => {};
+const withBusy = (_b, fn) => fn();
+const confirmDialog = async () => true;
+const toast = () => {};
+const render = () => {};
+const openModal = () => {};
+const openTaskDrawer = () => {};
+
+let diffResp = null;
+let overviewResp = null;
+async function api(url) {
+  if (url.endsWith("/diff")) return diffResp;
+  if (url === "/api/roles") return {};
+  if (url.startsWith("/api/metrics/tokens")) return { summary: {}, by_model: [], by_stage: [], by_project: [], top_tasks: [] };
+  if (url === "/api/metrics/tiers") return {};
+  if (url === "/api/overview") return overviewResp;
+  if (url === "/api/schedules") return [];
+  if (url === "/api/schedules/runs") return [{ id: 1, schedule_id: "s1", schedule_name: "每日巡检", schedule_mode: "inspect", status: "ok", task_id: "DF-9", summary: "## 正常\n- OK", started_at: "2026-12-25T01:00:00Z" }];
+  if (url === "/api/projects") return [];
+  throw new Error("unexpected url: " + url);
+}
+
+eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
+eval(source.slice(source.indexOf("async function renderSchedules"), source.indexOf("function openScheduleModal")));
+eval(source.slice(source.indexOf("async function renderModels"), source.indexOf("/* ==================== BOOTSTRAP")));
+
+(async () => {
+  // 1. Plan subtab structured cards + XSS escaping
+  state.drawerSub = "plan";
+  await renderDrawerBody({
+    id: "DF-1",
+    request_text: "req",
+    plan_md: "# Plan",
+    plan: {
+      title: "T",
+      _review: {
+        status: "revise",
+        revised: true,
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        duration_sec: 12.3,
+        summary: "Found <script>x</script>",
+        issues: [{ severity: "major", point: "Fix bug", evidence: "a.py:1", suggestion: "Add guard" }],
+        responses: ["[采纳] #1 fixed"],
+      },
+    },
+    audit_review: {
+      status: "changes_requested",
+      final_verdict: "changes_requested",
+      model_verdict: "approved",
+      overridden_by_tests: true,
+      test_passed: false,
+      round: 1,
+      model: "gpt-6.2-sol",
+      summary: "model approved",
+      blocking_issues: ["编排器独立测试未通过，禁止合并。"],
+      non_blocking_notes: ["nice to have"],
+    },
+    release_review: {
+      status: "ok",
+      final_verdict: "ok",
+      round: 2,
+      model: "gpt-6.1-terra",
+      summary: "all checks passed",
+      acceptance_checks: ["pytest -v passed"],
+    },
+    test_runs: [
+      { round: 1, stage: "DEVELOPING", passed: false, exit_code: 1, summary: "pytest failed", commands: [{ command: "pytest -v", exit_code: 1, passed: false }], output_tail: "AssertionError <img src=x>", at: "2026-12-25T01:00:00Z" },
+    ],
+  });
+  assert.ok(body.innerHTML.includes("方案交叉复核"));
+  assert.ok(body.innerHTML.includes("代码审计结论"));
+  assert.ok(body.innerHTML.includes("发布前实测验收结论"));
+  assert.ok(body.innerHTML.includes("编排器独立测试证据"));
+  assert.ok(body.innerHTML.includes("编排器独立测试未通过，已强制否决"));
+  assert.ok(body.innerHTML.includes("pytest -v passed"));
+  assert.ok(!body.innerHTML.includes("<script>x</script>") && body.innerHTML.includes("&lt;script&gt;x&lt;/script&gt;"));
+  assert.ok(!body.innerHTML.includes("<img src=x>") && body.innerHTML.includes("&lt;img src=x&gt;"));
+
+  // 2. Diff subtab: available with untracked + binary + truncated
+  state.drawerSub = "diff";
+  diffResp = {
+    available: true,
+    source: "worktree_vs_base",
+    range_label: "11111111..工作区",
+    file_count: 3,
+    lines_added: 10,
+    lines_deleted: 2,
+    truncated: true,
+    binary_files: ["logo.png"],
+    untracked_files: ["new.py"],
+    diff: "diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+ok <script>1</script>\n",
+  };
+  await renderDrawerBody({ id: "DF-1", pr_url: "https://github.com/o/r/pull/5", pr_number: 5 });
+  assert.ok(body.innerHTML.includes("工作区 vs 基线"));
+  assert.ok(body.innerHTML.includes("11111111..工作区"));
+  assert.ok(body.innerHTML.includes("含 1 个未跟踪新文件"));
+  assert.ok(body.innerHTML.includes("logo.png"));
+  assert.ok(body.innerHTML.includes("已安全截断展示"));
+  assert.ok(!body.innerHTML.includes("<script>1</script>"));
+
+  // 3. Diff subtab: unavailable with reason + PR link
+  diffResp = { available: false, source: "unavailable", unavailable_reason: "合并提交归属无法核实" };
+  await renderDrawerBody({ id: "DF-1", pr_url: "https://github.com/o/r/pull/5", pr_number: 5 });
+  assert.ok(body.innerHTML.includes("合并提交归属无法核实"));
+  assert.ok(body.innerHTML.includes("前往关联 PR #5"));
+
+  // 4. Models page: health table with 429 + read-only policy with pending restart; also tolerates minimal overview
+  overviewResp = {
+    feishu_enabled: true,
+    proxy_configured: false,
+    disk: { free: 10e9 },
+    worktree_count: 1,
+    model_health: { "gpt-6.2-astra": { starts: 4, completions: 3, capacity_hits: 1, rate_limit_hits: 2, resumes: 1, failovers: 1 } },
+    pipeline_policy: {
+      require_plan_approval: true,
+      max_rework: 2,
+      merge_method: "squash",
+      abort_on_empty_diff: true,
+      abort_on_identical_diff: true,
+      codex_backend: "app_server",
+      plan_review: true,
+      triage: true,
+      issue_plan_concurrency: 2,
+      issue_plan_concurrency_configured: 5,
+      issue_plan_concurrency_pending_restart: true,
+      escalation: { max_files_S: 3, max_lines_S: 120, max_files_M: 10, max_lines_M: 600 },
+    },
+  };
+  await renderModels(content);
+  assert.ok(content.innerHTML.includes("模型运行健康（含 429 限流）"));
+  assert.ok(content.innerHTML.includes("Pipeline 有效策略（只读）"));
+  assert.ok(content.innerHTML.includes("配置值 5，需重启生效"));
+
+  // Minimal overview mock without model_health / pipeline_policy must not crash
+  overviewResp = {};
+  await renderModels(content);
+  assert.ok(content.innerHTML.includes("暂无模型健康日志数据"));
+
+  // 5. Schedules page renders schedule_name, clickable task_id, and summary button
+  await renderSchedules(content);
+  assert.ok(content.innerHTML.includes("每日巡检"));
+  assert.ok(content.innerHTML.includes('data-sched-task-id="DF-9"'));
+  assert.ok(content.innerHTML.includes('data-sched-summary-idx="0"'));
 })().catch((err) => {
   console.error(err);
   process.exit(1);

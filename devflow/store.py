@@ -9,12 +9,15 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Iterator
+from typing import Any, Collection, Iterator, Mapping
 
 
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"})
 ACTIVE_STATES = frozenset({"PLANNING", "DEVELOPING", "AUDITING", "RELEASING"})
 RESYNCABLE_TERMINAL_STATES = frozenset({"CANCELLED", "FAILED"})
+TRIVIAL_ACK_WORDS = frozenset({
+    "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
+})
 
 TIER_SOURCE_LABELS: dict[str, str] = {
     "manual_tag": "手动指定",
@@ -194,6 +197,39 @@ class Task:
     merged_sha: str | None = None
     release_status: str | None = None
     release_result_json: str | None = None
+    audit_review_json: str | None = None
+    release_review_json: str | None = None
+    test_runs_json: str | None = None
+
+    @property
+    def audit_review(self) -> dict[str, Any] | None:
+        if not self.audit_review_json:
+            return None
+        try:
+            parsed = json.loads(self.audit_review_json)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    @property
+    def release_review(self) -> dict[str, Any] | None:
+        if not self.release_review_json:
+            return None
+        try:
+            parsed = json.loads(self.release_review_json)
+            return parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    @property
+    def test_runs(self) -> list[dict[str, Any]]:
+        if not self.test_runs_json:
+            return []
+        try:
+            parsed = json.loads(self.test_runs_json)
+            return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
 
     @property
     def release_result(self) -> dict[str, Any] | None:
@@ -252,6 +288,33 @@ class Task:
     @property
     def tier_source(self) -> str | None:
         return extract_tier_source(self.tier_history_list)
+
+
+def allowed_resume_stages_for_task(
+    task: Task,
+    configured_projects: Collection[str] | Mapping[str, Any],
+) -> list[str]:
+    """Single source of truth for valid resume stages when a task is paused in `NEEDS_USER`."""
+    if task.status != "NEEDS_USER":
+        return []
+    if task.merged_sha and str(task.merged_sha).strip():
+        return ["RELEASING"]
+    paused_stage = str(task.paused_stage or "PLANNING").strip().upper()
+    is_conflict = paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+    has_plan_proj = bool(task.project_id and task.project_id in configured_projects and task.plan)
+    has_head = bool(task.head_sha and str(task.head_sha).strip())
+    has_pr = bool(task.pr_url and str(task.pr_url).strip() and task.pr_number)
+
+    stages: list[str] = []
+    if not is_conflict or paused_stage == "PLANNING":
+        stages.append("PLANNING")
+    if has_plan_proj:
+        stages.append("DEVELOPING")
+    if has_plan_proj and has_head and not is_conflict:
+        stages.append("AUDITING")
+    if has_plan_proj and has_head and has_pr and not is_conflict:
+        stages.append("RELEASING")
+    return stages
 
 
 @dataclass
@@ -464,6 +527,9 @@ class TaskStore:
                 "merged_sha",
                 "release_status",
                 "release_result_json",
+                "audit_review_json",
+                "release_review_json",
+                "test_runs_json",
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
@@ -1308,9 +1374,19 @@ class TaskStore:
     def list_schedule_runs(self, schedule_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             if schedule_id:
-                rows = conn.execute("SELECT * FROM schedule_runs WHERE schedule_id=? ORDER BY id DESC LIMIT ?", (schedule_id, max(1, limit))).fetchall()
+                rows = conn.execute(
+                    "SELECT sr.*, s.name AS schedule_name, s.mode AS schedule_mode "
+                    "FROM schedule_runs sr LEFT JOIN schedules s ON s.id = sr.schedule_id "
+                    "WHERE sr.schedule_id=? ORDER BY sr.id DESC LIMIT ?",
+                    (schedule_id, max(1, limit)),
+                ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM schedule_runs ORDER BY id DESC LIMIT ?", (max(1, limit),)).fetchall()
+                rows = conn.execute(
+                    "SELECT sr.*, s.name AS schedule_name, s.mode AS schedule_mode "
+                    "FROM schedule_runs sr LEFT JOIN schedules s ON s.id = sr.schedule_id "
+                    "ORDER BY sr.id DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------

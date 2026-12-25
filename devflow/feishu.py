@@ -289,6 +289,7 @@ class IncomingMessage:
     mentioned_bot: bool
     mentioned_roles: tuple[str, ...] = ()
     attachments: tuple[str, ...] = ()
+    resume_stage: str | None = None
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")

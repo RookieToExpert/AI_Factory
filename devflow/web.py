@@ -24,8 +24,14 @@ from .project_admin import delete_project, probe_github_repo, reload_config_into
 from .prompts import compose_task_request_text
 from .workflows import save_workflow, delete_workflow
 from .scheduler import ScheduleRunner, validate_cron
-from .git_ops import verify_project_baseline
-from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
+from .git_ops import inspect_task_diff, verify_project_baseline
+from .store import (
+    ACTIVE_STATES,
+    TERMINAL_STATES,
+    TRIVIAL_ACK_WORDS,
+    allowed_resume_stages_for_task,
+    canonical_stage,
+)
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SCHEDULE_PRESET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -243,11 +249,18 @@ def _first_line(text: str | None, max_chars: int = 140) -> str | None:
     return None
 
 
-def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None, can_resync_issue=False):
+def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=None, can_resync_issue=False, include_detail=False):
     d = {k: getattr(t, k) for k in t.__dataclass_fields__}
+    for raw_col in ("audit_review_json", "release_review_json", "test_runs_json"):
+        d.pop(raw_col, None)
     d["plan"] = t.plan; d["last_review"] = t.last_review; d["user_notes"] = t.user_notes
     d["release_result"] = t.release_result
     d["release_plan"] = (t.plan or {}).get("release_plan") if isinstance(t.plan, dict) else None
+    d["allowed_resume_stages"] = allowed_resume_stages_for_task(t, cfg.projects)
+    if include_detail:
+        d["audit_review"] = t.audit_review
+        d["release_review"] = t.release_review
+        d["test_runs"] = t.test_runs
     d["tier_source"] = t.tier_source
     d["display_title"] = t.display_title
     d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
@@ -569,9 +582,16 @@ def task_web_url(cfg, task_id: str, sub: str = "plan") -> str:
 
 
 def _model_metrics(orch, cfg) -> dict:
-    """Aggregate model usage from current configuration, logs, and event metadata."""
+    """Aggregate model usage from current configuration, bounded tail logs, and event metadata."""
     def blank() -> dict[str, int]:
-        return {"starts": 0, "completions": 0, "capacity_hits": 0, "resumes": 0, "failovers": 0}
+        return {
+            "starts": 0,
+            "completions": 0,
+            "capacity_hits": 0,
+            "rate_limit_hits": 0,
+            "resumes": 0,
+            "failovers": 0,
+        }
 
     metrics: dict[str, dict[str, int]] = {}
     for role_cfg in orch.cfg.roles.values():
@@ -581,9 +601,22 @@ def _model_metrics(orch, cfg) -> dict:
     active: dict[tuple[str, str], str] = {}
     log_completions = 0
     log_file = cfg.logs_dir / "devflow.log"
+    max_log_bytes = 4 * 1024 * 1024
     if log_file.is_file():
         try:
-            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20000:]
+            with log_file.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                truncated_head = size > max_log_bytes
+                if truncated_head:
+                    fh.seek(-max_log_bytes, os.SEEK_END)
+                else:
+                    fh.seek(0)
+                raw_bytes = fh.read(max_log_bytes)
+            lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+            if truncated_head and lines:
+                lines = lines[1:]
+            lines = lines[-20000:]
             for line in lines:
                 m = re.search(r"Starting (\S+) stage=(\S+) cli=(\S+) model=(\S+)", line)
                 if m:
@@ -609,6 +642,10 @@ def _model_metrics(orch, cfg) -> dict:
                 if m:
                     model = m.group(1).rstrip(".,);")
                     metrics.setdefault(model, blank())["capacity_hits"] += 1
+                m = re.search(r"Upstream rate limit hit (?:on|for)\s+\S+/(\S+)", line)
+                if m:
+                    model = m.group(1).rstrip(".,);")
+                    metrics.setdefault(model, blank())["rate_limit_hits"] += 1
                 if "resuming session" in line.lower():
                     m_res = re.search(r"\b(?:agy|codex|claude)/([A-Za-z0-9._-]+)", line)
                     if m_res:
@@ -839,7 +876,29 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/overview":
                 counts = orch.store.count_tasks_by_status()
                 usage = shutil.disk_usage(cfg.data_dir)
-                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"queued_tasks":counts.get("QUEUED",0),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
+                configured_conc = int(cfg.pipeline.issue_plan_concurrency)
+                effective_conc = int(getattr(issue_syncer, "max_workers", configured_conc) or configured_conc)
+                pipeline_policy = {
+                    "require_plan_approval": bool(cfg.pipeline.require_plan_approval),
+                    "max_rework": int(cfg.pipeline.max_rework),
+                    "merge_method": str(cfg.pipeline.merge_method),
+                    "abort_on_empty_diff": bool(cfg.pipeline.abort_on_empty_diff),
+                    "abort_on_identical_diff": bool(cfg.pipeline.abort_on_identical_diff),
+                    "codex_backend": str(cfg.pipeline.codex_backend),
+                    "plan_review": bool(cfg.pipeline.plan_review),
+                    "triage": bool(cfg.pipeline.triage),
+                    "issue_plan_concurrency": effective_conc,
+                    "issue_plan_concurrency_configured": configured_conc,
+                    "issue_plan_concurrency_pending_restart": effective_conc != configured_conc,
+                    "escalation": {
+                        "max_files_S": int(cfg.pipeline.escalation.max_files_S),
+                        "max_lines_S": int(cfg.pipeline.escalation.max_lines_S),
+                        "max_files_M": int(cfg.pipeline.escalation.max_files_M),
+                        "max_lines_M": int(cfg.pipeline.escalation.max_lines_M),
+                        "escalated_effort_preset": cfg.pipeline.escalation.escalated_effort_preset,
+                    },
+                }
+                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"queued_tasks":counts.get("QUEUED",0),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"pipeline_policy":pipeline_policy,"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
             if path == "/api/tasks":
                 try:
                     limit = int(qs.get("limit", [50])[0])
@@ -935,21 +994,22 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 if t.project_id and t.issue_number is not None and hasattr(orch.store, "resyncable_issue_snapshot"):
                     resyncable_ids, _ = orch.store.resyncable_issue_snapshot(project_id=t.project_id)
                     can_resync = t.id in resyncable_ids
-                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals"),runtime_hint=hints.get(t.id),live_activity=live_act,can_resync_issue=can_resync),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
+                return self._send(200,{**_task_dict(t,cfg,token_totals=token_usage.get("totals"),runtime_hint=hints.get(t.id),live_activity=live_act,can_resync_issue=can_resync,include_detail=True),"events":events,"latest_event_id":latest_event_id,"log_files":logs,"plan_md":plan_md,"token_usage":token_usage})
             m = re.fullmatch(r"/api/tasks/([^/]+)/diff", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
                     return self._send(400, {"error": "invalid task id"})
                 t = orch.store.get_task(m.group(1))
-                if not t or not t.worktree_path: return self._send(404, {"error": "worktree not found"})
+                if not t:
+                    return self._send(404, {"error": "not found"})
+                project = orch.cfg.projects.get(t.project_id) if t.project_id else None
                 try:
-                    root = Path(t.worktree_path).resolve()
-                    allowed = cfg.worktrees_dir.resolve()
-                    if root != allowed and allowed not in root.parents: return self._send(400, {"error": "invalid worktree path"})
-                    status = subprocess.run(["git", "-C", str(root), "status", "-sb"], capture_output=True, text=True, timeout=10).stdout
-                    diff = subprocess.run(["git", "-C", str(root), "diff"], capture_output=True, text=True, timeout=10).stdout
-                    return self._send(200, {"status": status, "diff": (status + "\n" + diff)[:100_000]})
-                except Exception as e: return self._send(400, {"error": str(e)})
+                    result = inspect_task_diff(orch.cfg, project, t)
+                    return self._send(200, result)
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                except Exception as e:
+                    return self._send(400, {"error": str(e)})
             m = re.fullmatch(r"/api/tasks/([^/]+)/logs/stream", path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -1115,18 +1175,76 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 t = orch.store.get_task(m.group(1))
                 if not t: return self._send(404, {"error": "not found"})
                 action = str(body.get("action", "")); text = str(body.get("text", action))
-                if action == "cancel": orch.cancel_task(t.id, reason="Web Console cancel")
-                elif action in {"go", "retry", "reply", "release", "skip_release"}:
+                if action == "cancel":
+                    orch.cancel_task(t.id, reason="Web Console cancel")
+                    return self._send(202, {"ok": True})
+                if action == "set_tier":
+                    target_tier = str(body.get("tier") or body.get("text") or "").strip().upper()
+                    try:
+                        updated, changed, notice = orch.change_task_tier(t.id, target_tier)
+                    except KeyError as exc:
+                        return self._send(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        return self._send(400, {"error": str(exc)})
+                    return self._send(200, {
+                        "ok": True,
+                        "changed": changed,
+                        "tier": updated.tier,
+                        "effective_tier": updated.effective_tier,
+                        "notice": notice,
+                    })
+                if action == "reopen":
+                    if t.status not in {"DONE", "FAILED", "CANCELLED"}:
+                        return self._send(400, {"error": f"当前状态 {t.status} 不支持同单重开"})
+                    feedback = str(body.get("text", "") or "").strip()
+                    norm_fb = feedback.lower().strip("。！!., ")
+                    if not feedback or norm_fb in TRIVIAL_ACK_WORDS:
+                        return self._send(400, {"error": "请输入有效的后续反馈内容（不能仅为简单确认词）"})
+                    msg = IncomingMessage(
+                        f"web-{uuid.uuid4().hex[:12]}",
+                        t.chat_id,
+                        t.root_message_id,
+                        t.root_message_id,
+                        t.thread_id or t.root_message_id,
+                        cfg.feishu.owner_open_id,
+                        feedback,
+                        False,
+                    )
+                    threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
+                    return self._send(202, {"ok": True})
+                if action in {"go", "retry", "reply", "release", "skip_release"}:
+                    explicit_resume_stage: str | None = None
+                    if action in {"retry", "reply"}:
+                        raw_rs = body.get("resume_stage")
+                        if raw_rs is not None and str(raw_rs).strip() != "":
+                            rs = str(raw_rs).strip().upper()
+                            allowed = allowed_resume_stages_for_task(t, orch.cfg.projects)
+                            if rs not in allowed:
+                                return self._send(
+                                    400,
+                                    {"error": f"不允许从阶段 {rs} 恢复（当前允许：{', '.join(allowed) or '无'}）"},
+                                )
+                            explicit_resume_stage = rs
                     if action == "release":
                         msg_text = "release"
                     elif action == "skip_release":
                         msg_text = "跳过发布"
                     else:
                         msg_text = text
-                    msg = IncomingMessage(f"web-{uuid.uuid4().hex[:12]}", t.chat_id, t.root_message_id, t.root_message_id, t.thread_id or t.root_message_id, cfg.feishu.owner_open_id, msg_text, False)
+                    msg = IncomingMessage(
+                        f"web-{uuid.uuid4().hex[:12]}",
+                        t.chat_id,
+                        t.root_message_id,
+                        t.root_message_id,
+                        t.thread_id or t.root_message_id,
+                        cfg.feishu.owner_open_id,
+                        msg_text,
+                        False,
+                        resume_stage=explicit_resume_stage,
+                    )
                     threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
-                else: return self._send(400, {"error": "invalid action"})
-                return self._send(202, {"ok": True})
+                    return self._send(202, {"ok": True})
+                return self._send(400, {"error": "invalid action"})
             if path == "/api/projects/probe":
                 try:return self._send(200,probe_github_repo(cfg,str(body.get("repository", ""))))
                 except Exception as e:return self._send(400,{"error":str(e)})

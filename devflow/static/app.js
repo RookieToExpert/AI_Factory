@@ -1698,7 +1698,19 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity, task.merged_sha, task.release_status].map((v) => String(v ?? "")).join("|");
+  const allowedStages = Array.isArray(task.allowed_resume_stages) ? task.allowed_resume_stages.join(",") : "";
+  const auditSig = task.audit_review ? `${task.audit_review.status || ""}:${task.audit_review.round || ""}:${task.audit_review.overridden_by_tests ? 1 : 0}` : "";
+  const relRevSig = task.release_review ? `${task.release_review.status || ""}:${task.release_review.round || ""}` : "";
+  const testRuns = Array.isArray(task.test_runs) ? task.test_runs : [];
+  const testSig = `${testRuns.length}:${testRuns.length ? (testRuns[testRuns.length - 1].at || "") : ""}`;
+  return [
+    task.status, task.paused_stage, task.display_title, task.title, task.updated_at, task.finished_at,
+    task.rework_count, task.pr_number, task.pr_url, task.head_sha, task.has_plan_md, task.latest_log_file,
+    task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source,
+    task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage,
+    task.current_model, task.current_activity, task.merged_sha, task.release_status,
+    allowedStages, auditSig, relRevSig, testSig,
+  ].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -1794,7 +1806,8 @@ async function refreshDrawer({ silent = false } = {}) {
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
   $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
-  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
+  const allowedResumeSig = Array.isArray(task.allowed_resume_stages) ? task.allowed_resume_stages.join(",") : "";
+  const actionSignature = `${taskId}|${task.status}|${task.paused_stage || ""}|${task.tier || ""}|${task.head_sha || ""}|${task.pr_url || ""}|${allowedResumeSig}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
     const actions = $("#drawer-actions");
     actions.dataset.taskId = taskId;
@@ -1841,13 +1854,53 @@ async function refreshDrawer({ silent = false } = {}) {
 
 function renderDrawerActions(task) {
   const box = $("#drawer-actions");
-  const bindReplyInput = () => {
+  const tierRank = { S: 1, M: 2, L: 3 };
+  const rawTier = String(task.tier || "").trim().toUpperCase();
+  const currentTier = tierRank[rawTier] ? rawTier : "M";
+  const stageLabels = {
+    PLANNING: "规划 (PLANNING)",
+    DEVELOPING: "开发 (DEVELOPING)",
+    AUDITING: "审计 (AUDITING)",
+    RELEASING: "发布验收 (RELEASING)",
+  };
+  const renderTierBar = (allowDowngrade) => {
+    const btns = ["S", "M", "L"].map((t) => {
+      const isCurrent = t === currentTier;
+      const disabled = !allowDowngrade && tierRank[t] < tierRank[currentTier];
+      const title = disabled ? "非规划阶段禁止降档" : (isCurrent ? `当前档位 ${t}` : `切换档位为 ${t}`);
+      return `<button type="button" id="act-tier-${t}" class="btn btn-sm tier-switch-btn${isCurrent ? " is-active" : ""}" data-tier="${t}" aria-pressed="${isCurrent ? "true" : "false"}" ${disabled ? "disabled" : ""} title="${esc(title)}">${t}</button>`;
+    }).join("");
+    return `<div class="drawer-tier-bar" role="group" aria-label="快捷调整档位"><span class="small muted">档位：</span>${btns}${!allowDowngrade ? `<span class="small muted">（仅允许升档）</span>` : ""}</div>`;
+  };
+  const bindTierButtons = (allowDowngrade) => {
+    ["S", "M", "L"].forEach((t) => {
+      const btn = $(`#act-tier-${t}`);
+      if (!btn) return;
+      const disabled = !allowDowngrade && tierRank[t] < tierRank[currentTier];
+      if (disabled) return;
+      btn.onclick = () => {
+        if (t === currentTier) return;
+        withBusy(btn, () => sendTaskAction(task.id, "set_tier", t, { tier: t }));
+      };
+    });
+  };
+  const readResumeStageExtra = () => {
+    const sel = $("#act-resume-stage");
+    const val = sel ? String(sel.value || "").trim().toUpperCase() : "";
+    return val ? { resume_stage: val } : null;
+  };
+  const bindReplyInput = (actionName = "reply", buttonId = "#act-reply", useResumeStage = false) => {
     const submitReply = () => {
       const input = $("#act-text");
       const txt = input ? input.value.trim() : "";
-      if (txt) withBusy($("#act-reply"), () => sendTaskAction(task.id, "reply", txt));
+      if (!txt) return;
+      const extra = useResumeStage ? readResumeStageExtra() : null;
+      const btn = $(buttonId);
+      if (extra) withBusy(btn, () => sendTaskAction(task.id, actionName, txt, extra));
+      else withBusy(btn, () => sendTaskAction(task.id, actionName, txt));
     };
-    $("#act-reply").onclick = submitReply;
+    const btn = $(buttonId);
+    if (btn) btn.onclick = submitReply;
     const input = $("#act-text");
     if (input) {
       input.onkeydown = (e) => {
@@ -1862,6 +1915,7 @@ function renderDrawerActions(task) {
       <div class="drawer-action-row">
         <div class="drawer-action-primary">
           <button id="act-go" class="btn btn-ok">批准开工 (go)</button>
+          ${renderTierBar(true)}
         </div>
         <div class="drawer-action-secondary">
           <button id="act-cancel" class="btn btn-danger">取消任务</button>
@@ -1874,7 +1928,8 @@ function renderDrawerActions(task) {
     `;
     $("#act-go").onclick = () => withBusy($("#act-go"), () => sendTaskAction(task.id, "go", "go"));
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
-    bindReplyInput();
+    bindTierButtons(true);
+    bindReplyInput("reply", "#act-reply", false);
   } else if (task.status === "AWAITING_RELEASE") {
     const rp = task.release_plan || {};
     const shaHint = task.merged_sha ? `（已合入 ${String(task.merged_sha).slice(0, 8)}）` : "";
@@ -1923,11 +1978,23 @@ function renderDrawerActions(task) {
       }
     };
   } else if (task.status === "NEEDS_USER") {
+    const isMerged = Boolean(task.merged_sha && String(task.merged_sha).trim());
+    const pausedStage = String(task.paused_stage || "PLANNING").trim().toUpperCase();
+    const allowDowngrade = !isMerged && pausedStage === "PLANNING";
+    const allowedStages = Array.isArray(task.allowed_resume_stages)
+      ? task.allowed_resume_stages.map((s) => String(s || "").trim().toUpperCase()).filter(Boolean)
+      : [];
+    const defaultStage = allowedStages.includes(pausedStage) ? pausedStage : (allowedStages[0] || "");
+    const resumeSelectHtml = allowedStages.length
+      ? `<label class="drawer-resume-stage"><span class="small muted">恢复阶段：</span><select id="act-resume-stage">${allowedStages.map((st) => `<option value="${esc(st)}" ${st === defaultStage ? "selected" : ""}>${esc(stageLabels[st] || st)}${st === pausedStage ? " · 当前断点" : ""}</option>`).join("")}</select></label>`
+      : "";
     box.innerHTML = `
       ${task.last_question ? `<div class="drawer-action-note small" style="color:var(--signal)">暂停：${esc(task.last_question)}</div>` : ""}
       <div class="drawer-action-row">
         <div class="drawer-action-primary">
           <button id="act-retry" class="btn btn-ok">继续 (retry)</button>
+          ${resumeSelectHtml}
+          ${!isMerged ? renderTierBar(allowDowngrade) : ""}
         </div>
         <div class="drawer-action-secondary">
           <button id="act-cancel" class="btn btn-danger">取消任务</button>
@@ -1938,9 +2005,14 @@ function renderDrawerActions(task) {
         <button id="act-reply" class="btn btn-primary">发送指示</button>
       </div>
     `;
-    $("#act-retry").onclick = () => withBusy($("#act-retry"), () => sendTaskAction(task.id, "retry", "retry"));
+    $("#act-retry").onclick = () => {
+      const extra = readResumeStageExtra();
+      if (extra) withBusy($("#act-retry"), () => sendTaskAction(task.id, "retry", "retry", extra));
+      else withBusy($("#act-retry"), () => sendTaskAction(task.id, "retry", "retry"));
+    };
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
-    bindReplyInput();
+    if (!isMerged) bindTierButtons(allowDowngrade);
+    bindReplyInput("reply", "#act-reply", true);
   } else if (task.status === "QUEUED") {
     box.innerHTML = `
       <div class="drawer-action-row">
@@ -1970,15 +2042,23 @@ function renderDrawerActions(task) {
     const resyncBtn = task.can_resync_issue
       ? `<button id="act-resync-issue" class="btn btn-primary btn-sm" data-resync-task="${esc(task.id)}" data-resync-issue="${issueNum}">重新同步${issueNum > 0 ? ` Issue #${issueNum}` : ""}</button>`
       : "";
+    const canReopen = ["DONE", "FAILED", "CANCELLED"].includes(task.status);
+    const reopenBar = canReopen
+      ? `<div class="drawer-reply-bar drawer-reopen-bar"><input id="act-text" placeholder="输入后续反馈以同单重开任务（将基于最新主干重新规划）…"><button id="act-reopen" class="btn btn-primary">反馈并重开</button></div>`
+      : "";
     box.innerHTML = `
       <div class="drawer-terminal-bar">
         <div class="muted small">任务已进入终态（${esc(task.status)}）${task.error_message ? `：${esc(task.error_message)}` : ""}</div>
         ${resyncBtn}
       </div>
+      ${reopenBar}
     `;
     const btn = $("#act-resync-issue");
     if (btn) {
       btn.onclick = () => withBusy(btn, () => resyncTaskIssue(task.id, issueNum));
+    }
+    if (canReopen) {
+      bindReplyInput("reopen", "#act-reopen", false);
     }
   }
 }
@@ -2002,19 +2082,24 @@ async function resyncTaskIssue(taskId, issueNumber) {
   }
 }
 
-async function sendTaskAction(taskId, action, text) {
+async function sendTaskAction(taskId, action, text, extra = null) {
   try {
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, {
+    const payload = { action, text, ...(extra && typeof extra === "object" ? extra : {}) };
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, {
       method: "POST",
-      body: JSON.stringify({ action, text }),
+      body: JSON.stringify(payload),
     });
-    toast(`已发送操作：${action}`);
+    if (action === "reopen" || action === "reply") {
+      state.drawerDrafts.delete(taskId);
+    }
+    toast(action === "set_tier" && res?.notice ? String(res.notice).replace(/^[^A-Za-z0-9\u4e00-\u9fff`]+/, "") : `已发送操作：${action}`);
+    const delay = action === "set_tier" ? 50 : 600;
     setTimeout(() => {
-      refreshDrawer({ silent: true });
+      refreshDrawer({ silent: action !== "set_tier" });
       if (state.tab === "tasks") refreshTasksBoard(true); else render();
-    }, 600);
+    }, delay);
   } catch (err) {
-    toast("操作失败：" + err.message);
+    toast("操作失败：" + err.message, "error");
   }
 }
 
@@ -2126,6 +2211,144 @@ async function renderDrawerBody(task) {
       ${rr && rr.failed_log_tail ? `<div class="release-row"><div class="small muted">失败日志末尾：</div><pre class="plan-box release-log-tail">${esc(rr.failed_log_tail)}</pre></div>` : ""}
     </div>`;
   };
+  const renderPlanCrossReviewCard = (planObj) => {
+    const rev = planObj && typeof planObj === "object" && planObj._review && typeof planObj._review === "object" ? planObj._review : null;
+    if (!rev) return "";
+    const statusMap = {
+      pass: ["复核通过", "ok"],
+      approved: ["复核通过", "ok"],
+      revise: ["建议修订", "signal"],
+      skipped: ["已跳过", "idle"],
+      error: ["复核异常", "danger"],
+    };
+    const rawSt = String(rev.status || "").toLowerCase();
+    const [stLbl, stTone] = statusMap[rawSt] || [rev.status || "未知", "idle"];
+    const metaParts = [
+      rev.model ? `模型 ${rev.model}` : "",
+      rev.effort ? `effort ${rev.effort}` : "",
+      typeof rev.duration_sec === "number" ? `${rev.duration_sec.toFixed(1)}s` : "",
+    ].filter(Boolean);
+    const issues = Array.isArray(rev.issues) ? rev.issues : [];
+    const sevMap = { major: ["重要", "danger"], minor: ["建议", "signal"], info: ["提示", "idle"] };
+    const issuesHtml = issues.length ? `
+      <div class="review-subsection">
+        <div class="review-sub-title">问题清单（${issues.length}）</div>
+        <div class="review-issue-list">
+          ${issues.map((it) => {
+            const sev = String(it?.severity || "info").toLowerCase();
+            const [sLbl, sTone] = sevMap[sev] || [sev, "idle"];
+            return `<div class="review-issue-item">
+              <div class="review-issue-head"><span class="badge" data-tone="${sTone}">${esc(sLbl)}</span><strong>${esc(it?.point || "")}</strong></div>
+              ${it?.evidence ? `<div class="small muted">依据：${esc(it.evidence)}</div>` : ""}
+              ${it?.suggestion ? `<div class="small">建议：${esc(it.suggestion)}</div>` : ""}
+            </div>`;
+          }).join("")}
+        </div>
+      </div>` : "";
+    const responses = Array.isArray(rev.responses) ? rev.responses.filter(Boolean) : [];
+    const responsesHtml = responses.length ? `
+      <div class="review-subsection">
+        <div class="review-sub-title">修订回应（${responses.length}）</div>
+        <ul class="review-bullets">${responses.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+      </div>` : "";
+    return `<div class="review-card" data-review-kind="plan_review">
+      <div class="review-card-head">
+        <div class="review-card-title">
+          <strong>方案交叉复核</strong>
+          <span class="badge" data-tone="${stTone}">${esc(stLbl)}</span>
+          ${rev.revised ? `<span class="badge" data-tone="ok">已修订</span>` : ""}
+        </div>
+        ${metaParts.length ? `<span class="small muted mono">${esc(metaParts.join(" · "))}</span>` : ""}
+      </div>
+      ${rev.summary ? `<div class="review-summary small">${esc(rev.summary)}</div>` : ""}
+      ${rev.reason ? `<div class="small muted">说明：${esc(rev.reason)}</div>` : ""}
+      ${rev.revise_error ? `<div class="small" style="color:var(--danger)">修订异常：${esc(rev.revise_error)}</div>` : ""}
+      ${issuesHtml}
+      ${responsesHtml}
+    </div>`;
+  };
+  const renderStageReviewCard = (review, headingLabel) => {
+    if (!review || typeof review !== "object") return "";
+    const verdictMap = {
+      approved: ["通过", "ok"],
+      ok: ["验收通过", "ok"],
+      changes_requested: ["打回修改", "danger"],
+      needs_user: ["待人工拍板", "signal"],
+      blocked: ["已阻塞", "danger"],
+    };
+    const finalVerdict = String(review.final_verdict || review.status || "unknown");
+    const modelVerdict = review.model_verdict ? String(review.model_verdict) : "";
+    const [vLbl, vTone] = verdictMap[finalVerdict] || [finalVerdict, "idle"];
+    const overridden = Boolean(review.overridden_by_tests) || Boolean(modelVerdict && modelVerdict !== finalVerdict);
+    const metaParts = [
+      review.round ? `第 ${review.round} 轮` : "",
+      review.model ? `${review.model}` : "",
+      review.effort ? `${review.effort}` : "",
+      typeof review.duration_sec === "number" && review.duration_sec > 0 ? `${review.duration_sec.toFixed(1)}s` : "",
+    ].filter(Boolean);
+    const blocking = Array.isArray(review.blocking_issues) ? review.blocking_issues.filter(Boolean) : [];
+    const checks = Array.isArray(review.acceptance_checks) ? review.acceptance_checks.filter(Boolean) : [];
+    const notes = Array.isArray(review.non_blocking_notes) ? review.non_blocking_notes.filter(Boolean) : [];
+    const testBadge = typeof review.test_passed === "boolean"
+      ? `<span class="badge" data-tone="${review.test_passed ? "ok" : "danger"}">${review.test_passed ? "独立测试通过" : "独立测试未通过"}</span>`
+      : "";
+    const overrideCallout = overridden
+      ? `<div class="review-override-banner small">模型原意见：<code>${esc(modelVerdict || "approved")}</code> -&gt; 最终裁决：<code>${esc(finalVerdict)}</code>（编排器独立测试未通过，已强制否决）</div>`
+      : "";
+    return `<div class="review-card" data-review-kind="${esc(review.source || review.stage || "review")}">
+      <div class="review-card-head">
+        <div class="review-card-title">
+          <strong>${esc(headingLabel)}</strong>
+          <span class="badge" data-tone="${vTone}">${esc(vLbl)}</span>
+          ${testBadge}
+        </div>
+        ${metaParts.length ? `<span class="small muted mono">${esc(metaParts.join(" · "))}</span>` : ""}
+      </div>
+      ${overrideCallout}
+      ${review.summary ? `<div class="review-summary small">${esc(review.summary)}</div>` : ""}
+      ${blocking.length ? `<div class="review-subsection"><div class="review-sub-title">阻塞项（${blocking.length}）</div><ul class="review-bullets review-bullets-danger">${blocking.map((i) => `<li>${esc(i)}</li>`).join("")}</ul></div>` : ""}
+      ${checks.length ? `<div class="review-subsection"><div class="review-sub-title">实测验收检查项（${checks.length}）</div><ul class="review-bullets">${checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>` : ""}
+      ${notes.length ? `<div class="review-subsection"><div class="review-sub-title">非阻塞建议（${notes.length}）</div><ul class="review-bullets">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></div>` : ""}
+    </div>`;
+  };
+  const renderTestRunsCard = (testRuns) => {
+    const runs = Array.isArray(testRuns) ? testRuns.filter((r) => r && typeof r === "object") : [];
+    if (!runs.length) return "";
+    const latest = runs[runs.length - 1];
+    const ordered = runs.slice().reverse();
+    return `<div class="review-card test-runs-card" data-review-kind="test_runs">
+      <div class="review-card-head">
+        <div class="review-card-title">
+          <strong>编排器独立测试证据</strong>
+          <span class="badge" data-tone="${latest.passed ? "ok" : "danger"}">${latest.passed ? "最近一轮通过" : "最近一轮失败"}</span>
+        </div>
+        <span class="small muted mono">共 ${runs.length} 轮</span>
+      </div>
+      <div class="test-run-list">
+        ${ordered.map((run) => {
+          const cmds = Array.isArray(run.commands) ? run.commands : [];
+          const cmdHtml = cmds.length
+            ? `<div class="test-run-cmds">${cmds.map((c) => `<span class="badge mono" data-tone="${c.passed ? "ok" : "danger"}">${esc(c.command || "-")} (rc=${c.exit_code ?? "?"})</span>`).join(" ")}</div>`
+            : "";
+          const tailHtml = run.output_tail
+            ? `<details class="test-run-details"><summary class="small">查看失败输出尾部</summary><pre class="plan-box test-run-tail">${esc(run.output_tail)}</pre></details>`
+            : "";
+          return `<div class="test-run-item">
+            <div class="test-run-head">
+              <div class="review-card-title">
+                <span class="badge" data-tone="${run.passed ? "ok" : "danger"}">${run.passed ? "通过" : "失败"}</span>
+                <span class="mono small">第 ${Number(run.round || 1)} 轮 · ${esc(run.stage || "")} · rc=${run.exit_code ?? "?"}</span>
+              </div>
+              <span class="small muted">${esc(fmtTime(run.at))}</span>
+            </div>
+            ${run.summary ? `<div class="small review-summary">${esc(run.summary)}</div>` : ""}
+            ${cmdHtml}
+            ${tailHtml}
+          </div>`;
+        }).join("")}
+      </div>
+    </div>`;
+  };
   if (state.drawerSub === "plan") {
     const defaultPlanText = task.status === "QUEUED"
       ? "任务正在排队等待规划并发槽位，获取槽位后将自动开始分诊与方案规划。"
@@ -2133,12 +2356,26 @@ async function renderDrawerBody(task) {
     const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : defaultPlanText);
     const stageStrip = renderStageBarHtml(task.token_usage, true);
     const releaseCard = renderReleaseSectionHtml(task);
+    const planReviewCard = renderPlanCrossReviewCard(task.plan);
+    const auditCard = task.audit_review ? renderStageReviewCard(task.audit_review, "代码审计结论") : "";
+    const releaseReviewCard = task.release_review ? renderStageReviewCard(task.release_review, "发布前实测验收结论") : "";
+    const legacyReviewCard = (!auditCard && !releaseReviewCard && task.last_review)
+      ? renderStageReviewCard(
+          task.last_review,
+          task.last_review?.source === "release_acceptance" ? "发布前实测验收结论" : "最近一次审查结论",
+        )
+      : "";
+    const testRunsCard = renderTestRunsCard(task.test_runs);
     body.innerHTML = `
       ${stageStrip}
       ${releaseCard}
+      ${planReviewCard}
+      ${auditCard}
+      ${releaseReviewCard}
+      ${legacyReviewCard}
+      ${testRunsCard}
       <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
       <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>
-      ${task.last_review ? `<div class="field"><label>最近一次审计结论</label><div class="plan-box">${esc(JSON.stringify(task.last_review, null, 2))}</div></div>` : ""}
     `;
     const openTokBtn = $("#btn-open-tokens-tab");
     if (openTokBtn) {
@@ -2241,20 +2478,58 @@ async function renderDrawerBody(task) {
       connectLogSSE(task.id);
     }
   } else if (state.drawerSub === "diff") {
-    body.innerHTML = `<div class="muted">读取 Worktree Diff 中…</div>`;
+    body.innerHTML = `<div class="muted">读取代码变更中…</div>`;
     try {
       const d = await api(`/api/tasks/${encodeURIComponent(task.id)}/diff`);
       if (request !== state.drawerBodyRequest || task.id !== state.drawerTaskId) return;
-      const formatted = (d.diff || "无变更").split("\n").map((line) => {
+      const sourceMeta = {
+        worktree_vs_base: ["工作区 vs 基线", "run"],
+        committed_range: ["已提交范围", "ok"],
+        merged_commit: ["已合并提交", "ok"],
+        unavailable: ["暂不可用", "idle"],
+      };
+      const srcKey = String(d?.source || (d?.available === false ? "unavailable" : "worktree_vs_base"));
+      const [srcLabel, srcTone] = sourceMeta[srcKey] || [srcKey, "idle"];
+      const untracked = Array.isArray(d?.untracked_files) ? d.untracked_files : [];
+      const binaries = Array.isArray(d?.binary_files) ? d.binary_files : [];
+      const fileCount = Number(d?.file_count || 0);
+      const linesAdded = Number(d?.lines_added || 0);
+      const linesDeleted = Number(d?.lines_deleted || 0);
+      const safePrUrl = typeof task.pr_url === "string" && /^https?:\/\//i.test(task.pr_url.trim()) ? task.pr_url.trim() : "";
+
+      const metaBar = `
+        <div class="diff-meta-bar">
+          <div class="diff-meta-left">
+            <span class="badge" data-tone="${srcTone}">${esc(srcLabel)}</span>
+            ${d?.range_label ? `<code class="mono small">${esc(d.range_label)}</code>` : ""}
+            ${d?.available !== false ? `<span class="small mono">${fileCount} 文件 · <span class="diff-stat-add">+${linesAdded}</span> / <span class="diff-stat-del">-${linesDeleted}</span></span>` : ""}
+            ${untracked.length ? `<span class="badge" data-tone="signal">含 ${untracked.length} 个未跟踪新文件</span>` : ""}
+          </div>
+          ${binaries.length ? `<div class="small muted">二进制文件（${binaries.length}）：<code>${esc(binaries.slice(0, 6).join(", "))}${binaries.length > 6 ? " …" : ""}</code></div>` : ""}
+        </div>
+      `;
+      if (d && d.available === false) {
+        const prHint = safePrUrl
+          ? `<div class="small" style="margin-top:8px"><a href="${esc(safePrUrl)}" target="_blank" rel="noopener">前往关联 PR #${Number(task.pr_number || 0) || ""} 查看精确变更</a></div>`
+          : "";
+        body.innerHTML = `${metaBar}<div class="card diff-unavailable"><div class="small">${esc(d.unavailable_reason || "暂无可用代码变更")}</div>${prHint}</div>`;
+        return;
+      }
+      const truncBanner = d?.truncated
+        ? `<div class="diff-trunc-banner small">提示：代码变更内容超出预览上限，已安全截断展示。${safePrUrl ? ` <a href="${esc(safePrUrl)}" target="_blank" rel="noopener">在 PR 中查看完整 Diff</a>` : ""}</div>`
+        : "";
+      const rawDiff = String(d?.diff || "");
+      const formatted = (rawDiff || "当前工作区暂无代码变更").split("\n").map((line) => {
+        if (line.startsWith("diff --git ")) return `<span class="diff-file">${esc(line)}</span>`;
         if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
         if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
         if (line.startsWith("@@")) return `<span class="diff-hunk">${esc(line)}</span>`;
         return esc(line);
       }).join("\n");
-      body.innerHTML = `<div class="diff-box">${formatted}</div>`;
+      body.innerHTML = `${metaBar}${truncBanner}<div class="diff-box">${formatted}</div>`;
     } catch (err) {
       if (request !== state.drawerBodyRequest || task.id !== state.drawerTaskId) return;
-      body.innerHTML = `<div class="muted">暂无可用 Worktree Diff（${esc(err.message)}）</div>`;
+      body.innerHTML = `<div class="muted">暂无可用代码变更（${esc(err.message)}）</div>`;
     }
   } else {
     const events = task.events || [];
@@ -2311,7 +2586,10 @@ async function renderProjects(container) {
   container.innerHTML = `
     <div class="toolbar">
       <div class="muted">共托管 ${projects.length} 个项目，保存后立即热重载，4 个 Bot 同步生效。</div>
-      <button id="btn-add-project" class="btn btn-primary">+ 添加新项目</button>
+      <div class="toolbar-group">
+        <button id="btn-sync-all-issues" class="btn">同步全部项目 Issues</button>
+        <button id="btn-add-project" class="btn btn-primary">+ 添加新项目</button>
+      </div>
     </div>
     <div class="grid">
       ${projects.map((p) => `
@@ -2375,6 +2653,43 @@ async function renderProjects(container) {
   `;
 
   $("#btn-add-project").onclick = () => openProjectModal(null);
+  const syncAllBtn = $("#btn-sync-all-issues");
+  if (syncAllBtn) {
+    syncAllBtn.onclick = () => withBusy(syncAllBtn, async () => {
+      try {
+        const res = await api("/api/issues/sync", {
+          method: "POST",
+          body: JSON.stringify({ resync_terminated: false }),
+        });
+        const list = Array.isArray(res?.projects) ? res.projects : [];
+        const rows = list.length ? list.map((item) => `
+          <tr>
+            <td><strong>${esc(item.project_id || "-")}</strong></td>
+            <td class="mono">${Number(item.scanned || 0)}</td>
+            <td class="mono">${Number(item.matched || 0)}</td>
+            <td class="mono">${Number(item.created || 0)}</td>
+            <td class="mono">${Number(item.skipped_existing || 0)}</td>
+            <td>${item.error ? `<span class="small" style="color:var(--danger)">${esc(item.error)}</span>` : `<span class="badge" data-tone="ok">正常</span>`}</td>
+          </tr>
+        `).join("") : `<tr><td colspan="6" class="muted">当前没有开启 GitHub Issues 同步的项目</td></tr>`;
+        openModal("全部项目 Issues 同步结果", `
+          <div class="small" style="margin-bottom:10px">
+            共扫描 <strong>${Number(res?.scanned || 0)}</strong> 条，命中 <strong>${Number(res?.matched || 0)}</strong> 条，新建 <strong>${Number(res?.created || 0)}</strong> 个任务（已跳过已有 ${Number(res?.skipped_existing || 0)} 条，过滤 ${Number(res?.skipped_filtered || 0)} 条）。
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>项目</th><th>扫描</th><th>命中</th><th>新建</th><th>已存在跳过</th><th>状态</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        `);
+        toast(`全部项目 Issues 同步完成：新建 ${Number(res?.created || 0)} 个任务`);
+        render();
+      } catch (err) {
+        toast("全部项目 Issues 同步失败：" + err.message, "error");
+      }
+    });
+  }
   $$('[data-sync]').forEach((btn) => {
     btn.onclick = () => withBusy(btn, async () => {
       try {
@@ -3131,20 +3446,52 @@ async function renderSchedules(container) {
       `).join("") : `<div class="card muted">暂无定时任务，点击右上角创建一个。</div>`}
     </div>
     <h3 style="margin:0 0 10px">最近执行记录</h3>
-    <table>
-      <thead><tr><th>时间</th><th>任务 ID</th><th>状态</th><th>摘要</th></tr></thead>
-      <tbody>
-        ${runs.length ? runs.map((r) => `
-          <tr>
-            <td class="muted small">${esc(fmtTime(r.started_at))}</td>
-            <td><code>${esc(r.schedule_id)}</code></td>
-            <td><span class="badge">${esc(r.status)}</span></td>
-            <td>${esc(r.summary)}</td>
-          </tr>
-        `).join("") : `<tr><td colspan="4" class="muted">暂无执行历史</td></tr>`}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>定时任务</th><th>状态</th><th>关联任务</th><th>摘要</th></tr></thead>
+        <tbody>
+          ${runs.length ? runs.map((r, idx) => {
+            const schedLabel = r.schedule_name || r.schedule_id;
+            const summaryRaw = String(r.summary || "");
+            const summaryPreview = summaryRaw.replace(/\s+/g, " ").trim().slice(0, 80) + (summaryRaw.length > 80 ? "…" : "");
+            return `
+            <tr>
+              <td class="muted small">${esc(fmtTime(r.started_at))}</td>
+              <td>
+                <div><strong>${esc(schedLabel)}</strong>${r.schedule_mode ? ` <span class="badge">${esc(r.schedule_mode)}</span>` : ""}</div>
+                <div class="muted small mono">${esc(r.schedule_id)}</div>
+              </td>
+              <td><span class="badge">${esc(r.status)}</span></td>
+              <td>${r.task_id ? `<button type="button" class="btn btn-sm btn-ghost mono" data-sched-task-id="${esc(r.task_id)}">${esc(r.task_id)}</button>` : `<span class="muted">-</span>`}</td>
+              <td>
+                <div class="sched-summary-cell">
+                  <span class="small">${esc(summaryPreview || "（无摘要）")}</span>
+                  <button type="button" class="btn btn-sm" data-sched-summary-idx="${idx}">查看摘要</button>
+                </div>
+              </td>
+            </tr>
+          `;
+          }).join("") : `<tr><td colspan="5" class="muted">暂无执行历史</td></tr>`}
+        </tbody>
+      </table>
+    </div>
   `;
+
+  $$("[data-sched-task-id]").forEach((btn) => {
+    btn.onclick = () => openTaskDrawer(btn.dataset.schedTaskId, "plan", { syncHash: false });
+  });
+  $$("[data-sched-summary-idx]").forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.schedSummaryIdx);
+      const run = runs[idx];
+      if (!run) return;
+      const title = `执行摘要：${run.schedule_name || run.schedule_id}`;
+      openModal(title, `
+        <div class="small muted" style="margin-bottom:10px">时间：${esc(fmtTime(run.started_at))} · 状态：${esc(run.status)}${run.task_id ? ` · 关联任务：${esc(run.task_id)}` : ""}</div>
+        <div class="md-panel">${renderMarkdown(run.summary || "（无摘要）")}</div>
+      `);
+    };
+  });
 
   $("#btn-add-sched").onclick = () => openScheduleModal(null);
   $$("[data-run-sched]").forEach((btn) => {
@@ -3403,6 +3750,46 @@ async function renderModels(container) {
   const rangeOpts = [["all", "全部"], ["1", "近 24h"], ["7", "近 7 天"], ["30", "近 30 天"]];
   const viewOpts = [["model", "按模型"], ["stage", "按环节"], ["project", "按项目"], ["tasks", "高消耗任务 Top 10"]];
 
+  const modelHealthObj = overview && overview.model_health && typeof overview.model_health === "object" ? overview.model_health : {};
+  const modelHealthRows = Object.entries(modelHealthObj).map(([modelName, c]) => {
+    const m = c && typeof c === "object" ? c : {};
+    const rlHits = Number(m.rate_limit_hits || 0);
+    const capHits = Number(m.capacity_hits || 0);
+    return `
+      <tr>
+        <td><code>${esc(modelName)}</code></td>
+        <td class="mono">${Number(m.starts || 0)}</td>
+        <td class="mono">${Number(m.completions || 0)}</td>
+        <td class="mono">${capHits > 0 ? `<span class="badge" data-tone="signal">${capHits}</span>` : "0"}</td>
+        <td class="mono">${rlHits > 0 ? `<span class="badge" data-tone="danger">${rlHits}</span>` : "0"}</td>
+        <td class="mono">${Number(m.resumes || 0)}</td>
+        <td class="mono">${Number(m.failovers || 0)}</td>
+      </tr>
+    `;
+  }).join("");
+
+  const policy = overview && overview.pipeline_policy && typeof overview.pipeline_policy === "object" ? overview.pipeline_policy : null;
+  const escCfg = policy && policy.escalation && typeof policy.escalation === "object" ? policy.escalation : {};
+  const boolText = (val) => (val ? "开启" : "关闭");
+  const concPending = Boolean(policy && policy.issue_plan_concurrency_pending_restart);
+  const concBadge = concPending
+    ? ` <span class="badge" data-tone="signal">配置值 ${Number(policy.issue_plan_concurrency_configured || 0)}，需重启生效</span>`
+    : "";
+  const policyPanelHtml = policy ? `
+    <h3 style="margin:6px 0 10px">Pipeline 有效策略（只读）</h3>
+    <div class="card policy-grid">
+      <div class="policy-item"><span class="muted small">方案人工确认</span><strong>${boolText(policy.require_plan_approval)}</strong></div>
+      <div class="policy-item"><span class="muted small">最大返工轮次</span><strong class="mono">${Number(policy.max_rework ?? 0)}</strong></div>
+      <div class="policy-item"><span class="muted small">PR 合并方式</span><strong class="mono">${esc(policy.merge_method || "squash")}</strong></div>
+      <div class="policy-item"><span class="muted small">Codex 后端</span><strong class="mono">${esc(policy.codex_backend || "exec")}</strong></div>
+      <div class="policy-item"><span class="muted small">方案交叉复核</span><strong>${boolText(policy.plan_review)}</strong></div>
+      <div class="policy-item"><span class="muted small">需求自动分诊</span><strong>${boolText(policy.triage)}</strong></div>
+      <div class="policy-item"><span class="muted small">空 Diff / 重复 Diff 熔断</span><strong>${boolText(policy.abort_on_empty_diff)} / ${boolText(policy.abort_on_identical_diff)}</strong></div>
+      <div class="policy-item"><span class="muted small">Issue 规划生效并发度</span><div><strong class="mono">${Number(policy.issue_plan_concurrency ?? 0)}</strong>${concBadge}</div></div>
+      <div class="policy-item"><span class="muted small">自动升档阈值 (S / M)</span><strong class="mono">S &lt;= ${Number(escCfg.max_files_S ?? 3)} 文件 / ${Number(escCfg.max_lines_S ?? 120)} 行 · M &lt;= ${Number(escCfg.max_files_M ?? 10)} 文件 / ${Number(escCfg.max_lines_M ?? 600)} 行</strong></div>
+    </div>
+  ` : "";
+
   container.innerHTML = `
     <div class="stats-row">
       <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "OK 已启用" : "未启用"}</div></div>
@@ -3442,6 +3829,16 @@ async function renderModels(container) {
         <tbody>${tierRows}</tbody>
       </table>
     </div>
+
+    <h3 style="margin:6px 0 10px">模型运行健康（含 429 限流）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>模型</th><th>启动</th><th>完成</th><th>满载</th><th>429 限流</th><th>续跑</th><th>Failover</th></tr></thead>
+        <tbody>${modelHealthRows || `<tr><td colspan="7" class="muted">暂无模型健康日志数据</td></tr>`}</tbody>
+      </table>
+    </div>
+
+    ${policyPanelHtml}
 
     <h3 style="margin:6px 0 10px">角色模型链摘要（只读）</h3>
     <div class="grid">

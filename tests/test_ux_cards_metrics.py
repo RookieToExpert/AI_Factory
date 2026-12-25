@@ -159,3 +159,31 @@ def test_build_subprocess_env_appends_runtime_venv_bin(tmp_path: Path):
     assert runtime_bin in env["PATH"].split(":")
     caps = detect_host_capabilities(cfg)
     assert "pytest" in caps["available"]
+
+
+def test_model_metrics_bounded_tail_and_rate_limit_hits(tmp_path: Path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_path = logs / "devflow.log"
+    # Write > 4 MiB of old log lines (must be skipped by bounded tail read), followed by fresh tail lines
+    old_line = "Starting old stage=plan cli=agy model=old-model-ignored effort=high\n"
+    pad_count = (4 * 1024 * 1024 // len(old_line)) + 200
+    tail = (
+        "2026-12-25 10:00:00 INFO Starting t1 stage=dev-r1 cli=codex model=gpt-6.2-astra effort=high\n"
+        "2026-12-25 10:00:02 WARNING Upstream rate limit hit on codex/gpt-6.2-astra (pool=openai, progress=False); halting\n"
+        "2026-12-25 10:00:03 WARNING Upstream rate limit hit for agy/claude-opus-5-5-high.\n"
+        "2026-12-25 10:00:05 INFO Finished t1 stage=dev-r1 cli=codex model=gpt-6.2-astra in 5.0s\n"
+    )
+    log_path.write_text((old_line * pad_count) + tail, encoding="utf-8")
+
+    role = SimpleNamespace(model="gpt-6.2-astra", fallback=())
+    cfg = SimpleNamespace(logs_dir=logs, roles={"dev": role})
+    orch = SimpleNamespace(cfg=cfg, store=SimpleNamespace(list_recent_events=lambda _limit: []))
+    all_metrics = _model_metrics(orch, cfg)
+
+    assert all_metrics["gpt-6.2-astra"]["starts"] == 1
+    assert all_metrics["gpt-6.2-astra"]["completions"] == 1
+    assert all_metrics["gpt-6.2-astra"]["rate_limit_hits"] == 1
+    assert all_metrics["claude-opus-5-5-high"]["rate_limit_hits"] == 1
+    # Bounded read skips the bulk of the >4 MiB head
+    assert all_metrics.get("old-model-ignored", {}).get("starts", 0) < pad_count
