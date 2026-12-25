@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import os
 import re
 import threading
 import time
@@ -12,11 +13,57 @@ from pathlib import Path
 from .feishu import IncomingMessage
 from .git_ops import ensure_clean_mirror
 from .prompts import build_plan_prompt
+from .store import _utc_now
 
 log = logging.getLogger("devflow.scheduler")
 
 _PART = re.compile(r"^(\*|\*/[1-9]\d*|\d+|\d+-\d+|\d+,\d+(?:,\d+)*|\d+-\d+/[1-9]\d*)$")
 _RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
+_SAFE_TZ_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,64}$")
+
+
+def detect_host_timezone() -> dict[str, str]:
+    """Detect effective local timezone and UTC offset without exposing host/user paths."""
+    local_dt = datetime.now().astimezone()
+    offset = local_dt.utcoffset()
+    if offset is None:
+        utc_offset = "UTC+00:00"
+    else:
+        total_minutes = int(offset.total_seconds() // 60)
+        sign = "+" if total_minutes >= 0 else "-"
+        abs_min = abs(total_minutes)
+        utc_offset = f"UTC{sign}{abs_min // 60:02d}:{abs_min % 60:02d}"
+
+    tz_name = ""
+    raw_tz = str(os.environ.get("TZ", "") or "").strip()
+    if raw_tz:
+        cand = raw_tz.lstrip(":")
+        if "zoneinfo/" in cand:
+            cand = cand.split("zoneinfo/", 1)[1]
+        if cand and not cand.startswith("/") and ".." not in cand and _SAFE_TZ_RE.fullmatch(cand):
+            tz_name = cand
+
+    if not tz_name:
+        try:
+            lt = Path("/etc/localtime")
+            if lt.is_symlink() or lt.exists():
+                resolved = str(lt.resolve())
+                if "zoneinfo/" in resolved:
+                    cand = resolved.split("zoneinfo/", 1)[1].strip("/")
+                    if cand and ".." not in cand and _SAFE_TZ_RE.fullmatch(cand):
+                        tz_name = cand
+        except OSError:
+            pass
+
+    if not tz_name:
+        tz_name = str(local_dt.tzname() or "").strip() or utc_offset
+
+    label = f"{tz_name} ({utc_offset})" if tz_name != utc_offset else utc_offset
+    return {
+        "timezone": tz_name,
+        "utc_offset": utc_offset,
+        "timezone_label": label,
+    }
 
 
 def _values(token: str, lo: int, hi: int) -> set[int]:
@@ -86,6 +133,7 @@ class ScheduleRunner:
     def execute_schedule(self, schedule_id: str) -> dict:
         row = self.orch.store.get_schedule(schedule_id)
         if not row: raise KeyError(schedule_id)
+        started_at = _utc_now()
         try:
             if row["mode"] == "task":
                 root = f"schedule-{uuid.uuid4().hex[:12]}"
@@ -101,7 +149,11 @@ class ScheduleRunner:
                 self.orch.handle_incoming(msg)
                 task = self.orch.store.find_by_thread_or_root(thread_id=message_id, root_id=message_id, parent_id=None)
                 summary = f"created task {task.id}" if task else "task submitted"
-                self.orch.store.record_schedule_run(schedule_id, "ok", summary, task.id if task else None)
+                finished_at = _utc_now()
+                self.orch.store.record_schedule_run(
+                    schedule_id, "ok", summary, task.id if task else None,
+                    started_at=started_at, finished_at=finished_at,
+                )
                 return {"status": "ok", "summary": summary, "task_id": task.id if task else None}
             project_id = row.get("project_id")
             mirror = ensure_clean_mirror(self.orch.cfg, self.orch.cfg.projects[project_id]) if project_id else self.orch.cfg.data_dir
@@ -134,7 +186,16 @@ class ScheduleRunner:
                     summary,
                     f"schedule-{schedule_id}-{datetime.now().strftime('%Y%m%d%H%M%S')}",
                 )
-            self.orch.store.record_schedule_run(schedule_id, "ok", summary)
+            finished_at = _utc_now()
+            self.orch.store.record_schedule_run(
+                schedule_id, "ok", summary,
+                started_at=started_at, finished_at=finished_at,
+            )
             return {"status": "ok", "summary": summary}
         except Exception as exc:
-            self.orch.store.record_schedule_run(schedule_id, "failed", str(exc)); return {"status": "failed", "summary": str(exc)}
+            finished_at = _utc_now()
+            self.orch.store.record_schedule_run(
+                schedule_id, "failed", str(exc),
+                started_at=started_at, finished_at=finished_at,
+            )
+            return {"status": "failed", "summary": str(exc)}
