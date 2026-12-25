@@ -12,14 +12,17 @@
     AUDITING: ["审计中", "run"],
     RELEASING: ["发布中", "run"],
     AWAITING_GO: ["等待确认", "signal"],
+    AWAITING_RELEASE: ["待发布确认", "signal"],
     NEEDS_USER: ["需要处理", "signal"],
     DONE: ["已完成", "ok"],
     FAILED: ["失败", "danger"],
+    RELEASE_FAILED: ["发布失败·可重试", "danger"],
     CANCELLED: ["已取消", "idle"],
   };
 
   const ACTIVE_STATUSES = new Set(["QUEUED", "PLANNING", "DEVELOPING", "AUDITING", "RELEASING"]);
-  const TERMINAL_STATUSES = new Set(["DONE", "FAILED", "CANCELLED"]);
+  const AWAITING_STATUSES = new Set(["AWAITING_GO", "AWAITING_RELEASE"]);
+  const TERMINAL_STATUSES = new Set(["DONE", "FAILED", "RELEASE_FAILED", "CANCELLED"]);
 
   const TIER_SOURCE_LABELS = {
     manual_tag: "手动指定",
@@ -250,12 +253,63 @@
   }
 
   function statusMeta(status) {
-    return STATUS_META[status] || [String(status || "未知"), "idle"];
+    const raw = String(status ?? "").trim();
+    const key = raw.toUpperCase();
+    if (Object.prototype.hasOwnProperty.call(STATUS_META, key)) {
+      return STATUS_META[key];
+    }
+    return [raw ? "未知状态 (" + raw + ")" : "未知状态", "idle"];
   }
 
   function statusBadge(status) {
     const pair = statusMeta(status);
     return '<span class="ro-badge" data-tone="' + esc(pair[1]) + '" title="' + esc(status) + '">' + esc(pair[0]) + "</span>";
+  }
+
+  function releaseStatusTone(status) {
+    const s = String(status ?? "").trim().toLowerCase();
+    if (!s) return "idle";
+    if (s === "succeeded" || s === "passed" || s === "done" || s === "ok" || s === "deployed") return "ok";
+    if (s === "failed" || s === "error") return "danger";
+    if (s === "pending" || s === "awaiting" || s === "running" || s === "awaiting_release") return "signal";
+    return "idle";
+  }
+
+  function formatTokenCount(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0) return "0";
+    if (num >= 1000000) return (num / 1000000).toFixed(2) + "M";
+    if (num >= 1000) return (num / 1000).toFixed(1) + "k";
+    return String(Math.round(num));
+  }
+
+  function quickReplyCommands(status) {
+    const st = String(status ?? "").trim().toUpperCase();
+    if (st === "AWAITING_GO") {
+      return [
+        { cmd: "go", label: "复制 go（确认执行）", tone: "signal" },
+        { cmd: "cancel", label: "复制 cancel（取消任务）", tone: "danger" },
+      ];
+    }
+    if (st === "AWAITING_RELEASE") {
+      return [
+        { cmd: "release", label: "复制 release（确认发布）", tone: "signal" },
+        { cmd: "跳过发布", label: "复制 跳过发布", tone: "idle" },
+      ];
+    }
+    if (st === "RELEASE_FAILED") {
+      return [
+        { cmd: "release", label: "复制 release（重试发布）", tone: "danger" },
+        { cmd: "跳过发布", label: "复制 跳过发布", tone: "idle" },
+      ];
+    }
+    if (st === "NEEDS_USER") {
+      return [
+        { cmd: "retry", label: "复制 retry（重试）", tone: "signal" },
+        { cmd: "cancel", label: "复制 cancel（取消任务）", tone: "danger" },
+      ];
+    }
+    return [];
   }
 
   function groupTasks(tasks) {
@@ -264,20 +318,28 @@
       awaiting: [],
       needs_user: [],
       terminal: [],
+      unknown: [],
     };
     for (const task of Array.isArray(tasks) ? tasks : []) {
-      const st = String(task && task.status ? task.status : "").toUpperCase();
+      const st = String(task && task.status ? task.status : "").trim().toUpperCase();
       if (ACTIVE_STATUSES.has(st)) {
         groups.active.push(task);
-      } else if (st === "AWAITING_GO") {
+      } else if (AWAITING_STATUSES.has(st)) {
         groups.awaiting.push(task);
       } else if (st === "NEEDS_USER") {
         groups.needs_user.push(task);
       } else if (TERMINAL_STATUSES.has(st)) {
         groups.terminal.push(task);
       } else {
-        groups.active.push(task);
+        groups.unknown.push(task);
       }
+    }
+    if (groups.terminal.length > 1) {
+      groups.terminal.sort(function (a, b) {
+        const aFail = String(a && a.status ? a.status : "").trim().toUpperCase() === "RELEASE_FAILED" ? 0 : 1;
+        const bFail = String(b && b.status ? b.status : "").trim().toUpperCase() === "RELEASE_FAILED" ? 0 : 1;
+        return aFail - bFail;
+      });
     }
     return groups;
   }
@@ -294,11 +356,16 @@
         task.id,
         task.project_id,
         task.status,
+        task.title,
         task.request_text,
         task.last_question,
         task.plan && task.plan.title,
         task.plan && task.plan.summary,
         task.pr_number != null ? "#" + task.pr_number : "",
+        task.issue_number != null ? "#" + task.issue_number : "",
+        task.release_status,
+        task.release_recipe,
+        task.release_summary,
       ].filter(Boolean).join(" ").toLowerCase();
       return haystack.includes(query);
     });
@@ -329,14 +396,96 @@
     return map;
   }
 
+  function renderTruncationBanner(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return "";
+    const tasksLen = Array.isArray(snapshot.tasks) ? snapshot.tasks.length : 0;
+    const exported = snapshot.exported_tasks != null ? Number(snapshot.exported_tasks) : tasksLen;
+    const total = snapshot.total_tasks != null ? Number(snapshot.total_tasks) : exported;
+    const isTruncated = Boolean(snapshot.truncated || (Number.isFinite(total) && Number.isFinite(exported) && total > exported));
+    if (!isTruncated) return "";
+    return (
+      '<div class="ro-truncation-banner" role="status">' +
+        "当前快照展示 <strong class=\"mono\">" + esc(exported) + "</strong> / 全库共 <strong class=\"mono\">" + esc(total) + "</strong> 条任务" +
+        "（已完整保留全部待处理与进行中任务，仅截断较早的历史已结束记录）。" +
+      "</div>"
+    );
+  }
+
+  function renderReleaseInfo(task, compact) {
+    if (!task || typeof task !== "object") return "";
+    const hasStatus = Boolean(task.release_status);
+    const hasRecipe = Boolean(task.release_recipe);
+    const hasVerify = typeof task.release_verify_passed === "boolean";
+    const hasSummary = Boolean(task.release_summary);
+    if (!hasStatus && !hasRecipe && !hasVerify && !hasSummary) return "";
+
+    const bits = [];
+    if (hasStatus) {
+      bits.push(
+        '<span class="ro-badge" data-tone="' + esc(releaseStatusTone(task.release_status)) + '">发布 ' +
+          esc(task.release_status) +
+        "</span>"
+      );
+    }
+    if (hasRecipe) {
+      bits.push('<span class="ro-project-pill mono">方案 ' + esc(task.release_recipe) + "</span>");
+    }
+    if (hasVerify) {
+      bits.push(
+        '<span class="ro-badge" data-tone="' + (task.release_verify_passed ? "ok" : "danger") + '">' +
+          (task.release_verify_passed ? "验收通过" : "验收未通过") +
+        "</span>"
+      );
+    }
+
+    if (compact) {
+      return (
+        '<div class="ro-release-bar">' +
+          '<div class="ro-release-tags">' + bits.join("") + "</div>" +
+          (hasSummary ? '<div class="ro-release-summary">' + esc(task.release_summary) + "</div>" : "") +
+        "</div>"
+      );
+    }
+
+    return (
+      '<section class="ro-section">' +
+        '<h3 class="ro-section-title">发布摘要</h3>' +
+        '<div class="ro-release-tags">' + bits.join("") + "</div>" +
+        (hasSummary ? '<p class="ro-release-detail-summary">' + esc(task.release_summary) + "</p>" : "") +
+      "</section>"
+    );
+  }
+
+  function renderTokenPill(tokenSummary) {
+    if (!tokenSummary || typeof tokenSummary !== "object") return "";
+    const total = Number(tokenSummary.total_tokens || 0);
+    const nonCached = Number(tokenSummary.non_cached_tokens || 0);
+    const estimated = Boolean(tokenSummary.has_estimated);
+    const tooltip = "总 Token: " + total + " / 非缓存: " + nonCached + (estimated ? "（含估算）" : "");
+    return (
+      '<span class="ro-token-pill mono" title="' + esc(tooltip) + '">' +
+        "Token " + esc(formatTokenCount(total)) +
+        (estimated ? ' <span class="ro-token-est">含估算</span>' : "") +
+      "</span>"
+    );
+  }
+
   function renderTaskCard(task, labels) {
-    const status = String(task.status || "");
-    const tone = statusMeta(status)[1];
+    const status = String(task.status || "").trim().toUpperCase();
+    const tone = statusMeta(task.status)[1];
     const projId = String(task.project_id || "");
     const projLabel = (labels && labels[projId]) || projId || "未分配项目";
-    const title = (task.plan && task.plan.title) ? String(task.plan.title) : "";
+    const title = (task.title && String(task.title).trim())
+      || (task.plan && task.plan.title ? String(task.plan.title).trim() : "");
     const req = String(task.request_text || "");
-    const showQuestion = (status === "NEEDS_USER" || status === "AWAITING_GO") && task.last_question;
+    const showQuestion = (status === "NEEDS_USER" || status === "AWAITING_GO" || status === "AWAITING_RELEASE") && task.last_question;
+    const questionLabel = status === "AWAITING_RELEASE"
+      ? "待发布确认说明"
+      : (status === "AWAITING_GO" ? "待确认说明" : "需要处理");
+    const issueHtml = isExternalHttpUrl(task.issue_url)
+      ? '<a class="ro-pr-link mono" href="' + esc(task.issue_url) + '" target="_blank" rel="noopener noreferrer">' +
+        esc(task.issue_number != null ? "Issue #" + task.issue_number : "查看 Issue") + "</a>"
+      : (task.issue_number != null ? '<span class="mono">Issue #' + esc(task.issue_number) + "</span>" : "");
     const prHtml = isExternalHttpUrl(task.pr_url)
       ? '<a class="ro-pr-link mono" href="' + esc(task.pr_url) + '" target="_blank" rel="noopener noreferrer">' +
         esc(task.pr_number != null ? "PR #" + task.pr_number : "查看 PR") + "</a>"
@@ -344,6 +493,8 @@
     const reworkHtml = Number(task.rework_count || 0) > 0
       ? '<span class="ro-rework">返工 ' + esc(task.rework_count) + " 次</span>"
       : "";
+    const tokenHtml = renderTokenPill(task.token_summary);
+    const releaseHtml = renderReleaseInfo(task, true);
     const tierSrcLabel = tierSourceLabel(task.tier_source);
     const tierBadgeHtml = task.tier
       ? '<span class="ro-badge" data-tone="' + (task.tier === "L" ? "signal" : (task.tier === "S" ? "ok" : "run")) + '" title="' + esc(formatTierTooltip(task)) + '">' +
@@ -359,19 +510,20 @@
             tierBadgeHtml +
             '<span class="ro-project-pill">' + esc(projLabel) + "</span>" +
           "</div>" +
-          statusBadge(status) +
+          statusBadge(task.status) +
         "</div>" +
         (title ? '<div class="ro-card-title">' + esc(title) + "</div>" : (status === "QUEUED" ? '<div class="ro-card-title">排队等待规划并发槽位</div>' : "")) +
         (req ? '<p class="ro-card-req">' + esc(req) + "</p>" : "") +
+        releaseHtml +
         (showQuestion
           ? '<div class="ro-question-box">' +
-              '<div class="ro-question-label">' + (status === "AWAITING_GO" ? "待确认说明" : "需要处理") + "</div>" +
+              '<div class="ro-question-label">' + esc(questionLabel) + "</div>" +
               "<div>" + esc(task.last_question) + "</div>" +
             "</div>"
           : "") +
         '<div class="ro-card-meta">' +
           "<span>更新 " + esc(formatBeijingTime(task.updated_at)) + "</span>" +
-          '<div class="ro-card-meta-right">' + reworkHtml + prHtml + "</div>" +
+          '<div class="ro-card-meta-right">' + tokenHtml + reworkHtml + issueHtml + prHtml + "</div>" +
         "</div>" +
       "</article>"
     );
@@ -448,14 +600,47 @@
     );
   }
 
+  function renderQuickCopySection(task) {
+    const cmds = quickReplyCommands(task && task.status);
+    if (!cmds.length) return "";
+    const buttons = cmds.map(function (item) {
+      return (
+        '<button type="button" class="ro-copy-btn ro-copy-cmd" data-tone="' + esc(item.tone) + '" ' +
+          'data-copy-text="' + esc(item.cmd) + '" data-copy-label="' + esc(item.label) + '">' +
+          esc(item.label) +
+        "</button>"
+      );
+    }).join("");
+    return (
+      '<div class="ro-quick-copy-box">' +
+        '<div class="ro-quick-copy-head">快捷复制飞书口令</div>' +
+        '<div class="ro-quick-copy-actions">' + buttons + "</div>" +
+        '<div class="ro-copy-hint">请切回飞书原任务话题中回复（勿直接发到群聊顶层）</div>' +
+      "</div>"
+    );
+  }
+
   function renderTaskDetail(task, labels) {
     const projId = String(task.project_id || "");
     const projLabel = (labels && labels[projId]) || projId || "未分配项目";
-    const title = (task.plan && task.plan.title) ? String(task.plan.title) : String(task.request_text || task.id);
+    const title = (task.title && String(task.title).trim())
+      || (task.plan && task.plan.title ? String(task.plan.title).trim() : "")
+      || String(task.request_text || task.id);
+    const issueHtml = isExternalHttpUrl(task.issue_url)
+      ? '<a class="mono" href="' + esc(task.issue_url) + '" target="_blank" rel="noopener noreferrer">' +
+        esc(task.issue_number != null ? "Issue #" + task.issue_number : task.issue_url) + "</a>"
+      : (task.issue_number != null ? '<span class="mono">Issue #' + esc(task.issue_number) + "</span>" : "-");
     const prHtml = isExternalHttpUrl(task.pr_url)
       ? '<a class="mono" href="' + esc(task.pr_url) + '" target="_blank" rel="noopener noreferrer">' +
         esc(task.pr_number != null ? "PR #" + task.pr_number : task.pr_url) + "</a>"
       : (task.pr_number != null ? '<span class="mono">PR #' + esc(task.pr_number) + "</span>" : "-");
+    const tokenSummary = task.token_summary && typeof task.token_summary === "object" ? task.token_summary : null;
+    const tokenKvHtml = tokenSummary
+      ? '<span class="mono">' + esc(formatTokenCount(tokenSummary.total_tokens)) +
+        "（非缓存 " + esc(formatTokenCount(tokenSummary.non_cached_tokens)) + "）" +
+        (tokenSummary.has_estimated ? ' <span class="ro-badge" data-tone="signal">含估算</span>' : "") +
+        "</span>"
+      : "-";
 
     let planBodyHtml = "";
     if (task.plan_md) {
@@ -470,6 +655,8 @@
       planBodyHtml = '<div class="ro-empty">暂无方案文档</div>';
     }
 
+    const releaseSectionHtml = renderReleaseInfo(task, false);
+    const quickCopyHtml = renderQuickCopySection(task);
     const reviewHtml = task.plan && task.plan._review ? renderPlanReview(task.plan._review) : "";
     const events = Array.isArray(task.events) ? task.events : [];
     const eventsHtml = events.length
@@ -497,8 +684,12 @@
     return (
       '<div class="ro-detail-nav">' +
         '<button id="btn-back" type="button" class="ro-back-btn">返回任务列表</button>' +
-        '<span class="mono ro-updated">' + esc(task.id) + "</span>" +
+        '<div class="ro-detail-nav-right">' +
+          '<button type="button" class="ro-copy-btn" data-copy-text="' + esc(task.id) + '" data-copy-label="复制任务号">复制任务号</button>' +
+          '<span class="mono ro-updated">' + esc(task.id) + "</span>" +
+        "</div>" +
       "</div>" +
+      '<div id="ro-copy-status" class="ro-copy-status hidden" role="status" aria-live="polite"></div>' +
       '<section class="ro-section">' +
         '<div class="ro-detail-head">' +
           '<div class="ro-card-ids">' +
@@ -510,6 +701,7 @@
           statusBadge(task.status) +
         "</div>" +
         '<h2 class="ro-detail-title">' + esc(title) + "</h2>" +
+        quickCopyHtml +
         (task.last_question
           ? '<div class="ro-question-box"><div class="ro-question-label">当前等待回复</div><div>' + esc(task.last_question) + "</div></div>"
           : "") +
@@ -521,8 +713,15 @@
           '<div class="ro-kv"><div class="ro-kv-k">更新时间</div><div class="ro-kv-v mono">' + esc(formatBeijingFull(task.updated_at)) + "</div></div>" +
           '<div class="ro-kv"><div class="ro-kv-k">开发轮次 / 返工</div><div class="ro-kv-v mono">R' + esc(task.dev_round || 0) + " / 返工 " + esc(task.rework_count || 0) + "</div></div>" +
           '<div class="ro-kv"><div class="ro-kv-k">Pull Request</div><div class="ro-kv-v">' + prHtml + "</div></div>" +
+          (task.issue_number != null || isExternalHttpUrl(task.issue_url)
+            ? '<div class="ro-kv"><div class="ro-kv-k">关联 Issue</div><div class="ro-kv-v">' + issueHtml + "</div></div>"
+            : "") +
+          (tokenSummary
+            ? '<div class="ro-kv"><div class="ro-kv-k">Token 消耗</div><div class="ro-kv-v">' + tokenKvHtml + "</div></div>"
+            : "") +
         "</div>" +
       "</section>" +
+      releaseSectionHtml +
       '<section class="ro-section">' +
         '<h3 class="ro-section-title">原始需求</h3>' +
         '<pre class="ro-req-pre">' + esc(task.request_text || "") + "</pre>" +
@@ -582,10 +781,15 @@
       model_health: {},
     };
 
+    const allTasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
+    const hasAnyReleaseFailed = allTasks.some(function (t) {
+      return String(t && t.status ? t.status : "").trim().toUpperCase() === "RELEASE_FAILED";
+    });
+
     const uiState = {
       project: "",
       query: "",
-      terminalExpanded: false,
+      terminalExpanded: hasAnyReleaseFailed,
       theme: "dark",
     };
 
@@ -618,6 +822,66 @@
     }
     applyTheme(uiState.theme);
 
+    function fallbackCopyText(text) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      if (typeof ta.setSelectionRange === "function") {
+        ta.setSelectionRange(0, text.length);
+      }
+      let ok = false;
+      try {
+        ok = Boolean(document.execCommand && document.execCommand("copy"));
+      } catch (_err) {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    function copyTextToClipboard(text) {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        return navigator.clipboard.writeText(text).then(
+          function () { return true; },
+          function () { return fallbackCopyText(text); }
+        );
+      }
+      return Promise.resolve(fallbackCopyText(text));
+    }
+
+    const mainEl = document.getElementById("main-content");
+    if (mainEl) {
+      mainEl.addEventListener("click", function (ev) {
+        const target = ev.target && ev.target.closest ? ev.target.closest("[data-copy-text]") : null;
+        if (!target) return;
+        const text = target.getAttribute("data-copy-text") || "";
+        const origLabel = target.getAttribute("data-copy-label") || target.textContent || "";
+        if (!text) return;
+        copyTextToClipboard(text).then(function (ok) {
+          const statusEl = document.getElementById("ro-copy-status");
+          if (ok) {
+            target.textContent = "已复制";
+            if (statusEl) {
+              statusEl.textContent = "已复制到剪贴板：" + text;
+              statusEl.classList.remove("hidden");
+            }
+            window.setTimeout(function () {
+              if (target.isConnected) target.textContent = origLabel;
+            }, 1800);
+          } else if (statusEl) {
+            statusEl.textContent = "复制失败，请手动复制：" + text;
+            statusEl.classList.remove("hidden");
+          }
+        });
+      });
+    }
+
     function updateHeaderTimestamp() {
       const updatedEl = document.getElementById("snapshot-updated");
       const staleEl = document.getElementById("snapshot-stale");
@@ -635,7 +899,6 @@
       }
     }
 
-    const allTasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
     const labels = projectLabelMap(snapshot.projects);
     const projectIds = Array.from(new Set(
       (Array.isArray(snapshot.projects) ? snapshot.projects.map(function (p) { return p.id; }) : [])
@@ -643,8 +906,19 @@
         .filter(Boolean)
     )).sort();
 
-    function renderGroup(id, title, tone, items, collapsible) {
+    function countReleaseFailed(items) {
+      let n = 0;
+      for (const item of items) {
+        if (String(item && item.status ? item.status : "").trim().toUpperCase() === "RELEASE_FAILED") {
+          n += 1;
+        }
+      }
+      return n;
+    }
+
+    function renderGroup(id, title, tone, items, collapsible, extraBadgeHtml) {
       const count = items.length;
+      const badgeHtml = extraBadgeHtml || "";
       if (collapsible) {
         const expanded = uiState.terminalExpanded;
         return (
@@ -653,6 +927,7 @@
               '<div class="ro-group-title-wrap">' +
                 '<span class="ro-dot" data-tone="' + esc(tone) + '"></span>' +
                 '<h2 class="ro-group-title">' + esc(title) + " (" + esc(count) + ")</h2>" +
+                badgeHtml +
               "</div>" +
               '<button id="btn-toggle-terminal" type="button" class="ro-toggle-btn" aria-expanded="' + (expanded ? "true" : "false") + '">' +
                 (expanded ? "收起" : "展开") +
@@ -672,6 +947,7 @@
             '<div class="ro-group-title-wrap">' +
               '<span class="ro-dot" data-tone="' + esc(tone) + '"></span>' +
               '<h2 class="ro-group-title">' + esc(title) + " (" + esc(count) + ")</h2>" +
+              badgeHtml +
             "</div>" +
           "</div>" +
           (count
@@ -683,6 +959,37 @@
 
     function openTask(taskId) {
       window.location.hash = "#task=" + encodeURIComponent(taskId);
+    }
+
+    function renderAllGroupsHtml(grouped) {
+      const relFailCount = countReleaseFailed(grouped.terminal);
+      const relFailBadge = relFailCount > 0
+        ? '<span class="ro-badge" data-tone="danger">发布失败 ' + esc(relFailCount) + "</span>"
+        : "";
+      const unknownHtml = grouped.unknown.length > 0
+        ? renderGroup("unknown", "未知状态", "idle", grouped.unknown, false, "")
+        : "";
+      return (
+        renderGroup("active", "进行中", "run", grouped.active, false, "") +
+        renderGroup("awaiting", "等待确认", "signal", grouped.awaiting, false, "") +
+        renderGroup("needs_user", "需要处理 NEEDS_USER", "danger", grouped.needs_user, false, "") +
+        renderGroup("terminal", "已结束", relFailCount > 0 ? "danger" : "idle", grouped.terminal, true, relFailBadge) +
+        unknownHtml
+      );
+    }
+
+    function renderStatsHtml(grouped) {
+      const relFailCount = countReleaseFailed(grouped.terminal);
+      const terminalToneAttr = relFailCount > 0 ? ' data-tone="danger"' : "";
+      const terminalAlertHtml = relFailCount > 0
+        ? '<div class="ro-stat-alert">发布失败 ' + esc(relFailCount) + "</div>"
+        : "";
+      return (
+        '<div class="ro-stat" data-tone="run"><div class="ro-stat-label">进行中</div><div class="ro-stat-val mono">' + esc(grouped.active.length) + "</div></div>" +
+        '<div class="ro-stat" data-tone="signal"><div class="ro-stat-label">等待确认</div><div class="ro-stat-val mono">' + esc(grouped.awaiting.length) + "</div></div>" +
+        '<div class="ro-stat" data-tone="danger"><div class="ro-stat-label">需要处理</div><div class="ro-stat-val mono">' + esc(grouped.needs_user.length) + "</div></div>" +
+        '<div class="ro-stat"' + terminalToneAttr + '><div class="ro-stat-label">已结束</div><div class="ro-stat-val mono">' + esc(grouped.terminal.length) + "</div>" + terminalAlertHtml + "</div>"
+      );
     }
 
     function renderListView(container) {
@@ -697,22 +1004,13 @@
       ).join("");
 
       container.innerHTML =
-        '<div class="ro-stats">' +
-          '<div class="ro-stat" data-tone="run"><div class="ro-stat-label">进行中</div><div class="ro-stat-val mono">' + esc(grouped.active.length) + "</div></div>" +
-          '<div class="ro-stat" data-tone="signal"><div class="ro-stat-label">等待确认</div><div class="ro-stat-val mono">' + esc(grouped.awaiting.length) + "</div></div>" +
-          '<div class="ro-stat" data-tone="danger"><div class="ro-stat-label">需要处理</div><div class="ro-stat-val mono">' + esc(grouped.needs_user.length) + "</div></div>" +
-          '<div class="ro-stat"><div class="ro-stat-label">已结束</div><div class="ro-stat-val mono">' + esc(grouped.terminal.length) + "</div></div>" +
-        "</div>" +
+        renderTruncationBanner(snapshot) +
+        '<div id="ro-stats" class="ro-stats">' + renderStatsHtml(grouped) + "</div>" +
         '<div class="ro-filters">' +
           '<select id="filter-project" class="ro-select" aria-label="按项目筛选">' + projectOptions + "</select>" +
-          '<input id="filter-query" class="ro-input" type="search" placeholder="搜索任务 ID、标题或关键字…" aria-label="搜索任务" value="' + esc(uiState.query) + '">' +
+          '<input id="filter-query" class="ro-input" type="search" placeholder="搜索任务 ID、标题、Issue 或关键字…" aria-label="搜索任务" value="' + esc(uiState.query) + '">' +
         "</div>" +
-        '<div id="ro-groups">' +
-          renderGroup("active", "进行中", "run", grouped.active, false) +
-          renderGroup("awaiting", "等待确认 AWAITING_GO", "signal", grouped.awaiting, false) +
-          renderGroup("needs_user", "需要处理 NEEDS_USER", "danger", grouped.needs_user, false) +
-          renderGroup("terminal", "已结束", "idle", grouped.terminal, true) +
-        "</div>" +
+        '<div id="ro-groups">' + renderAllGroupsHtml(grouped) + "</div>" +
         renderModelHealth(snapshot.model_health);
 
       const projSel = document.getElementById("filter-project");
@@ -735,20 +1033,13 @@
     function renderGroupsOnly() {
       const filtered = filterTasks(allTasks, { project: uiState.project, query: uiState.query });
       const grouped = groupTasks(filtered);
-      const statVals = document.querySelectorAll(".ro-stat-val");
-      if (statVals.length >= 4) {
-        statVals[0].textContent = String(grouped.active.length);
-        statVals[1].textContent = String(grouped.awaiting.length);
-        statVals[2].textContent = String(grouped.needs_user.length);
-        statVals[3].textContent = String(grouped.terminal.length);
+      const statsEl = document.getElementById("ro-stats");
+      if (statsEl) {
+        statsEl.innerHTML = renderStatsHtml(grouped);
       }
       const groupsEl = document.getElementById("ro-groups");
       if (groupsEl) {
-        groupsEl.innerHTML =
-          renderGroup("active", "进行中", "run", grouped.active, false) +
-          renderGroup("awaiting", "等待确认 AWAITING_GO", "signal", grouped.awaiting, false) +
-          renderGroup("needs_user", "需要处理 NEEDS_USER", "danger", grouped.needs_user, false) +
-          renderGroup("terminal", "已结束", "idle", grouped.terminal, true);
+        groupsEl.innerHTML = renderAllGroupsHtml(grouped);
         bindGroupInteractions();
       }
     }
@@ -828,7 +1119,12 @@
     formatBeijingFull: formatBeijingFull,
     isSnapshotStale: isSnapshotStale,
     tierSourceLabel: tierSourceLabel,
+    statusMeta: statusMeta,
     statusBadge: statusBadge,
+    quickReplyCommands: quickReplyCommands,
+    formatTokenCount: formatTokenCount,
+    renderTruncationBanner: renderTruncationBanner,
+    renderReleaseInfo: renderReleaseInfo,
     groupTasks: groupTasks,
     filterTasks: filterTasks,
     parseTaskHash: parseTaskHash,

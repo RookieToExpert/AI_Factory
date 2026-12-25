@@ -1031,3 +1031,76 @@ def test_local_command_driver_locks_merged_sha_via_detached_worktree_when_head_m
     wt_list = git("worktree", "list", "--porcelain")
     assert "devflow-release-" not in wt_list
 
+
+def test_save_project_clear_release_explicit_switch_and_conflict(tmp_path: Path):
+    cfg_path, _ = _write_temp_config(tmp_path)
+    recipes = _sample_recipes()
+
+    saved = save_project(
+        cfg_path,
+        "demo",
+        {
+            "label": "Demo",
+            "repository": "owner/demo",
+            "aliases": ["demo"],
+            "test_commands": [["pytest", "-k", "not slow"]],
+            "release": recipes,
+        },
+    )
+    assert saved["has_explicit_release"] is True
+    before_bytes = cfg_path.read_bytes()
+
+    # Conflict: clear_release=True together with non-empty release must raise ValueError and leave file unchanged
+    with pytest.raises(ValueError, match="clear_release"):
+        save_project(
+            cfg_path,
+            "demo",
+            {
+                "label": "Demo",
+                "repository": "owner/demo",
+                "aliases": ["demo"],
+                "test_commands": [["pytest"]],
+                "clear_release": True,
+                "release": recipes,
+                "deploy": {"type": "none"},
+            },
+        )
+    assert cfg_path.read_bytes() == before_bytes
+
+    # Explicit clear_release=True removes release and persists deploy cleanly
+    cleared = save_project(
+        cfg_path,
+        "demo",
+        {
+            "label": "Demo Legacy",
+            "repository": "owner/demo",
+            "aliases": ["demo"],
+            "test_commands": [["pytest", "-k", "not slow"]],
+            "clear_release": True,
+            "deploy": {"type": "command", "commands": [["echo", "legacy-deploy"]]},
+        },
+    )
+    assert cleared["has_explicit_release"] is False
+    assert cleared["deploy"] == {"type": "command", "commands": [["echo", "legacy-deploy"]]}
+    raw_disk = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert "release" not in raw_disk["projects"]["demo"]
+    assert raw_disk["projects"]["demo"]["deploy"] == {"type": "command", "commands": [["echo", "legacy-deploy"]]}
+    reloaded = load_config(cfg_path)
+    assert reloaded.projects["demo"].has_explicit_release is False
+    assert reloaded.projects["demo"].deploy["type"] == "command"
+    assert reloaded.projects["demo"].test_commands == (("pytest", "-k", "not slow"),)
+
+    # Empty argv entry [] is rejected
+    with pytest.raises(ValueError, match="test_commands"):
+        save_project(
+            cfg_path,
+            "demo",
+            {
+                "label": "Demo",
+                "repository": "owner/demo",
+                "aliases": ["demo"],
+                "test_commands": [[]],
+                "deploy": {"type": "none"},
+            },
+        )
+

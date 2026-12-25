@@ -7,23 +7,24 @@
 ## 数据导出边界
 
 ### 导出了什么
-- **概览计数**：按任务状态汇总的 `counts` 与复用的模型健康计数 `model_health`（仅含整数计数）。
+- **概览计数与截断信息**：按任务状态汇总的全库 `counts`、`total_tasks`、`exported_tasks`、`truncated`，以及模型健康计数 `model_health`（仅含整数计数）。
 - **项目基础信息**：仅保留 `id`、`label`、`repository`、`default_branch`。
-- **最近任务（默认 200 条）**：`id`、`project_id`、`status`、`request_text`、`preset`、`created_at`、`updated_at`、`pr_number`、`pr_url`、`rework_count`、`dev_round`、`last_question`、`error_message`（截断至 2000 字）、`plan.md` 全文（截断至 60KB）、`plan` 的 `title`/`summary`/`_review`（交叉复核意见）、最近 50 条事件摘要（`stage`/`kind`/`summary`/`created_at`）。
-- **强制脱敏**：导出前会对所有字符串执行脱敏，替换常见密钥形态（`sk-...`、`ghp_`/`github_pat_`、`xoxb-`/`xoxp-`、`AKIA...`、PEM 私钥块、`token`/`secret`/`password`/`api_key` 键值对）为 `[REDACTED]`，并将运行用户的 home 目录绝对路径替换为 `~`；同时对 `</` 做 `<\/` 转义防止脚本注入。
-- **只读与幂等**：以 SQLite 只读模式（`mode=ro` + `PRAGMA query_only=ON`）读取 `state.db`，绝不写入或触发迁移。
+- **任务列表（待处理优先，默认上限 200 条）**：优先全量导出所有非终态及待处理任务（含 `QUEUED`、`PLANNING`、`DEVELOPING`、`AUDITING`、`RELEASING`、`AWAITING_GO`、`AWAITING_RELEASE`、`NEEDS_USER`），剩余配额填充已结束任务（`RELEASE_FAILED` 优先保留），防止老待办被历史终态任务挤出。白名单包含 `id`、`project_id`、`status`、`title`、`request_text`、`preset`、`tier`、`tier_reason`、`tier_source`、`issue_number`、`issue_url`（仅保留合法 `http`/`https`）、`created_at`、`updated_at`、`pr_number`、`pr_url`、`rework_count`、`dev_round`、`last_question`、`error_message`（截断至 2000 字）、精简脱敏后的 `release_status`/`release_recipe`/`release_verify_passed`/`release_summary`（不导出原始 `release_result_json`）、只读批量汇总的 `token_summary`（`total_tokens`/`non_cached_tokens`/`has_estimated`，绝不触发日志回填写库）、`plan.md` 全文（截断至 60KB）、`plan` 的 `title`/`summary`/`_review`（交叉复核意见）、最近 50 条事件摘要（`stage`/`kind`/`summary`/`created_at`）。
+- **强制脱敏**：导出前会对所有字符串执行脱敏，替换常见密钥形态（`sk-...`、`ghp_`/`github_pat_`、`xoxb-`/`xoxp-`、`AKIA...`、PEM 私钥块、`token`/`secret`/`password`/`api_key` 键值对）为 `[REDACTED]`，将运行用户的 home 目录绝对路径替换为 `~`，对发布摘要中的宿主机本地绝对路径替换为 `[PATH]`；同时对 `</` 做 `<\/` 转义防止脚本注入。
+- **只读与目录保护**：以 SQLite 只读模式（`mode=ro` + `PRAGMA query_only=ON`）读取 `state.db`，绝不写入或触发迁移；`export-static` 在替换输出目录前会拦截符号链接目录及包含无关文件/子目录的非空目录。
 
 ### 刻意不导出什么
-- 代码 `diff`、`*.log` / `*.live.log` 运行日志原文
+- 代码 `diff`、`*.log` / `*.live.log` 运行日志原文、`release_result_json` 原文
 - `config.yaml` 原文及项目的 `test_commands`、`setup_commands`、`deploy`、`shared_links`
 - `worktree_path`、`branch_name`、`base_sha`、`head_sha` 及任何本地绝对路径
 - 环境变量、`memory/` 记忆内容
 - 飞书 `chat_id`、`owner_open_id`、`root_message_id`、`thread_id`
 - `events.payload_json` 与 `user_notes` 之外的原始消息 ID
 
-### 无变化跳过部署
-- 导出器会对除 `generated_at` 外的内容计算 SHA-256 前 16 位作为 `snapshot_version`。
-- 当输出目录已有的 `data.js` 与本次 `snapshot_version` 一致且静态文件完整时，`export-static` 不改写任何文件并以退出码 `3` 结束；发布脚本检测到退出码 `3` 会打印「快照无变化」并直接退出，不触发重复部署。
+### 静态资源哈希、无变化跳过与失败重试
+- 导出器分别计算纯业务数据摘要 `snapshot_version` 与包含 `_headers`/`favicon.svg`/`index.html`/`readonly.css`/`readonly.js` 内容哈希的 `bundle_version`。仅修改前端静态资源或 `_headers` 也会触发重新生成。
+- 当输出目录已有的 `bundle_version` 与 5 个静态资源实际文件哈希均一致时，`export-static` 不改写文件并以退出码 `3` 结束。
+- `scripts/publish_pages.sh` 在输出目录之外独立维护状态文件 `DEVFLOW_PAGES_STATE`（默认 `$DEVFLOW_DIR/.pages-last-deployed`），仅在 Wrangler 部署成功后原子更新。若上次 `curl` 或 Wrangler 部署失败，下次即便 `export-static` 返回 `3` 也会自动继续校验并重试部署。
 
 ---
 
