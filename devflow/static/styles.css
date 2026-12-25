@@ -272,3 +272,28 @@ a{color:var(--signal)}
 .rd-diff-add{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent)}
 .rd-diff-del{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent)}
 .rd-diff-hunk{color:var(--run)}
+
+/* Bot modal structured fallback editor & Models read-only role summary cards */
+.bot-modal-form{display:flex;flex-direction:column;gap:14px}
+.bot-form-section{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--r-panel);background:color-mix(in srgb,var(--surface-2) 40%,var(--surface-1))}
+.bot-timeout-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.bot-card-meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.fb-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.fb-list{display:flex;flex-direction:column;gap:8px}
+.fb-empty{padding:8px 10px;border:1px dashed var(--line);border-radius:var(--r-control)}
+.fb-row{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:var(--r-control);background:var(--surface-1)}
+.fb-row-main{display:grid;grid-template-columns:104px minmax(0,1fr) 104px auto;gap:8px;align-items:center}
+.fb-row-controls{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
+.fb-advanced{border-top:1px dashed var(--line);padding-top:6px}
+.fb-advanced summary{cursor:pointer;user-select:none}
+.fb-adv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px}
+.fb-adv-grid .field span{font-size:var(--fs-11);color:var(--text-2)}
+.role-summary-card .card-body{display:flex;flex-direction:column;gap:8px}
+.role-summary-primary{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.role-summary-timeouts{line-height:1.4}
+.role-summary-fb{display:flex;flex-wrap:wrap;gap:6px}
+@media(max-width:720px){
+  .bot-timeout-grid,.fb-adv-grid{grid-template-columns:1fr}
+  .fb-row-main{grid-template-columns:1fr}
+  .fb-row-controls{justify-content:flex-end}
+}

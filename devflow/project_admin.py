@@ -1,13 +1,12 @@
 """Validated project/role configuration administration."""
 from __future__ import annotations
 
+import copy
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any
-import yaml
 
 from .config import (
     AppConfig,
@@ -17,27 +16,85 @@ from .config import (
     GitHubIssuesConfig,
     load_config,
 )
-from .runners import build_subprocess_env
+from .config_io import SkipWrite, update_config_yaml
 from .git_ops import ensure_clean_mirror
 from .release import normalize_project_release_and_deploy, validate_release_config_dict
+from .runners import build_subprocess_env
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
 _BOT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+_DIGITS = re.compile(r"^\d+$")
+
+_VALID_CLIS = frozenset({"agy", "codex", "claude"})
+_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_VALID_MODES = frozenset({"read_only", "workspace_write"})
+_ROLE_NUM_KEYS = ("timeout_sec", "idle_timeout_sec", "heartbeat_sec")
+_ROLE_OPT_STR_KEYS = ("name", "description", "system_prompt", "service_tier")
 
 
-def _atomic_yaml(path: Path, raw: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    os.replace(tmp, path)
+def _validate_cli(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid cli")
+    cli = value.strip()
+    if cli not in _VALID_CLIS:
+        raise ValueError("invalid cli")
+    return cli
 
 
-def _raw(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if not isinstance(data, dict):
-        raise ValueError("config must be a mapping")
-    return data
+def _validate_effort(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid effort")
+    effort = value.strip()
+    if effort not in _VALID_EFFORTS:
+        raise ValueError("invalid effort")
+    return effort
+
+
+def _validate_model(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid model")
+    model = value.strip()
+    if not model or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in model):
+        raise ValueError("invalid model")
+    return model
+
+
+def _validate_mode(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid mode")
+    mode = value.strip()
+    if mode not in _VALID_MODES:
+        raise ValueError("invalid mode")
+    return mode
+
+
+def _validate_pos_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str):
+        s = value.strip()
+        if not _DIGITS.fullmatch(s):
+            raise ValueError(f"invalid {field}")
+        num = int(s)
+    else:
+        raise ValueError(f"invalid {field}")
+    if num <= 0:
+        raise ValueError(f"invalid {field}")
+    return num
+
+
+def _validate_argv_commands(value: Any, field: str) -> list[list[str]]:
+    if not isinstance(value, list):
+        raise ValueError(f"invalid {field}")
+    out: list[list[str]] = []
+    for cmd in value:
+        if not isinstance(cmd, list) or len(cmd) == 0 or not all(isinstance(x, str) for x in cmd):
+            raise ValueError(f"invalid {field}")
+        out.append(list(cmd))
+    return out
 
 
 def _validate_github_issues(raw: Any) -> dict[str, Any]:
@@ -97,19 +154,19 @@ def _validate_github_issues(raw: Any) -> dict[str, Any]:
     }
 
 
-def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if not _PID.fullmatch(project_id): raise ValueError("invalid project_id")
+def _build_project_item(existing: dict[str, Any], project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not _PID.fullmatch(project_id):
+        raise ValueError("invalid project_id")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid project payload")
     repo = str(payload.get("repository", ""))
-    if not _REPO.fullmatch(repo): raise ValueError("invalid repository")
+    if not _REPO.fullmatch(repo):
+        raise ValueError("invalid repository")
     aliases = payload.get("aliases", [project_id])
-    if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases): raise ValueError("invalid aliases")
-    commands = payload.get("test_commands", [])
-    if not isinstance(commands, list) or not all(isinstance(c, list) and all(isinstance(x, str) for x in c) for c in commands): raise ValueError("invalid test_commands")
-    setup_commands = payload.get("setup_commands", [])
-    if not isinstance(setup_commands, list) or not all(
-        isinstance(c, list) and all(isinstance(x, str) for x in c) for c in setup_commands
-    ):
-        raise ValueError("invalid setup_commands")
+    if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
+        raise ValueError("invalid aliases")
+    commands = _validate_argv_commands(payload.get("test_commands", []), "test_commands")
+    setup_commands = _validate_argv_commands(payload.get("setup_commands", []), "setup_commands")
     shared_links = payload.get("shared_links", [])
     if not isinstance(shared_links, list):
         raise ValueError("invalid shared_links")
@@ -128,8 +185,25 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     if not isinstance(sensitive_paths, list) or not all(isinstance(x, str) for x in sensitive_paths):
         raise ValueError("invalid sensitive_paths")
     normalized_sensitive_paths = [x.strip() for x in sensitive_paths if x.strip()]
-    raw = _raw(cfg_path)
-    existing = raw.get("projects", {}).get(project_id, {}) or {}
+
+    raw_clear = payload.get("clear_release", False)
+    if raw_clear is None:
+        clear_release = False
+    elif not isinstance(raw_clear, bool):
+        raise ValueError("invalid clear_release")
+    else:
+        clear_release = raw_clear
+
+    raw_release = payload.get("release")
+    has_nonempty_release = (
+        "release" in payload
+        and raw_release is not None
+        and raw_release != {}
+        and raw_release != ""
+    )
+    if clear_release and has_nonempty_release:
+        raise ValueError("clear_release cannot be combined with non-empty release")
+
     item: dict[str, Any] = {
         "label": str(payload.get("label", project_id)),
         "aliases": aliases,
@@ -140,37 +214,54 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
         "test_commands": commands,
         "default_workflow": str(payload.get("default_workflow", "standard_delivery")),
     }
-    has_payload_release = "release" in payload and payload["release"] is not None
-    existing_release = existing.get("release") if isinstance(existing.get("release"), dict) and existing["release"].get("recipes") else None
-    if has_payload_release:
-        validated_release = validate_release_config_dict(payload["release"])
+    has_payload_release = "release" in payload and raw_release is not None
+    existing_release = (
+        existing.get("release")
+        if isinstance(existing.get("release"), dict) and existing["release"].get("recipes")
+        else None
+    )
+    if clear_release:
+        deploy = payload.get("deploy")
+        if deploy is None:
+            deploy = {"type": "none"}
+        if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str):
+            raise ValueError("invalid deploy")
+        item["deploy"] = {**deploy, "type": deploy.get("type", "none")}
+    elif has_payload_release:
+        validated_release = validate_release_config_dict(raw_release)
         item["release"] = validated_release
         # When `release` is provided, it is the single source of truth; ignore `deploy`.
     elif existing_release is not None:
         # Preserve existing release recipes when legacy callers/forms only submit `deploy`.
-        item["release"] = existing_release
+        item["release"] = copy.deepcopy(existing_release)
     else:
         deploy = payload.get("deploy", {"type": "none"})
+        if deploy is None:
+            deploy = {"type": "none"}
         if not isinstance(deploy, dict) or not isinstance(deploy.get("type", "none"), str):
             raise ValueError("invalid deploy")
         item["deploy"] = {**deploy, "type": deploy.get("type", "none")}
+
     if "setup_commands" in payload or setup_commands:
         item["setup_commands"] = setup_commands
     elif "setup_commands" in existing:
-        item["setup_commands"] = existing["setup_commands"]
+        item["setup_commands"] = copy.deepcopy(existing["setup_commands"])
     if "shared_links" in payload or normalized_links:
         item["shared_links"] = normalized_links
     elif "shared_links" in existing:
-        item["shared_links"] = existing["shared_links"]
+        item["shared_links"] = copy.deepcopy(existing["shared_links"])
     if "sensitive_paths" in payload or normalized_sensitive_paths:
         item["sensitive_paths"] = normalized_sensitive_paths
     elif "sensitive_paths" in existing:
-        item["sensitive_paths"] = existing["sensitive_paths"]
+        item["sensitive_paths"] = copy.deepcopy(existing["sensitive_paths"])
     if "github_issues" in payload and payload["github_issues"] is not None:
         item["github_issues"] = _validate_github_issues(payload["github_issues"])
     elif "github_issues" in existing:
-        item["github_issues"] = existing["github_issues"]
-    raw.setdefault("projects", {})[project_id] = item; _atomic_yaml(cfg_path, raw)
+        item["github_issues"] = copy.deepcopy(existing["github_issues"])
+    return item
+
+
+def _format_project_response(project_id: str, item: dict[str, Any]) -> dict[str, Any]:
     norm_release, compat_deploy, has_explicit = normalize_project_release_and_deploy(
         item.get("release"),
         item.get("deploy"),
@@ -188,70 +279,287 @@ def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> di
     }
 
 
+def save_project(cfg_path: Path, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not _PID.fullmatch(project_id):
+        raise ValueError("invalid project_id")
+
+    def _mutate(raw: dict[str, Any]) -> dict[str, Any]:
+        projects = raw.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("projects must be a mapping")
+        existing = projects.get(project_id) or {}
+        if not isinstance(existing, dict):
+            existing = {}
+        item = _build_project_item(existing, project_id, payload)
+        projects[project_id] = item
+        return _format_project_response(project_id, item)
+
+    return update_config_yaml(cfg_path, _mutate)
+
+
 def delete_project(cfg_path: Path, project_id: str) -> bool:
-    raw = _raw(cfg_path); projects = raw.setdefault("projects", {})
-    if project_id not in projects: return False
-    del projects[project_id]; _atomic_yaml(cfg_path, raw); return True
+    def _mutate(raw: dict[str, Any]) -> bool:
+        projects = raw.setdefault("projects", {})
+        if not isinstance(projects, dict) or project_id not in projects:
+            raise SkipWrite(False)
+        del projects[project_id]
+        return True
+
+    return update_config_yaml(cfg_path, _mutate)
 
 
 def save_project_release(cfg_path: Path, project_id: str, release_dict: dict[str, Any]) -> dict[str, Any]:
     """Atomically update only a project's `release` config while preserving all other project fields."""
-    raw = _raw(cfg_path)
-    projects = raw.get("projects") or {}
-    if project_id not in projects or not isinstance(projects[project_id], dict):
-        raise KeyError(f"project not found: {project_id}")
-    existing = projects[project_id]
     validated_release = validate_release_config_dict(release_dict)
-    payload: dict[str, Any] = {
-        "label": existing.get("label", project_id),
-        "aliases": existing.get("aliases", [project_id]),
-        "repository": existing.get("repository", ""),
-        "default_branch": existing.get("default_branch", "main"),
-        "stack": existing.get("stack", ""),
-        "description": existing.get("description", ""),
-        "test_commands": existing.get("test_commands", []),
-        "default_workflow": existing.get("default_workflow", "standard_delivery"),
-        "release": validated_release,
+
+    def _mutate(raw: dict[str, Any]) -> dict[str, Any]:
+        projects = raw.get("projects") or {}
+        if not isinstance(projects, dict) or project_id not in projects or not isinstance(projects[project_id], dict):
+            raise KeyError(f"project not found: {project_id}")
+        existing = projects[project_id]
+        payload: dict[str, Any] = {
+            "label": existing.get("label", project_id),
+            "aliases": existing.get("aliases", [project_id]),
+            "repository": existing.get("repository", ""),
+            "default_branch": existing.get("default_branch", "main"),
+            "stack": existing.get("stack", ""),
+            "description": existing.get("description", ""),
+            "test_commands": existing.get("test_commands", []),
+            "default_workflow": existing.get("default_workflow", "standard_delivery"),
+            "release": validated_release,
+        }
+        for opt_key in ("setup_commands", "shared_links", "sensitive_paths", "github_issues"):
+            if opt_key in existing:
+                payload[opt_key] = existing[opt_key]
+        item = _build_project_item(existing, project_id, payload)
+        projects[project_id] = item
+        return _format_project_response(project_id, item)
+
+    return update_config_yaml(cfg_path, _mutate)
+
+
+def _merge_fallback_list(
+    fb_payload: Any,
+    existing_fallbacks: Any,
+) -> list[dict[str, Any]] | None:
+    if fb_payload is None:
+        return None
+    if not isinstance(fb_payload, list):
+        raise ValueError("invalid fallback")
+    if not fb_payload:
+        return []
+
+    existing_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    if isinstance(existing_fallbacks, list):
+        for entry in existing_fallbacks:
+            if not isinstance(entry, dict):
+                continue
+            key = (str(entry.get("cli", "")).strip(), str(entry.get("model", "")).strip())
+            existing_buckets.setdefault(key, []).append(entry)
+
+    out: list[dict[str, Any]] = []
+    for fb in fb_payload:
+        if not isinstance(fb, dict):
+            raise ValueError("invalid fallback")
+        fb_cli = _validate_cli(fb.get("cli"))
+        fb_model = _validate_model(fb.get("model"))
+        if "effort" not in fb:
+            raise ValueError("invalid fallback: effort is required")
+        fb_effort = _validate_effort(fb.get("effort"))
+
+        bucket = existing_buckets.get((fb_cli, fb_model))
+        matched = bucket.pop(0) if bucket else None
+        new_fb: dict[str, Any] = copy.deepcopy(matched) if isinstance(matched, dict) else {}
+        new_fb["cli"] = fb_cli
+        new_fb["model"] = fb_model
+        new_fb["effort"] = fb_effort
+
+        for num_key in _ROLE_NUM_KEYS:
+            if num_key in fb:
+                if fb[num_key] is None:
+                    new_fb.pop(num_key, None)
+                else:
+                    new_fb[num_key] = _validate_pos_int(fb[num_key], f"fallback.{num_key}")
+
+        for str_key in _ROLE_OPT_STR_KEYS:
+            if str_key in fb:
+                val = fb[str_key]
+                if val is None:
+                    new_fb.pop(str_key, None)
+                elif not isinstance(val, str):
+                    raise ValueError(f"invalid fallback.{str_key}")
+                elif str_key in ("name", "service_tier"):
+                    s = val.strip()
+                    if s:
+                        new_fb[str_key] = s
+                    else:
+                        new_fb.pop(str_key, None)
+                else:
+                    if val.strip():
+                        new_fb[str_key] = val
+                    else:
+                        new_fb.pop(str_key, None)
+
+        if "mode" in fb:
+            val = fb["mode"]
+            if val is None or (isinstance(val, str) and not val.strip()):
+                new_fb.pop("mode", None)
+            else:
+                new_fb["mode"] = _validate_mode(val)
+
+        out.append(new_fb)
+    return out
+
+
+def _format_bot_response(bot_id: str, merged: dict[str, Any], *, has_binding: bool) -> dict[str, Any]:
+    t_sec = int(merged.get("timeout_sec", 1200))
+    idle_sec = int(merged.get("idle_timeout_sec", 180))
+    hb_sec = int(merged.get("heartbeat_sec", 180))
+    role_tier = str(merged.get("service_tier", ""))
+    role_mode = str(merged.get("mode", "workspace_write" if bot_id == "dev" else "read_only"))
+    fb_list: list[dict[str, Any]] = []
+    for fb in (merged.get("fallback") or []):
+        if not isinstance(fb, dict):
+            continue
+        fb_list.append({
+            "cli": fb["cli"],
+            "model": fb["model"],
+            "effort": fb["effort"],
+            "timeout_sec": int(fb.get("timeout_sec", t_sec)),
+            "idle_timeout_sec": int(fb.get("idle_timeout_sec", idle_sec)),
+            "heartbeat_sec": int(fb.get("heartbeat_sec", hb_sec)),
+            "service_tier": str(fb.get("service_tier", role_tier)),
+            "name": str(fb.get("name", bot_id)),
+            "description": str(fb.get("description", "")),
+            "system_prompt": str(fb.get("system_prompt", "")),
+            "mode": str(fb.get("mode", "read_only")),
+        })
+    return {
+        "id": bot_id,
+        "role": bot_id,
+        "name": str(merged.get("name") or bot_id),
+        "description": str(merged.get("description", "")),
+        "system_prompt": str(merged.get("system_prompt", "")),
+        "mode": role_mode,
+        "cli": merged["cli"],
+        "model": merged["model"],
+        "effort": merged["effort"],
+        "timeout_sec": t_sec,
+        "idle_timeout_sec": idle_sec,
+        "heartbeat_sec": hb_sec,
+        "service_tier": role_tier,
+        "fallback": fb_list,
+        "has_feishu_binding": bool(has_binding),
     }
-    for opt_key in ("setup_commands", "shared_links", "sensitive_paths", "github_issues"):
-        if opt_key in existing:
-            payload[opt_key] = existing[opt_key]
-    return save_project(cfg_path, project_id, payload)
 
 
 def save_bot_config(cfg_path: Path, bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if not _BOT_ID.fullmatch(bot_id): raise ValueError("invalid bot_id")
-    cli = str(payload.get("cli", ""))
-    if cli not in {"agy", "codex", "claude"}: raise ValueError("invalid cli")
-    mode = str(payload.get("mode", "workspace_write" if bot_id == "dev" else "read_only"))
-    if mode not in {"read_only", "workspace_write"}: raise ValueError("invalid mode")
-    item = {"cli": cli, "model": str(payload.get("model", "")), "effort": str(payload.get("effort", "medium")),
-            "timeout_sec": int(payload.get("timeout_sec", 1200)), "idle_timeout_sec": int(payload.get("idle_timeout_sec", 180)),
-            "heartbeat_sec": int(payload.get("heartbeat_sec", 180)), "fallback": payload.get("fallback", []), "name": str(payload.get("name", "")), "description": str(payload.get("description", "")), "system_prompt": str(payload.get("system_prompt", "")), "mode": mode}
-    if not isinstance(item["fallback"], list): raise ValueError("invalid fallback")
-    if not item["model"] or item["timeout_sec"] <= 0 or item["idle_timeout_sec"] <= 0 or item["heartbeat_sec"] <= 0: raise ValueError("invalid role values")
-    for fallback in item["fallback"]:
-        if not isinstance(fallback, dict) or fallback.get("cli") not in {"agy", "codex", "claude"} or not fallback.get("model"): raise ValueError("invalid fallback")
-    raw = _raw(cfg_path); raw.setdefault("roles", {})[bot_id] = item
-    env_file = payload.get("feishu_env_file")
-    if env_file:
-        raw.setdefault("feishu", {}).setdefault("bots", {})[bot_id] = {"name": item["name"] or bot_id, "env_file": str(env_file)}
-    _atomic_yaml(cfg_path, raw); return {"id": bot_id, "role": bot_id, **item}
+    if not _BOT_ID.fullmatch(bot_id):
+        raise ValueError("invalid bot_id")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid bot payload")
+
+    def _mutate(raw: dict[str, Any]) -> dict[str, Any]:
+        roles = raw.setdefault("roles", {})
+        if not isinstance(roles, dict):
+            raise ValueError("roles must be a mapping")
+        existing_raw = roles.get(bot_id)
+        is_new = existing_raw is None
+        if existing_raw is not None and not isinstance(existing_raw, dict):
+            raise ValueError("invalid existing role config")
+        merged: dict[str, Any] = copy.deepcopy(existing_raw) if isinstance(existing_raw, dict) else {}
+
+        for req_key, validator in (
+            ("cli", _validate_cli),
+            ("model", _validate_model),
+            ("effort", _validate_effort),
+        ):
+            if req_key in payload:
+                merged[req_key] = validator(payload[req_key])
+            elif req_key not in merged:
+                raise ValueError(f"missing required field: {req_key}")
+            else:
+                merged[req_key] = validator(merged[req_key])
+
+        if "mode" in payload:
+            merged["mode"] = _validate_mode(payload["mode"])
+        elif is_new:
+            merged["mode"] = "workspace_write" if bot_id == "dev" else "read_only"
+
+        for num_key in _ROLE_NUM_KEYS:
+            if num_key in payload:
+                if payload[num_key] is None:
+                    merged.pop(num_key, None)
+                else:
+                    merged[num_key] = _validate_pos_int(payload[num_key], num_key)
+
+        for str_key in _ROLE_OPT_STR_KEYS:
+            if str_key in payload:
+                val = payload[str_key]
+                if val is None:
+                    merged.pop(str_key, None)
+                elif not isinstance(val, str):
+                    raise ValueError(f"invalid {str_key}")
+                elif str_key in ("name", "service_tier"):
+                    s = val.strip()
+                    if s:
+                        merged[str_key] = s
+                    else:
+                        merged.pop(str_key, None)
+                else:
+                    if val.strip():
+                        merged[str_key] = val
+                    else:
+                        merged.pop(str_key, None)
+
+        if "fallback" in payload:
+            merged_fb = _merge_fallback_list(
+                payload["fallback"],
+                existing_raw.get("fallback") if isinstance(existing_raw, dict) else None,
+            )
+            if merged_fb is None:
+                merged.pop("fallback", None)
+            else:
+                merged["fallback"] = merged_fb
+
+        roles[bot_id] = merged
+
+        env_file = payload.get("feishu_env_file")
+        if env_file:
+            raw.setdefault("feishu", {}).setdefault("bots", {})[bot_id] = {
+                "name": str(merged.get("name") or bot_id),
+                "env_file": str(env_file),
+            }
+
+        has_binding = bot_id in (raw.get("feishu", {}).get("bots", {}) or {})
+        return _format_bot_response(bot_id, merged, has_binding=has_binding)
+
+    return update_config_yaml(cfg_path, _mutate)
+
 
 def save_role_config(cfg_path: Path, role: str, payload: dict[str, Any]) -> dict[str, Any]:
     return save_bot_config(cfg_path, role, payload)
 
+
 def delete_bot_config(cfg_path: Path, bot_id: str) -> bool:
-    if bot_id == "supervisor": raise ValueError("cannot delete supervisor")
-    raw = _raw(cfg_path); roles = raw.setdefault("roles", {})
-    if bot_id not in roles: return False
-    from .workflows import load_workflows
-    for wf in load_workflows(raw.get("workflows")).values():
-        for step in wf.steps:
-            if step.bot_id == bot_id: raise ValueError("bot is referenced by workflow")
-    del roles[bot_id]
-    if bot_id in (raw.get("feishu", {}).get("bots", {}) or {}): del raw["feishu"]["bots"][bot_id]
-    _atomic_yaml(cfg_path, raw); return True
+    if bot_id == "supervisor":
+        raise ValueError("cannot delete supervisor")
+
+    def _mutate(raw: dict[str, Any]) -> bool:
+        roles = raw.setdefault("roles", {})
+        if not isinstance(roles, dict) or bot_id not in roles:
+            raise SkipWrite(False)
+        from .workflows import load_workflows
+        for wf in load_workflows(raw.get("workflows")).values():
+            for step in wf.steps:
+                if step.bot_id == bot_id:
+                    raise ValueError("bot is referenced by workflow")
+        del roles[bot_id]
+        if bot_id in (raw.get("feishu", {}).get("bots", {}) or {}):
+            del raw["feishu"]["bots"][bot_id]
+        return True
+
+    return update_config_yaml(cfg_path, _mutate)
 
 
 def reload_config_into(orch, cfg_path: Path) -> AppConfig:
@@ -276,7 +584,8 @@ def reload_config_into(orch, cfg_path: Path) -> AppConfig:
 def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
     value = repo_input.strip().removeprefix("https://github.com/").removeprefix("http://github.com/").rstrip("/")
     value = value[:-4] if value.endswith(".git") else value
-    if not _REPO.fullmatch(value): raise ValueError("repository must be owner/repo")
+    if not _REPO.fullmatch(value):
+        raise ValueError("repository must be owner/repo")
     data: dict[str, Any] = {}
     try:
         proc = subprocess.run(["gh", "repo", "view", value, "--json", "name,nameWithOwner,description,defaultBranchRef"], env=build_subprocess_env(cfg), text=True, capture_output=True, check=True, timeout=30)
@@ -292,10 +601,17 @@ def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
     files = {p.name for p in project.iterdir()} if project.is_dir() else set()
     env_path = build_subprocess_env(cfg).get("PATH", "")
     import shutil
-    tests: list[list[str]] = []; setup_commands: list[list[str]] = []; stacks: list[str] = []
-    if "go.mod" in files: stacks.append("Go"); tests.append(["go", "test", "-mod=readonly", "./..."])
-    if "Package.swift" in files: stacks.append("Swift"); tests.append(["swift", "test"])
-    if "Makefile" in files and "test:" in (project / "Makefile").read_text(errors="ignore"): tests.append(["make", "test"])
+    tests: list[list[str]] = []
+    setup_commands: list[list[str]] = []
+    stacks: list[str] = []
+    if "go.mod" in files:
+        stacks.append("Go")
+        tests.append(["go", "test", "-mod=readonly", "./..."])
+    if "Package.swift" in files:
+        stacks.append("Swift")
+        tests.append(["swift", "test"])
+    if "Makefile" in files and "test:" in (project / "Makefile").read_text(errors="ignore"):
+        tests.append(["make", "test"])
     if "pyproject.toml" in files or "requirements.txt" in files:
         stacks.append("Python")
         if shutil.which("uv", path=env_path) and "pyproject.toml" in files:
@@ -316,8 +632,19 @@ def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
             if "test" in (json.loads((project / "package.json").read_text()).get("scripts") or {}):
                 setup_commands.append(["npm", "ci"] if "package-lock.json" in files else ["npm", "install"])
                 tests.append(["npm", "test"])
-        except Exception: pass
-    return {"id": suggested, "label": data.get("name", suggested), "aliases": [suggested], "repository": value,
-            "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main"), "stack": " / ".join(stacks),
-            "description": data.get("description") or "", "test_commands": tests, "setup_commands": setup_commands,
-            "shared_links": [], "sensitive_paths": [], "deploy": {"type": "none"}}
+        except Exception:
+            pass
+    return {
+        "id": suggested,
+        "label": data.get("name", suggested),
+        "aliases": [suggested],
+        "repository": value,
+        "default_branch": ((data.get("defaultBranchRef") or {}).get("name") or "main"),
+        "stack": " / ".join(stacks),
+        "description": data.get("description") or "",
+        "test_commands": tests,
+        "setup_commands": setup_commands,
+        "shared_links": [],
+        "sensitive_paths": [],
+        "deploy": {"type": "none"},
+    }
