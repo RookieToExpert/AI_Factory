@@ -213,9 +213,24 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
 
     snap = parse_snapshot_js(raw_js)
     assert snap is not None
-    assert set(snap.keys()) == {"generated_at", "snapshot_version", "counts", "projects", "tasks", "model_health"}
+    assert set(snap.keys()) == {
+        "generated_at",
+        "snapshot_version",
+        "bundle_version",
+        "counts",
+        "total_tasks",
+        "exported_tasks",
+        "truncated",
+        "projects",
+        "tasks",
+        "model_health",
+    }
     assert len(snap["snapshot_version"]) == 16
+    assert len(snap["bundle_version"]) == 16
     assert snap["counts"] == {"AWAITING_GO": 1}
+    assert snap["total_tasks"] == 1
+    assert snap["exported_tasks"] == 1
+    assert snap["truncated"] is False
 
     assert snap["projects"] == [
         {
@@ -232,11 +247,14 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "id",
         "project_id",
         "status",
+        "title",
         "request_text",
         "preset",
         "tier",
         "tier_reason",
         "tier_source",
+        "issue_number",
+        "issue_url",
         "created_at",
         "updated_at",
         "pr_number",
@@ -245,6 +263,11 @@ def test_export_allowlist_excludes_sensitive_data_and_truncates(tmp_path: Path):
         "dev_round",
         "last_question",
         "error_message",
+        "release_status",
+        "release_recipe",
+        "release_verify_passed",
+        "release_summary",
+        "token_summary",
         "plan_md",
         "plan",
         "events",
@@ -404,6 +427,10 @@ def test_export_empty_flag_produces_placeholder_without_tasks(tmp_path: Path):
     assert snap["projects"] == []
     assert snap["counts"] == {}
     assert snap["model_health"] == {}
+    assert snap["total_tasks"] == 0
+    assert snap["exported_tasks"] == 0
+    assert snap["truncated"] is False
+    assert len(snap["bundle_version"]) == 16
 
 
 def test_export_opens_db_readonly_without_mutating_file_or_legacy_schema(tmp_path: Path):
@@ -452,6 +479,14 @@ def test_export_opens_db_readonly_without_mutating_file_or_legacy_schema(tmp_pat
     conn.commit()
     conn.close()
 
+    # Also place a .live.log file under logs/ to prove export never backfills token_usage into DB
+    legacy_log_dir = cfg.logs_dir / "DF-1215-001"
+    legacy_log_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_log_dir / "plan.live.log").write_text(
+        '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50}}\n',
+        encoding="utf-8",
+    )
+
     os.chmod(db_path, 0o444)
     try:
         before_bytes = db_path.read_bytes()
@@ -475,6 +510,11 @@ def test_export_opens_db_readonly_without_mutating_file_or_legacy_schema(tmp_pat
         assert snap["tasks"][0]["dev_round"] == 0
         assert snap["tasks"][0]["tier"] is None
         assert snap["tasks"][0]["tier_reason"] is None
+        assert snap["tasks"][0]["title"] is None
+        assert snap["tasks"][0]["issue_number"] is None
+        assert snap["tasks"][0]["issue_url"] is None
+        assert snap["tasks"][0]["release_status"] is None
+        assert snap["tasks"][0]["token_summary"] is None
     finally:
         os.chmod(db_path, 0o644)
 
@@ -804,11 +844,14 @@ def test_export_static_and_readonly_ui_support_queued_status(tmp_path: Path):
         "id",
         "project_id",
         "status",
+        "title",
         "request_text",
         "preset",
         "tier",
         "tier_reason",
         "tier_source",
+        "issue_number",
+        "issue_url",
         "created_at",
         "updated_at",
         "pr_number",
@@ -817,10 +860,18 @@ def test_export_static_and_readonly_ui_support_queued_status(tmp_path: Path):
         "dev_round",
         "last_question",
         "error_message",
+        "release_status",
+        "release_recipe",
+        "release_verify_passed",
+        "release_summary",
+        "token_summary",
         "plan_md",
         "plan",
         "events",
     }
+    assert snap["tasks"][0]["title"] == "Queued feature"
+    assert snap["tasks"][0]["issue_number"] == 9
+    assert snap["tasks"][0]["issue_url"] == "https://github.com/example-org/demo-app/issues/9"
 
     node_check = r"""
 const assert = require("node:assert/strict");
@@ -847,3 +898,538 @@ assert.ok(detailHtml.includes("排队中"));
 assert.ok(detailHtml.includes("任务正在排队等待规划并发槽位"));
 """
     subprocess.run(["node", "-e", node_check, str(READONLY_STATIC / "readonly.js")], check=True)
+
+
+def test_export_priority_preserves_all_non_terminal_and_release_failed_over_limit(tmp_path: Path):
+    _, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+
+    non_terminal_statuses = [
+        "QUEUED",
+        "PLANNING",
+        "DEVELOPING",
+        "AUDITING",
+        "RELEASING",
+        "AWAITING_GO",
+        "AWAITING_RELEASE",
+        "NEEDS_USER",
+    ]
+    conn = sqlite3.connect(cfg.db_path)
+    expected_priority_ids: set[str] = set()
+    for idx, st in enumerate(non_terminal_statuses):
+        tid = f"DF-OLD-{idx:03d}"
+        expected_priority_ids.add(tid)
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, chat_id, root_message_id, project_id, request_text, status, created_at, updated_at
+            ) VALUES (?, 'oc_1', ?, 'demo-app', ?, ?, ?, ?)
+            """,
+            (
+                tid,
+                f"om_old_{idx}",
+                f"Early {st} task",
+                st,
+                f"2026-01-01T00:{idx:02d}:00Z",
+                f"2026-01-01T00:{idx:02d}:00Z",
+            ),
+        )
+
+    # Early RELEASE_FAILED should be prioritized within terminal quota
+    rel_fail_id = "DF-RELFAIL-001"
+    conn.execute(
+        """
+        INSERT INTO tasks (
+            id, chat_id, root_message_id, project_id, request_text, status, created_at, updated_at
+        ) VALUES (?, 'oc_1', 'om_relfail', 'demo-app', 'Old release failed', 'RELEASE_FAILED',
+                  '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')
+        """,
+        (rel_fail_id,),
+    )
+
+    # 210 newer DONE tasks
+    for idx in range(210):
+        tid = f"DF-DONE-{idx:03d}"
+        ts = f"2026-06-{(idx // 24) + 1:02d}T{idx % 24:02d}:00:00Z"
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, chat_id, root_message_id, project_id, request_text, status, created_at, updated_at
+            ) VALUES (?, 'oc_1', ?, 'demo-app', ?, 'DONE', ?, ?)
+            """,
+            (tid, f"om_done_{idx}", f"Done task {idx}", ts, ts),
+        )
+    conn.commit()
+    conn.close()
+
+    out_dir = tmp_path / "dist-priority"
+    res = export_static_snapshot(cfg=cfg, out_dir=out_dir, limit=200)
+    assert res.exit_code == EXIT_CHANGED
+    snap = parse_snapshot_js((out_dir / "data.js").read_text(encoding="utf-8"))
+    assert snap is not None
+    total_expected = len(non_terminal_statuses) + 1 + 210
+    assert snap["total_tasks"] == total_expected
+    assert snap["exported_tasks"] == 200
+    assert snap["truncated"] is True
+    assert sum(snap["counts"].values()) == total_expected
+
+    exported_ids = {t["id"] for t in snap["tasks"]}
+    assert expected_priority_ids.issubset(exported_ids)
+    assert rel_fail_id in exported_ids
+    # Oldest DONE task should be truncated, newest DONE task should be present
+    assert "DF-DONE-000" not in exported_ids
+    assert "DF-DONE-209" in exported_ids
+
+
+def test_export_new_fields_release_sanitization_and_token_summary(tmp_path: Path):
+    _, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+
+    t1 = store.create_issue_task(
+        chat_id="oc_1",
+        root_message_id="om_rel_1",
+        thread_id="omt_rel_1",
+        project_id="demo-app",
+        request_text="Deploy service",
+        preset=None,
+        issue_number=29,
+        issue_url="https://github.com/example-org/demo-app/issues/29",
+        title="Release Pipeline Hardening",
+        initial_status="PLANNING",
+    )
+    assert t1 is not None
+    store.update_task(
+        t1.id,
+        status="RELEASE_FAILED",
+        release_status="failed",
+        release_result_json=json.dumps(
+            {
+                "recipe": "ssh_prod",
+                "verify": {"passed": False, "raw_output": "RAW_RELEASE_RESULT_SECRET_DO_NOT_EXPORT"},
+                "error": (
+                    "Deploy script /var/folders/ab/run.sh failed in /tmp/work/build and /opt/app/bin "
+                    "and /Users/alice/secret.key; see https://github.com/example-org/demo-app/issues/29 "
+                    "with token=secret_val_999"
+                ),
+                "internal_blob": "INTERNAL_RELEASE_BLOB_DO_NOT_EXPORT",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    # Task with AWAITING_RELEASE and javascript: issue_url (must be stripped to None)
+    t2 = store.create_issue_task(
+        chat_id="oc_1",
+        root_message_id="om_rel_2",
+        thread_id="omt_rel_2",
+        project_id="demo-app",
+        request_text="Wait release",
+        preset=None,
+        issue_number=30,
+        issue_url="javascript:alert(1)",
+        title="Awaiting Release Task",
+        initial_status="PLANNING",
+    )
+    assert t2 is not None
+    store.update_task(
+        t2.id,
+        status="AWAITING_RELEASE",
+        plan_json=json.dumps(
+            {
+                "title": "Plan title",
+                "summary": "Plan summary",
+                "release_plan": {"recipe": "canary_rollout", "trigger": "manual"},
+            }
+        ),
+    )
+
+    # Insert token_usage rows for t1 (including one backfill_estimated)
+    store.record_token_usage(
+        task_id=t1.id,
+        project_id="demo-app",
+        stage="plan",
+        step_label="plan",
+        cli="agy",
+        model="model-plan-a",
+        effort="high",
+        input_tokens=1000,
+        uncached_input_tokens=600,
+        cached_input_tokens=400,
+        output_tokens=200,
+        duration_sec=5.0,
+        status="ok",
+        log_file="plan.live.log",
+        source="live",
+    )
+    store.record_token_usage(
+        task_id=t1.id,
+        project_id="demo-app",
+        stage="dev",
+        step_label="dev-r1",
+        cli="codex",
+        model="model-dev-b",
+        effort="high",
+        input_tokens=2000,
+        uncached_input_tokens=1500,
+        cached_input_tokens=500,
+        output_tokens=300,
+        duration_sec=10.0,
+        status="ok",
+        log_file="dev-r1.live.log",
+        source="backfill_estimated",
+    )
+
+    out_dir = tmp_path / "dist-fields"
+    res = export_static_snapshot(cfg=cfg, out_dir=out_dir, limit=50)
+    assert res.exit_code == EXIT_CHANGED
+    raw_js = (out_dir / "data.js").read_text(encoding="utf-8")
+
+    for forbidden in (
+        "release_result_json",
+        "RAW_RELEASE_RESULT_SECRET_DO_NOT_EXPORT",
+        "INTERNAL_RELEASE_BLOB_DO_NOT_EXPORT",
+        "/var/folders/ab/run.sh",
+        "/tmp/work/build",
+        "/opt/app/bin",
+        "/Users/alice/secret.key",
+        "secret_val_999",
+        "javascript:alert(1)",
+    ):
+        assert forbidden not in raw_js
+
+    snap = parse_snapshot_js(raw_js)
+    assert snap is not None
+    by_id = {t["id"]: t for t in snap["tasks"]}
+
+    d1 = by_id[t1.id]
+    assert d1["title"] == "Release Pipeline Hardening"
+    assert d1["issue_number"] == 29
+    assert d1["issue_url"] == "https://github.com/example-org/demo-app/issues/29"
+    assert d1["release_status"] == "failed"
+    assert d1["release_recipe"] == "ssh_prod"
+    assert d1["release_verify_passed"] is False
+    assert "[PATH]" in d1["release_summary"]
+    assert "https://github.com/example-org/demo-app/issues/29" in d1["release_summary"]
+    assert "[REDACTED]" in d1["release_summary"]
+    assert d1["token_summary"] == {
+        "total_tokens": 3500,
+        "non_cached_tokens": 2600,
+        "has_estimated": True,
+    }
+
+    d2 = by_id[t2.id]
+    assert d2["issue_url"] is None
+    assert d2["release_recipe"] == "canary_rollout"
+    assert d2["token_summary"] is None
+
+
+def test_export_static_asset_changes_bump_bundle_version_and_reexport(tmp_path: Path, monkeypatch):
+    import shutil
+    import devflow.export_static as mod
+
+    _, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    store.create_task(
+        chat_id="oc_1",
+        root_message_id="om_asset_1",
+        thread_id=None,
+        project_id="demo-app",
+        request_text="Asset hash check",
+        preset=None,
+    )
+
+    static_copy = tmp_path / "static_copy"
+    readonly_copy = static_copy / "readonly"
+    readonly_copy.mkdir(parents=True)
+    shutil.copyfile(ROOT / "devflow" / "static" / "favicon.svg", static_copy / "favicon.svg")
+    for fname in ("_headers", "index.html", "readonly.css", "readonly.js"):
+        shutil.copyfile(READONLY_STATIC / fname, readonly_copy / fname)
+
+    monkeypatch.setattr(mod, "_STATIC_DIR", static_copy)
+    monkeypatch.setattr(mod, "_READONLY_DIR", readonly_copy)
+
+    out_dir = tmp_path / "dist-assets"
+    r1 = export_static_snapshot(cfg=cfg, out_dir=out_dir)
+    assert r1.exit_code == EXIT_CHANGED
+    r2 = export_static_snapshot(cfg=cfg, out_dir=out_dir)
+    assert r2.exit_code == EXIT_UNCHANGED
+    assert r2.bundle_version == r1.bundle_version
+
+    prev_bundle = r1.bundle_version
+    asset_targets = [
+        readonly_copy / "readonly.js",
+        readonly_copy / "readonly.css",
+        readonly_copy / "index.html",
+        static_copy / "favicon.svg",
+        readonly_copy / "_headers",
+    ]
+    for asset_path in asset_targets:
+        asset_path.write_text(asset_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        r_changed = export_static_snapshot(cfg=cfg, out_dir=out_dir)
+        assert r_changed.exit_code == EXIT_CHANGED, f"Expected re-export after editing {asset_path.name}"
+        assert r_changed.bundle_version != prev_bundle
+        assert r_changed.snapshot_version == r1.snapshot_version
+        prev_bundle = r_changed.bundle_version
+        r_same = export_static_snapshot(cfg=cfg, out_dir=out_dir)
+        assert r_same.exit_code == EXIT_UNCHANGED
+
+
+def test_export_refuses_symlink_and_non_snapshot_directories(tmp_path: Path):
+    import pytest
+
+    cfg_path, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    store.create_task(
+        chat_id="oc_1",
+        root_message_id="om_guard_1",
+        thread_id=None,
+        project_id="demo-app",
+        request_text="Guard test",
+        preset=None,
+    )
+
+    # 1. Symlink pointing to a valid directory
+    real_dir = tmp_path / "real-target"
+    real_dir.mkdir()
+    keep_file = real_dir / "keep.txt"
+    keep_file.write_text("DO_NOT_DELETE", encoding="utf-8")
+    symlink_out = tmp_path / "symlink-dist"
+    os.symlink(real_dir, symlink_out)
+
+    with pytest.raises(ValueError, match="symlink"):
+        export_static_snapshot(cfg=cfg, out_dir=symlink_out)
+    rc_sym = cli_main(["--config", str(cfg_path), "export-static", "--out", str(symlink_out)])
+    assert rc_sym == 1
+    assert symlink_out.is_symlink()
+    assert keep_file.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+
+    # 2. Non-empty directory with unrelated file
+    dirty_dir = tmp_path / "dirty-dist"
+    dirty_dir.mkdir()
+    unrelated = dirty_dir / "notes.txt"
+    unrelated.write_text("IMPORTANT_USER_FILE", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        export_static_snapshot(cfg=cfg, out_dir=dirty_dir)
+    rc_dirty = cli_main(["--config", str(cfg_path), "export-static", "--out", str(dirty_dir)])
+    assert rc_dirty == 1
+    assert unrelated.read_text(encoding="utf-8") == "IMPORTANT_USER_FILE"
+
+    # 3. Non-empty directory with subdirectory
+    sub_dir_parent = tmp_path / "subdir-dist"
+    (sub_dir_parent / "nested").mkdir(parents=True)
+    nested_file = sub_dir_parent / "nested" / "a.txt"
+    nested_file.write_text("KEEP_NESTED", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        export_static_snapshot(cfg=cfg, out_dir=sub_dir_parent)
+    assert nested_file.read_text(encoding="utf-8") == "KEEP_NESTED"
+
+    # 4. Directory with _headers and non-snapshot data.js
+    fake_snap_dir = tmp_path / "fake-snap"
+    fake_snap_dir.mkdir()
+    (fake_snap_dir / "_headers").write_text("/*\n", encoding="utf-8")
+    (fake_snap_dir / "data.js").write_text("console.log('not a snapshot');\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        export_static_snapshot(cfg=cfg, out_dir=fake_snap_dir)
+    assert (fake_snap_dir / "data.js").read_text(encoding="utf-8") == "console.log('not a snapshot');\n"
+
+
+def test_publish_pages_retries_after_curl_or_wrangler_failure_even_when_unchanged(tmp_path: Path):
+    publish_sh = SCRIPTS / "publish_pages.sh"
+
+    devflow_dir = tmp_path / "devflow-retry"
+    devflow_dir.mkdir()
+    cfg_path, cfg = _make_config(devflow_dir)
+    store = TaskStore(cfg.db_path)
+    store.create_task(
+        chat_id="oc_1",
+        root_message_id="om_retry_1",
+        thread_id=None,
+        project_id="demo-app",
+        request_text="Retry publish test",
+        preset=None,
+    )
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    npx_log = tmp_path / "npx.log"
+    state_file = devflow_dir / ".pages-last-deployed"
+
+    _write_fake_bin(
+        fake_bin,
+        "curl",
+        'printf "%s" "$FAKE_CURL_OUTPUT"',
+    )
+    _write_fake_bin(
+        fake_bin,
+        "npx",
+        f'echo "$*" >> "{npx_log}"\nif [[ "${{FAKE_NPX_FAIL:-0}}" == "1" ]]; then exit 1; fi\necho "WRANGLER_OK"',
+    )
+
+    env_file = tmp_path / "pages.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "PAGES_PROJECT=devflow-retry-proj",
+                "PAGES_HOST=devflow-retry-proj.pages.dev",
+                "CLOUDFLARE_API_TOKEN=cf_test_token_12345",
+                "CLOUDFLARE_ACCOUNT_ID=0123456789abcdef0123456789abcdef",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(env_file, 0o600)
+
+    py_path_entries = [str(ROOT)]
+    if os.environ.get("PYTHONPATH"):
+        py_path_entries.append(os.environ["PYTHONPATH"])
+
+    def _run(*, curl_out: str, npx_fail: str = "0") -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "PYTHONPATH": ":".join(py_path_entries),
+            "DEVFLOW_DIR": str(devflow_dir),
+            "DEVFLOW_CONFIG": str(cfg_path),
+            "DEVFLOW_PYTHON": sys.executable,
+            "DEVFLOW_PAGES_ENV": str(env_file),
+            "DEVFLOW_PAGES_STATE": str(state_file),
+            "FAKE_CURL_OUTPUT": curl_out,
+            "FAKE_NPX_FAIL": npx_fail,
+        }
+        return subprocess.run(
+            ["bash", str(publish_sh)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    # Run 0: export-static succeeds (exit 0), but curl fails Access check -> state file NOT created
+    r0 = _run(curl_out="200 ", npx_fail="0")
+    assert r0.returncode != 0
+    assert not state_file.exists()
+    assert not npx_log.exists()
+
+    # Run 1: data & assets unchanged (export-static exits 3), retries curl & wrangler, wrangler fails -> state file still NOT created
+    r1 = _run(curl_out="302 https://team.cloudflareaccess.com/cdn-cgi/access/login", npx_fail="1")
+    assert r1.returncode != 0
+    assert not state_file.exists()
+    assert len(npx_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Run 2: data & assets unchanged (export-static exits 3), must STILL retry wrangler and succeed
+    r2 = _run(curl_out="302 https://team.cloudflareaccess.com/cdn-cgi/access/login", npx_fail="0")
+    assert r2.returncode == 0, r2.stderr
+    assert state_file.is_file()
+    assert len(npx_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert state_file.read_text(encoding="utf-8").strip().startswith("devflow-retry-proj:")
+
+    # Run 3: now state file matches bundle_version -> skips with "快照无变化" without calling wrangler
+    r3 = _run(curl_out="200 ", npx_fail="1")
+    assert r3.returncode == 0, r3.stderr
+    assert "快照无变化" in r3.stdout
+    assert len(npx_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_readonly_ui_new_statuses_truncation_fields_and_quick_copy():
+    node_test = r"""
+const assert = require("node:assert/strict");
+const ro = require(process.argv[1]);
+
+// Status meta for AWAITING_RELEASE, RELEASE_FAILED, and unknown status
+assert.deepEqual(ro.statusMeta("AWAITING_RELEASE"), ["待发布确认", "signal"]);
+assert.deepEqual(ro.statusMeta("RELEASE_FAILED"), ["发布失败·可重试", "danger"]);
+assert.deepEqual(ro.statusMeta("FUTURE_CUSTOM_STATE"), ["未知状态 (FUTURE_CUSTOM_STATE)", "idle"]);
+assert.deepEqual(ro.statusMeta(""), ["未知状态", "idle"]);
+
+// Grouping: AWAITING_RELEASE -> awaiting, RELEASE_FAILED -> terminal (sorted first), unknown -> unknown
+const tasks = [
+  { id: "T-DONE", project_id: "p1", status: "DONE", request_text: "done" },
+  { id: "T-AWAIT-REL", project_id: "p1", status: "AWAITING_RELEASE", title: "Release v2", request_text: "ship v2", last_question: "确认发布?" },
+  { id: "T-REL-FAIL", project_id: "p1", status: "RELEASE_FAILED", title: "Deploy API", request_text: "deploy", release_status: "failed", release_recipe: "ssh_prod", release_verify_passed: false, release_summary: "health check timeout" },
+  { id: "T-UNK", project_id: "p1", status: "MYSTERY_STATE", request_text: "future" },
+];
+const grouped = ro.groupTasks(tasks);
+assert.deepEqual(grouped.active.map(t => t.id), []);
+assert.deepEqual(grouped.awaiting.map(t => t.id), ["T-AWAIT-REL"]);
+assert.deepEqual(grouped.terminal.map(t => t.id), ["T-REL-FAIL", "T-DONE"]);
+assert.deepEqual(grouped.unknown.map(t => t.id), ["T-UNK"]);
+
+// Filter searches title, issue_number, release_recipe, release_summary
+assert.deepEqual(ro.filterTasks(tasks, { query: "ssh_prod" }).map(t => t.id), ["T-REL-FAIL"]);
+assert.deepEqual(ro.filterTasks(tasks, { query: "health check" }).map(t => t.id), ["T-REL-FAIL"]);
+assert.deepEqual(ro.filterTasks(tasks, { query: "release v2" }).map(t => t.id), ["T-AWAIT-REL"]);
+
+// Truncation banner
+assert.equal(ro.renderTruncationBanner({ total_tasks: 10, exported_tasks: 10, truncated: false }), "");
+const banner = ro.renderTruncationBanner({ total_tasks: 250, exported_tasks: 200, truncated: true });
+assert.ok(banner.includes("200"));
+assert.ok(banner.includes("250"));
+assert.ok(banner.includes("已完整保留全部待处理与进行中任务"));
+
+// Card renders title, Issue #N, release summary, token summary with escaping
+const card = ro.renderTaskCard({
+  id: "DF-29",
+  project_id: "p1",
+  status: "RELEASE_FAILED",
+  title: "Hardening <Title>",
+  request_text: "req",
+  issue_number: 29,
+  issue_url: "https://github.com/org/repo/issues/29",
+  release_status: "failed",
+  release_recipe: "prod<recipe>",
+  release_verify_passed: false,
+  release_summary: "err <script>x</script>",
+  token_summary: { total_tokens: 12500, non_cached_tokens: 4500, has_estimated: true },
+  updated_at: "2026-12-25T03:00:00Z",
+}, { p1: "Proj 1" });
+assert.ok(card.includes("Hardening &lt;Title&gt;"));
+assert.ok(card.includes("Issue #29"));
+assert.ok(card.includes("发布失败·可重试"));
+assert.ok(card.includes("prod&lt;recipe&gt;"));
+assert.ok(card.includes("验收未通过"));
+assert.ok(card.includes("err &lt;script&gt;x&lt;/script&gt;"));
+assert.ok(card.includes("12.5k"));
+assert.ok(card.includes("含估算"));
+
+// Quick reply commands and detail copy UI
+assert.deepEqual(ro.quickReplyCommands("AWAITING_GO").map(x => x.cmd), ["go", "cancel"]);
+assert.deepEqual(ro.quickReplyCommands("AWAITING_RELEASE").map(x => x.cmd), ["release", "跳过发布"]);
+assert.deepEqual(ro.quickReplyCommands("RELEASE_FAILED").map(x => x.cmd), ["release", "跳过发布"]);
+assert.deepEqual(ro.quickReplyCommands("NEEDS_USER").map(x => x.cmd), ["retry", "cancel"]);
+assert.deepEqual(ro.quickReplyCommands("DONE"), []);
+
+for (const [st, expectedCmds] of [
+  ["AWAITING_GO", ["go", "cancel"]],
+  ["AWAITING_RELEASE", ["release", "跳过发布"]],
+  ["RELEASE_FAILED", ["release", "跳过发布"]],
+  ["NEEDS_USER", ["retry", "cancel"]],
+]) {
+  const detail = ro.renderTaskDetail({
+    id: "DF-COPY-1",
+    project_id: "p1",
+    status: st,
+    title: "Copy Test",
+    request_text: "req",
+    issue_number: 29,
+    issue_url: "https://github.com/org/repo/issues/29",
+    token_summary: { total_tokens: 1500, non_cached_tokens: 1000, has_estimated: false },
+    created_at: "2026-12-25T03:00:00Z",
+    updated_at: "2026-12-25T03:00:00Z",
+    events: [],
+  }, { p1: "Proj 1" });
+  assert.ok(detail.includes('data-copy-text="DF-COPY-1"'));
+  assert.ok(detail.includes("复制任务号"));
+  assert.ok(detail.includes("请切回飞书原任务话题中回复"));
+  assert.ok(!/\bonclick\s*=/i.test(detail));
+  for (const cmd of expectedCmds) {
+    assert.ok(detail.includes('data-copy-text="' + cmd + '"'), `missing ${cmd} for ${st}`);
+  }
+}
+"""
+    subprocess.run(["node", "-e", node_test, str(READONLY_STATIC / "readonly.js")], check=True)

@@ -12,5 +12,7 @@ attachments/
 repos/
 worktrees/
 memory/
+pages-dist/
+.pages-last-deployed
 *.egg-info/
 .DS_Store
