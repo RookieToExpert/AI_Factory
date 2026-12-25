@@ -14,6 +14,32 @@ from .config import AppConfig, ProjectConfig
 from .release import format_recipes_for_prompt
 
 
+def compose_task_request_text(
+    cfg: AppConfig,
+    text: str,
+    project_id: str | None = None,
+    preset: str | None = None,
+    release_text: str = "",
+) -> str:
+    """Compose a normalized incoming task request with optional project prefix, #preset, and release instructions."""
+    request_text = str(text or "").strip()
+    pid = str(project_id).strip() if project_id else ""
+    preset_val = str(preset or "").strip().lstrip("#")
+    rel_val = str(release_text or "").strip()
+    if pid and not cfg.match_project_hint(request_text):
+        request_text = f"{pid}: {request_text}"
+    if preset_val:
+        request_text = f"#{preset_val} {request_text}"
+    if rel_val:
+        if "\n" in rel_val:
+            request_text = f"{request_text}\n\n## 发布\n{rel_val}"
+        elif re.match(r"^(?:发布(?:方式|方案|说明)?|Release)\s*[:：]", rel_val, re.IGNORECASE):
+            request_text = f"{request_text}\n{rel_val}"
+        else:
+            request_text = f"{request_text}\n发布：{rel_val}"
+    return request_text
+
+
 TRIAGE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,

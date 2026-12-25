@@ -721,28 +721,296 @@ window.addEventListener("focus", () => {
   focusRefreshTimer = setTimeout(() => refreshTasksBoard(true), 100);
 });
 
+const BOT_CLI_OPTIONS = ["agy", "codex", "claude"];
+const BOT_EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "max"];
+const BOT_MODE_OPTIONS = ["read_only", "workspace_write"];
+
+function buildSelectOptions(values, selected) {
+  const cur = String(selected ?? "").trim();
+  const list = cur && !values.includes(cur) ? [...values, cur] : values;
+  return list.map((v) => `<option value="${esc(v)}" ${cur === v ? "selected" : ""}>${esc(v)}</option>`).join("");
+}
+
+function parseOptionalPosInt(rawValue, label) {
+  const str = String(rawValue ?? "").trim();
+  if (!str) return null;
+  if (!/^\d+$/.test(str)) throw new Error(`${label}必须为正整数`);
+  const num = Number(str);
+  if (!Number.isSafeInteger(num) || num <= 0) throw new Error(`${label}必须大于 0`);
+  return num;
+}
+
+function buildBotPayload(formValues, fallbackRows, isEdit) {
+  const model = String(formValues.model ?? "").trim();
+  if (!model || /\s/.test(model)) throw new Error("主模型不能为空且不能包含空白字符");
+  const cli = String(formValues.cli ?? "").trim();
+  const effort = String(formValues.effort ?? "").trim();
+  const mode = String(formValues.mode ?? "").trim();
+  const payload = {
+    name: String(formValues.name ?? "").trim(),
+    description: String(formValues.description ?? "").trim(),
+    cli,
+    model,
+    effort,
+    mode,
+    service_tier: String(formValues.service_tier ?? "").trim(),
+    timeout_sec: parseOptionalPosInt(formValues.timeout_sec, "总超时"),
+    idle_timeout_sec: parseOptionalPosInt(formValues.idle_timeout_sec, "静默超时"),
+    heartbeat_sec: parseOptionalPosInt(formValues.heartbeat_sec, "心跳间隔"),
+    system_prompt: String(formValues.system_prompt ?? ""),
+    fallback: (Array.isArray(fallbackRows) ? fallbackRows : []).map((row, idx) => {
+      // Note: fallback entries returned by the API include inherited parent parameters
+      // materialized as explicit values; preserving all keys via object spread ensures
+      // no advanced or hidden attributes are dropped on round-trip.
+      const item = { ...row };
+      const fbCli = String(item.cli ?? "").trim();
+      const fbModel = String(item.model ?? "").trim();
+      const fbEffort = String(item.effort ?? "").trim();
+      if (!fbCli) throw new Error(`备选链第 ${idx + 1} 行 CLI 不能为空`);
+      if (!fbModel || /\s/.test(fbModel)) throw new Error(`备选链第 ${idx + 1} 行模型不能为空且不能包含空白字符`);
+      if (!fbEffort) throw new Error(`备选链第 ${idx + 1} 行 Effort 不能为空`);
+      item.cli = fbCli;
+      item.model = fbModel;
+      item.effort = fbEffort;
+      for (const [k, label] of [
+        ["timeout_sec", `备选链第 ${idx + 1} 行总超时`],
+        ["idle_timeout_sec", `备选链第 ${idx + 1} 行静默超时`],
+        ["heartbeat_sec", `备选链第 ${idx + 1} 行心跳间隔`],
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(item, k)) {
+          const parsed = parseOptionalPosInt(item[k], label);
+          if (parsed === null) item[k] = null;
+          else item[k] = parsed;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(item, "service_tier")) {
+        item.service_tier = String(item.service_tier ?? "").trim();
+      }
+      return item;
+    }),
+  };
+  if (!isEdit) {
+    payload.id = String(formValues.id ?? "").trim();
+  }
+  return payload;
+}
+
 async function renderBots(container) {
   const bots = await api("/api/bots");
   state.bots = bots;
-  container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => `<article class="card"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div>${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="muted small">${esc(b.mode)} · Feishu ${b.has_feishu_binding ? "已绑定" : "未绑定"}</div><div class="toolbar"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`).join("")}</div>`;
+  container.innerHTML = `<div class="toolbar"><button id="btn-add-bot" class="btn btn-primary">+ 添加 Bot</button></div><div class="grid">${bots.map((b) => {
+    const fbCount = Array.isArray(b.fallback) ? b.fallback.length : 0;
+    const tierBadge = b.service_tier ? `<span class="badge" data-tone="run">tier: ${esc(b.service_tier)}</span>` : "";
+    return `<article class="card card-stack"><div class="card-body"><div class="task-top"><h3>${esc(b.name || b.id)}</h3><span class="badge">${esc(b.id)}</span></div><p class="muted">${esc(b.description || "")}</p><div class="mono small">${esc(b.cli)} · ${esc(b.model)} · ${esc(b.effort)}</div><div class="bot-card-meta"><span class="badge">${esc(b.mode)}</span><span class="badge">备选链 ${fbCount} 条</span>${tierBadge}<span class="badge">${b.has_feishu_binding ? "Feishu 已绑定" : "Feishu 未绑定"}</span></div></div><div class="card-actions"><button class="btn btn-sm" data-edit-bot="${esc(b.id)}">编辑</button>${b.id !== "supervisor" ? `<button class="btn btn-sm btn-danger" data-delete-bot="${esc(b.id)}">删除</button>` : ""}</div></article>`;
+  }).join("")}</div>`;
   $("#btn-add-bot").onclick = () => openBotModal();
   $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
   $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }); }; });
 }
 
 function openBotModal(bot = {}) {
-  openModal(bot.id ? "编辑 Bot" : "添加 Bot", `<form id="bot-form" class="form-grid"><label>ID<input name="id" value="${esc(bot.id || "")}" ${bot.id ? "readonly" : "required"}></label><label>名称<input name="name" value="${esc(bot.name || "")}"></label><label>CLI<select name="cli"><option ${bot.cli === "agy" ? "selected" : ""}>agy</option><option ${bot.cli === "codex" ? "selected" : ""}>codex</option><option ${bot.cli === "claude" ? "selected" : ""}>claude</option></select></label><label>模型<input name="model" value="${esc(bot.model || "")}" required></label><label>努力程度<input name="effort" value="${esc(bot.effort || "medium")}"></label><label>模式<select name="mode"><option value="read_only" ${bot.mode === "read_only" ? "selected" : ""}>read_only</option><option value="workspace_write" ${bot.mode === "workspace_write" ? "selected" : ""}>workspace_write</option></select></label><label class="full">描述<textarea name="description">${esc(bot.description || "")}</textarea></label><label class="full">系统提示词<textarea name="system_prompt">${esc(bot.system_prompt || "")}</textarea></label><button class="btn btn-primary" type="submit">保存</button></form>`, (body) => {
-    body.querySelector("form").onsubmit = (e) => {
+  const isEdit = Boolean(bot && bot.id);
+  const b = bot || {};
+  const fallbackRows = (Array.isArray(b.fallback) ? b.fallback : []).map((f) => ({ ...f }));
+  const defaultMode = b.mode || (b.id === "dev" ? "workspace_write" : "read_only");
+  const renderFallbackRowsHtml = () => {
+    if (!fallbackRows.length) {
+      return `<div class="muted small fb-empty">暂无备选模型，点击右上角「+ 添加备选模型」配置回退链。</div>`;
+    }
+    return fallbackRows.map((row, idx) => {
+      const hasAdv = Boolean(row.service_tier || row.timeout_sec || row.idle_timeout_sec || row.heartbeat_sec);
+      return `<div class="fb-row" data-fb-index="${idx}">
+        <div class="fb-row-main">
+          <select class="fb-cli" data-fb-field="cli" aria-label="备选 CLI">${buildSelectOptions(BOT_CLI_OPTIONS, row.cli || "codex")}</select>
+          <input class="fb-model" data-fb-field="model" value="${esc(row.model || "")}" placeholder="模型名称" aria-label="备选模型" required>
+          <select class="fb-effort" data-fb-field="effort" aria-label="备选 Effort">${buildSelectOptions(BOT_EFFORT_OPTIONS, row.effort || "high")}</select>
+          <div class="fb-row-controls">
+            <button type="button" class="btn btn-sm" data-fb-up="${idx}" ${idx === 0 ? "disabled" : ""} title="上移">上移</button>
+            <button type="button" class="btn btn-sm" data-fb-down="${idx}" ${idx === fallbackRows.length - 1 ? "disabled" : ""} title="下移">下移</button>
+            <button type="button" class="btn btn-sm btn-danger" data-fb-del="${idx}" title="删除">删除</button>
+          </div>
+        </div>
+        <details class="fb-advanced">
+          <summary class="small muted">高级参数${hasAdv ? "（已设置）" : ""}</summary>
+          <div class="fb-adv-grid">
+            <label class="field"><span>总超时 (s)</span><input type="number" min="1" data-fb-field="timeout_sec" value="${esc(row.timeout_sec ?? "")}" placeholder="继承角色"></label>
+            <label class="field"><span>静默超时 (s)</span><input type="number" min="1" data-fb-field="idle_timeout_sec" value="${esc(row.idle_timeout_sec ?? "")}" placeholder="继承角色"></label>
+            <label class="field"><span>心跳间隔 (s)</span><input type="number" min="1" data-fb-field="heartbeat_sec" value="${esc(row.heartbeat_sec ?? "")}" placeholder="继承角色"></label>
+            <label class="field"><span>Service Tier</span><input data-fb-field="service_tier" value="${esc(row.service_tier ?? "")}" placeholder="继承角色"></label>
+          </div>
+        </details>
+      </div>`;
+    }).join("");
+  };
+
+  openModal(isEdit ? `编辑 Bot：${b.id}` : "添加 Bot", `
+    <form id="bot-form" class="bot-modal-form">
+      <div class="bot-form-section">
+        <div class="form-section-title">身份信息</div>
+        <div class="field-row">
+          <div class="field"><label>Bot ID</label><input name="id" value="${esc(b.id || "")}" ${isEdit ? "readonly" : "required"} placeholder="小写字母/数字/-/_"></div>
+          <div class="field"><label>显示名称</label><input name="name" value="${esc(b.name || "")}" placeholder="留空默认使用 ID"></div>
+        </div>
+        <div class="field"><label>描述</label><textarea name="description" rows="2">${esc(b.description || "")}</textarea></div>
+      </div>
+
+      <div class="bot-form-section">
+        <div class="form-section-title">执行配置</div>
+        <div class="field-row">
+          <div class="field"><label>CLI</label><select name="cli">${buildSelectOptions(BOT_CLI_OPTIONS, b.cli || "agy")}</select></div>
+          <div class="field"><label>Effort</label><select name="effort">${buildSelectOptions(BOT_EFFORT_OPTIONS, b.effort || "medium")}</select></div>
+        </div>
+        <div class="field"><label>主模型</label><input name="model" value="${esc(b.model || "")}" required placeholder="例如：gpt-6.2-astra"></div>
+        <div class="field-row">
+          <div class="field"><label>工作模式</label><select name="mode">${buildSelectOptions(BOT_MODE_OPTIONS, defaultMode)}</select></div>
+          <div class="field"><label>Service Tier（可选）</label><input name="service_tier" value="${esc(b.service_tier || "")}" placeholder="例如：priority / flex，留空默认"></div>
+        </div>
+      </div>
+
+      <div class="bot-form-section">
+        <div class="form-section-title">超时设置</div>
+        <div class="bot-timeout-grid">
+          <div class="field"><label>总超时 (s)</label><input name="timeout_sec" type="number" min="1" value="${esc(b.timeout_sec ?? "")}" placeholder="默认 1200"></div>
+          <div class="field"><label>静默超时 (s)</label><input name="idle_timeout_sec" type="number" min="1" value="${esc(b.idle_timeout_sec ?? "")}" placeholder="默认 180"></div>
+          <div class="field"><label>心跳间隔 (s)</label><input name="heartbeat_sec" type="number" min="1" value="${esc(b.heartbeat_sec ?? "")}" placeholder="默认 180"></div>
+        </div>
+      </div>
+
+      <div class="bot-form-section">
+        <div class="fb-section-head">
+          <div class="form-section-title" style="margin:0">备选模型链（Fallback）</div>
+          <button type="button" id="btn-add-fallback" class="btn btn-sm">+ 添加备选模型</button>
+        </div>
+        <div id="bot-fallback-list" class="fb-list">${renderFallbackRowsHtml()}</div>
+      </div>
+
+      <div class="bot-form-section">
+        <div class="form-section-title">系统提示词</div>
+        <div class="field"><textarea name="system_prompt" rows="3" placeholder="可选，追加到该角色的系统提示词">${esc(b.system_prompt || "")}</textarea></div>
+      </div>
+
+      <div class="toolbar-group" style="justify-content:flex-end">
+        <button type="button" class="btn" id="bot-cancel">取消</button>
+        <button class="btn btn-primary" type="submit">保存并热生效</button>
+      </div>
+    </form>
+  `, (body) => {
+    const form = body.querySelector("#bot-form");
+    const fbListEl = body.querySelector("#bot-fallback-list");
+    const addFbBtn = body.querySelector("#btn-add-fallback");
+    const cancelBtn = body.querySelector("#bot-cancel");
+    if (cancelBtn) cancelBtn.onclick = closeModal;
+
+    const syncFallbackInputsToState = () => {
+      if (!fbListEl || typeof fbListEl.querySelectorAll !== "function") return;
+      fbListEl.querySelectorAll(".fb-row").forEach((rowEl) => {
+        const idx = Number(rowEl.dataset?.fbIndex);
+        if (!Number.isInteger(idx) || !fallbackRows[idx]) return;
+        rowEl.querySelectorAll("[data-fb-field]").forEach((ctrl) => {
+          const key = ctrl.dataset.fbField;
+          const val = ctrl.value;
+          if (key === "timeout_sec" || key === "idle_timeout_sec" || key === "heartbeat_sec") {
+            if (String(val ?? "").trim() === "") {
+              if (Object.prototype.hasOwnProperty.call(fallbackRows[idx], key)) fallbackRows[idx][key] = "";
+            } else {
+              fallbackRows[idx][key] = val;
+            }
+          } else if (key === "service_tier") {
+            if (String(val ?? "").trim() === "") {
+              if (Object.prototype.hasOwnProperty.call(fallbackRows[idx], key)) fallbackRows[idx][key] = "";
+            } else {
+              fallbackRows[idx][key] = val;
+            }
+          } else {
+            fallbackRows[idx][key] = val;
+          }
+        });
+      });
+    };
+
+    const bindFallbackHandlers = () => {
+      if (!fbListEl || typeof fbListEl.querySelectorAll !== "function") return;
+      fbListEl.querySelectorAll("[data-fb-up]").forEach((btn) => {
+        btn.onclick = () => {
+          syncFallbackInputsToState();
+          const idx = Number(btn.dataset.fbUp);
+          if (idx > 0 && idx < fallbackRows.length) {
+            [fallbackRows[idx - 1], fallbackRows[idx]] = [fallbackRows[idx], fallbackRows[idx - 1]];
+            redrawFallbacks();
+          }
+        };
+      });
+      fbListEl.querySelectorAll("[data-fb-down]").forEach((btn) => {
+        btn.onclick = () => {
+          syncFallbackInputsToState();
+          const idx = Number(btn.dataset.fbDown);
+          if (idx >= 0 && idx + 1 < fallbackRows.length) {
+            [fallbackRows[idx], fallbackRows[idx + 1]] = [fallbackRows[idx + 1], fallbackRows[idx]];
+            redrawFallbacks();
+          }
+        };
+      });
+      fbListEl.querySelectorAll("[data-fb-del]").forEach((btn) => {
+        btn.onclick = () => {
+          syncFallbackInputsToState();
+          const idx = Number(btn.dataset.fbDel);
+          if (idx >= 0 && idx < fallbackRows.length) {
+            fallbackRows.splice(idx, 1);
+            redrawFallbacks();
+          }
+        };
+      });
+    };
+
+    const redrawFallbacks = () => {
+      if (!fbListEl) return;
+      fbListEl.innerHTML = renderFallbackRowsHtml();
+      bindFallbackHandlers();
+    };
+
+    bindFallbackHandlers();
+    if (addFbBtn) {
+      addFbBtn.onclick = () => {
+        syncFallbackInputsToState();
+        fallbackRows.push({ cli: form.cli?.value || "codex", model: "", effort: "high" });
+        redrawFallbacks();
+      };
+    }
+
+    form.onsubmit = (e) => {
       e.preventDefault();
-      const submit = e.target.querySelector("[type=submit]");
-      const data = Object.fromEntries(new FormData(e.target));
+      const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
         try {
-          await api(bot.id ? `/api/bots/${encodeURIComponent(bot.id)}` : "/api/bots", { method: bot.id ? "PUT" : "POST", body: JSON.stringify(data) });
+          syncFallbackInputsToState();
+          const payload = buildBotPayload(
+            {
+              id: form.id?.value,
+              name: form.name?.value,
+              description: form.description?.value,
+              cli: form.cli?.value,
+              model: form.model?.value,
+              effort: form.effort?.value,
+              mode: form.mode?.value,
+              service_tier: form.service_tier?.value,
+              timeout_sec: form.timeout_sec?.value,
+              idle_timeout_sec: form.idle_timeout_sec?.value,
+              heartbeat_sec: form.heartbeat_sec?.value,
+              system_prompt: form.system_prompt?.value,
+            },
+            fallbackRows,
+            isEdit,
+          );
+          await api(isEdit ? `/api/bots/${encodeURIComponent(b.id)}` : "/api/bots", {
+            method: isEdit ? "PUT" : "POST",
+            body: JSON.stringify(payload),
+          });
           closeModal();
-          toast("Bot 已保存");
+          toast("Bot 已保存并热生效");
           render();
-        } catch (err) { toast("保存失败：" + err.message, "error"); }
+        } catch (err) {
+          toast("保存失败：" + err.message, "error");
+        }
       });
     };
   });
@@ -2433,6 +2701,48 @@ async function renderProjects(container) {
   });
 }
 
+function formatArgvLines(cmds) {
+  if (!Array.isArray(cmds) || !cmds.length) return "";
+  return cmds
+    .filter((argv) => Array.isArray(argv) && argv.length > 0)
+    .map((argv) => {
+      const tokens = argv.map((x) => String(x));
+      const simple =
+        tokens.every((tok) => tok.length > 0 && !/[\s'"\\]/.test(tok)) &&
+        !tokens[0].startsWith("[");
+      return simple ? tokens.join(" ") : JSON.stringify(tokens);
+    })
+    .join("\n");
+}
+
+function parseArgvLines(text, fieldLabel = "命令") {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const result = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error(`${fieldLabel}第 ${lineNo} 行 JSON 数组语法无效`);
+      }
+      if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((x) => typeof x === "string")) {
+        throw new Error(`${fieldLabel}第 ${lineNo} 行必须是非空字符串数组（例如 ["pytest", "-k", "not slow"]）`);
+      }
+      result.push(parsed);
+    } else {
+      if (/['"\\]/.test(trimmed)) {
+        throw new Error(`${fieldLabel}第 ${lineNo} 行含引号或反斜杠，请改用 JSON 数组写法（例如 ["pytest", "-k", "not slow"]）`);
+      }
+      result.push(trimmed.split(/\s+/).filter(Boolean));
+    }
+  }
+  return result;
+}
+
 function hasReleaseDesignBlockers(findings) {
   return Array.isArray(findings) && findings.some((f) => f && f.severity === "blocker");
 }
@@ -2625,15 +2935,19 @@ function openProjectModal(proj) {
       </div>
       <div class="field"><label>技术栈</label><input name="stack" value="${esc(p.stack || "")}"></div>
       <div class="field"><label>项目说明</label><input name="description" value="${esc(p.description || "")}"></div>
-      <div class="field"><label>测试命令（每行一条，空格分隔参数）</label><textarea name="test_commands" rows="3">${esc((p.test_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
-      <div class="field"><label>初始化命令（setup_commands，每行一条，空格分隔参数）</label><textarea name="setup_commands" rows="3">${esc((p.setup_commands || []).map((c) => c.join(" ")).join("\n"))}</textarea></div>
+      <div class="field"><label>测试命令（每行一条：简单命令用空格分隔，含空格/引号/空串参数请写单行 JSON 数组如 <code>["pytest","-k","not slow"]</code>）</label><textarea name="test_commands" rows="3" class="mono">${esc(formatArgvLines(p.test_commands || []))}</textarea></div>
+      <div class="field"><label>初始化命令（setup_commands，每行一条：空格分隔或单行 JSON 数组）</label><textarea name="setup_commands" rows="3" class="mono">${esc(formatArgvLines(p.setup_commands || []))}</textarea></div>
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
       <div class="field">
         <div class="rd-field-head">
           <label>发布方案配置（release JSON，优先于下方旧 deploy；留空则沿用旧 deploy 或保留既有 recipes）</label>
-          ${isEdit ? `<button type="button" id="btn-toggle-release-designer" class="btn btn-sm">用自然语言生成</button>` : `<span class="small muted">保存项目后可用自然语言起草</span>`}
+          <div class="toolbar-group">
+            ${isEdit && p.has_explicit_release ? `<button type="button" id="btn-clear-release" class="btn btn-sm btn-danger">切换回旧版部署配置</button>` : ""}
+            ${isEdit ? `<button type="button" id="btn-toggle-release-designer" class="btn btn-sm">用自然语言生成</button>` : `<span class="small muted">保存项目后可用自然语言起草</span>`}
+          </div>
         </div>
+        <div id="clear-release-hint" class="small error-text hidden">已标记切换回旧版部署配置，保存后将移除 release.recipes 并按下方 deploy 配置生效。</div>
         <textarea name="release" rows="6" placeholder='{"default":"merge_only","recipes":{"merge_only":{"type":"none","description":"只合并代码"}}}' class="mono">${esc(p.has_explicit_release && p.release ? JSON.stringify(p.release, null, 2) : "")}</textarea>
         ${isEdit ? `
         <div id="release-designer-panel" class="rd-panel hidden">
@@ -2688,6 +3002,7 @@ function openProjectModal(proj) {
       questions: [],
       base_hash: "",
     };
+    let clearRelease = false;
 
     const designerToggle = root.querySelector("#btn-toggle-release-designer");
     const designerPanel = root.querySelector("#release-designer-panel");
@@ -2697,6 +3012,38 @@ function openProjectModal(proj) {
     const discardBtn = root.querySelector("#btn-release-draft-discard");
     const resultEl = root.querySelector("#release-design-result");
     const saveGuardEl = root.querySelector("#release-design-save-guard");
+    const clearReleaseBtn = root.querySelector("#btn-clear-release");
+    const clearReleaseHint = root.querySelector("#clear-release-hint");
+
+    const setClearReleaseState = (next) => {
+      clearRelease = Boolean(next);
+      if (clearReleaseHint && clearReleaseHint.classList) {
+        clearReleaseHint.classList.toggle("hidden", !clearRelease);
+      }
+    };
+
+    if (form.release) {
+      form.release.oninput = () => {
+        if ((form.release.value || "").trim()) setClearReleaseState(false);
+      };
+    }
+
+    if (clearReleaseBtn) {
+      clearReleaseBtn.onclick = async () => {
+        const confirmed = await confirmDialog("确定切换回旧版部署配置（deploy）？保存后将移除当前的 release.recipes 配置。", { danger: true });
+        if (!confirmed) return;
+        if (form.release) form.release.value = "";
+        setClearReleaseState(true);
+        draftState.hasResult = false;
+        draftState.draft = null;
+        draftState.diff = null;
+        draftState.findings = [];
+        draftState.questions = [];
+        draftState.base_hash = "";
+        syncReleaseDesignerUi();
+        toast("已清空发布方案，请核对下方 deploy JSON 后点击保存");
+      };
+    }
 
     const syncReleaseDesignerUi = () => {
       if (!designerPanel) return;
@@ -2763,6 +3110,7 @@ function openProjectModal(proj) {
           hasExplicitRelease: Boolean(p.has_explicit_release),
           confirmFn: confirmDialog,
           onApplied: () => {
+            setClearReleaseState(false);
             toast("已将草案填入发布方案文本框，请核对后点击「保存并热生效」");
           },
         });
@@ -2797,8 +3145,8 @@ function openProjectModal(proj) {
         if (res.aliases) form.aliases.value = res.aliases.join(", ");
         if (res.stack) form.stack.value = res.stack;
         if (res.description) form.description.value = res.description;
-        if (res.test_commands) form.test_commands.value = res.test_commands.map((c) => c.join(" ")).join("\n");
-        if (res.setup_commands) form.setup_commands.value = res.setup_commands.map((c) => c.join(" ")).join("\n");
+        if (res.test_commands) form.test_commands.value = formatArgvLines(res.test_commands);
+        if (res.setup_commands) form.setup_commands.value = formatArgvLines(res.setup_commands);
         if (res.shared_links) form.shared_links.value = JSON.stringify(res.shared_links, null, 2);
         if (res.sensitive_paths) form.sensitive_paths.value = res.sensitive_paths.join("\n");
         toast("探测完成，请核对后保存");
@@ -2815,8 +3163,8 @@ function openProjectModal(proj) {
       const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
         try {
-          const testCommands = form.test_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
-          const setupCommands = form.setup_commands.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+/));
+          const testCommands = parseArgvLines(form.test_commands.value, "测试命令");
+          const setupCommands = parseArgvLines(form.setup_commands.value, "初始化命令");
           const sharedLinks = JSON.parse(form.shared_links.value || '[]');
           const sensitivePaths = form.sensitive_paths.value.split("\n").map((l) => l.trim()).filter(Boolean);
           const rawReleaseText = (form.release?.value || "").trim();
@@ -2831,7 +3179,13 @@ function openProjectModal(proj) {
               return;
             }
           }
-          const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
+          let releaseDeployPart;
+          if (parsedRelease) {
+            releaseDeployPart = { release: parsedRelease };
+          } else {
+            const deploy = JSON.parse(form.deploy.value || '{"type":"none"}');
+            releaseDeployPart = clearRelease ? { clear_release: true, deploy } : { deploy };
+          }
           const giEnabled = Boolean(form.gi_enabled?.checked);
           const giLabels = (form.gi_labels?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
           const giTitlePrefix = (form.gi_title_prefix?.value || "").trim();
@@ -2855,7 +3209,7 @@ function openProjectModal(proj) {
             setup_commands: setupCommands,
             shared_links: sharedLinks,
             sensitive_paths: sensitivePaths,
-            ...(parsedRelease ? { release: parsedRelease } : { deploy }),
+            ...releaseDeployPart,
             github_issues: {
               enabled: giEnabled,
               labels: giLabels,
@@ -3024,7 +3378,7 @@ async function renderSchedules(container) {
               <h3>${esc(s.name)}</h3>
               <span class="badge ${s.enabled ? "badge-ok" : "badge-warn"}">${s.enabled ? "已启用" : "已暂停"}</span>
             </div>
-            <div class="small"><strong>Cron：</strong><code>${esc(s.cron_expr)}</code> · <strong>模式：</strong>${esc(s.mode)} · <strong>项目：</strong>${esc(s.project_id || "通用")}</div>
+            <div class="small"><strong>Cron：</strong><code>${esc(s.cron_expr)}</code> · <strong>模式：</strong>${esc(s.mode)} · <strong>项目：</strong>${esc(s.project_id || "通用")}${s.preset ? ` · <strong>档位：</strong><code>#${esc(s.preset)}</code>` : ""}</div>
             <p class="muted small" style="margin:8px 0">${esc(s.prompt)}</p>
             <div class="small muted">上次运行：${esc(fmtTime(s.last_run_at))} · ${esc(s.last_status || "未运行")}</div>
           </div>
@@ -3112,6 +3466,18 @@ function openScheduleModal(sched) {
     `<option value="">不限定项目</option>`,
     ...state.projects.map((p) => `<option value="${esc(p.id)}" ${s.project_id === p.id ? "selected" : ""}>${esc(p.label)}</option>`),
   ].join("");
+  const curPreset = String(s.preset || "").trim();
+  const knownPresets = [
+    ["", "默认"],
+    ["fast", "#fast（轻量）"],
+    ["heavy", "#heavy（深度）"],
+  ];
+  const presetOpts = [
+    ...knownPresets.map(([val, label]) => `<option value="${esc(val)}" ${curPreset === val ? "selected" : ""}>${esc(label)}</option>`),
+    ...(curPreset && !knownPresets.some(([val]) => val === curPreset)
+      ? [`<option value="${esc(curPreset)}" selected>#${esc(curPreset)}</option>`]
+      : []),
+  ].join("");
   openModal(isEdit ? "编辑定时任务" : "新建定时任务", `
     <form id="sched-form">
       <div class="field"><label>任务名称</label><input name="name" value="${esc(s.name)}" placeholder="例如：每日仓库健康巡检" required></div>
@@ -3119,6 +3485,7 @@ function openScheduleModal(sched) {
         <div class="field"><label>目标项目</label><select name="project_id">${projOpts}</select></div>
         <div class="field"><label>执行模式</label><select name="mode"><option value="inspect" ${s.mode === "inspect" ? "selected" : ""}>inspect（只读巡检推飞书）</option><option value="task" ${s.mode === "task" ? "selected" : ""}>${esc(taskModeLabel)}</option></select></div>
       </div>
+      <div class="field"><label>思考档位（preset）</label><select name="preset">${presetOpts}</select></div>
       <div class="field">
         <label>Cron 表达式（分 时 日 月 周，${esc(tzLabel)}）</label>
         <input name="cron_expr" value="${esc(s.cron_expr)}" required>
@@ -3145,22 +3512,24 @@ function openScheduleModal(sched) {
       const submit = form.querySelector("[type=submit]");
       return withBusy(submit, async () => {
         try {
-        const payload = {
-          name: form.name.value.trim(),
-          project_id: form.project_id.value || null,
-          cron_expr: form.cron_expr.value.trim(),
-          mode: form.mode.value,
-          prompt: form.prompt.value.trim(),
-          enabled: s.enabled ?? true,
-        };
-        if (isEdit) {
-          await api(`/api/schedules/${encodeURIComponent(s.id)}`, { method: "PUT", body: JSON.stringify(payload) });
-        } else {
-          await api("/api/schedules", { method: "POST", body: JSON.stringify(payload) });
-        }
-        closeModal();
-        toast("定时任务已保存");
-        render();
+          const presetVal = String(form.preset?.value ?? "").trim();
+          const payload = {
+            name: form.name.value.trim(),
+            project_id: form.project_id.value || null,
+            cron_expr: form.cron_expr.value.trim(),
+            mode: form.mode.value,
+            prompt: form.prompt.value.trim(),
+            preset: presetVal || null,
+            enabled: s.enabled ?? true,
+          };
+          if (isEdit) {
+            await api(`/api/schedules/${encodeURIComponent(s.id)}`, { method: "PUT", body: JSON.stringify(payload) });
+          } else {
+            await api("/api/schedules", { method: "POST", body: JSON.stringify(payload) });
+          }
+          closeModal();
+          toast("定时任务已保存");
+          render();
         } catch (err) {
           toast("保存失败：" + err.message, "error");
         }
@@ -3341,24 +3710,32 @@ async function renderModels(container) {
       </table>
     </div>
 
-    <h3 style="margin:6px 0 10px">4 角色模型链热配置</h3>
+    <h3 style="margin:6px 0 10px">角色模型链摘要（只读）</h3>
     <div class="grid">
-      ${Object.entries(roles).map(([rname, r]) => `
-        <form class="card role-form" data-role="${esc(rname)}">
-          <h3>${esc(rname)}</h3>
-          <div class="field-row">
-            <div class="field"><label>CLI</label><select name="cli"><option value="agy" ${r.cli === "agy" ? "selected" : ""}>agy</option><option value="codex" ${r.cli === "codex" ? "selected" : ""}>codex</option><option value="claude" ${r.cli === "claude" ? "selected" : ""}>claude</option></select></div>
-            <div class="field"><label>Effort</label><select name="effort">${["low", "medium", "high", "xhigh"].map((e) => `<option value="${e}" ${r.effort === e ? "selected" : ""}>${e}</option>`).join("")}</select></div>
+      ${Object.entries(roles).map(([rname, r]) => {
+        const fbList = Array.isArray(r.fallback) ? r.fallback : [];
+        const fbHtml = fbList.length
+          ? `<div class="role-summary-fb">${fbList.map((f) => `<span class="badge mono">${esc(f.cli)}/${esc(f.model)} (${esc(f.effort)})</span>`).join(" ")}</div>`
+          : `<div class="muted small">无备选模型链</div>`;
+        return `
+        <article class="card card-stack role-summary-card" data-role-summary="${esc(rname)}">
+          <div class="card-body">
+            <div class="task-top">
+              <h3>${esc(r.name || rname)}</h3>
+              <span class="badge">${esc(rname)}</span>
+            </div>
+            <div class="role-summary-primary mono small">
+              <span>${esc(r.cli)}</span> · <code>${esc(r.model)}</code> · <span class="badge">${esc(r.effort)}</span>${r.service_tier ? ` <span class="badge" data-tone="run">${esc(r.service_tier)}</span>` : ""}
+            </div>
+            <div class="muted small mono role-summary-timeouts">超时 ${Number(r.timeout_sec || 0)}s · 静默 ${Number(r.idle_timeout_sec || 0)}s · 心跳 ${Number(r.heartbeat_sec || 0)}s</div>
+            ${fbHtml}
           </div>
-          <div class="field"><label>主模型</label><input name="model" value="${esc(r.model)}" required></div>
-          <div class="field-row">
-            <div class="field"><label>总超时 (s)</label><input name="timeout_sec" type="number" value="${esc(r.timeout_sec)}"></div>
-            <div class="field"><label>静默超时 (s)</label><input name="idle_timeout_sec" type="number" value="${esc(r.idle_timeout_sec)}"></div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-sm" data-goto-bot="${esc(rname)}">前往 Bot 中心编辑</button>
           </div>
-          <div class="field"><label>备选链（每行：cli/model/effort）</label><textarea name="fallback" rows="3">${esc((r.fallback || []).map((f) => `${f.cli}/${f.model}/${f.effort}`).join("\n"))}</textarea></div>
-          <button type="submit" class="btn btn-primary btn-sm">保存并热生效</button>
-        </form>
-      `).join("")}
+        </article>
+        `;
+      }).join("")}
     </div>
   `;
 
@@ -3399,35 +3776,16 @@ async function renderModels(container) {
     });
   };
 
-  $$(".role-form").forEach((form) => {
-    form.onsubmit = (e) => {
-      e.preventDefault();
-      const submit = form.querySelector("[type=submit]");
-      return withBusy(submit, async () => {
-      const role = form.dataset.role;
-      try {
-        const fallback = form.fallback.value.split("\n").map((l) => l.trim()).filter(Boolean).map((line) => {
-          const [cli, model, effort = "high"] = line.split("/");
-          return { cli: cli.trim(), model: model.trim(), effort: effort.trim() };
-        });
-        await api(`/api/roles/${encodeURIComponent(role)}`, {
-          method: "PUT",
-          body: JSON.stringify({
-            cli: form.cli.value,
-            model: form.model.value.trim(),
-            effort: form.effort.value,
-            timeout_sec: Number(form.timeout_sec.value),
-            idle_timeout_sec: Number(form.idle_timeout_sec.value),
-            heartbeat_sec: roles[role].heartbeat_sec || 180,
-            fallback,
-          }),
-        });
-        toast(`角色 ${role} 配置已热更新`);
-        render();
-      } catch (err) {
-        toast("保存失败：" + err.message);
-      }
-      });
+  $$("[data-goto-bot]").forEach((btn) => {
+    btn.onclick = async () => {
+      const targetId = btn.dataset.gotoBot;
+      if (state.tab !== "bots") stopBoardPoll();
+      state.tab = "bots";
+      localStorage.setItem("devflow-tab", "bots");
+      setHash("bots");
+      await render();
+      const targetBot = (state.bots || []).find((b) => b.id === targetId);
+      if (targetBot) openBotModal(targetBot);
     };
   });
 }

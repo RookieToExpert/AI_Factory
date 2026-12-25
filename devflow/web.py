@@ -21,6 +21,7 @@ import uuid
 from .feishu import IncomingMessage
 from .github_issues import IssueResyncConflictError, IssueResyncRejectedError, IssueSyncRunner
 from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
+from .prompts import compose_task_request_text
 from .workflows import save_workflow, delete_workflow
 from .safe_files import (
     InvalidFileTargetError,
@@ -36,6 +37,7 @@ from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+_SCHEDULE_PRESET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _STATIC_TEXT = {
     "index.html": "text/html; charset=utf-8",
     "styles.css": "text/css; charset=utf-8",
@@ -375,8 +377,70 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     d["can_resync_issue"] = bool(can_resync_issue)
     return d
 
+def _fallback_dict(x):
+    return {
+        "cli": x.cli,
+        "model": x.model,
+        "effort": x.effort,
+        "timeout_sec": x.timeout_sec,
+        "idle_timeout_sec": x.idle_timeout_sec,
+        "heartbeat_sec": x.heartbeat_sec,
+        "service_tier": x.service_tier,
+        "name": x.name,
+        "description": x.description,
+        "system_prompt": x.system_prompt,
+        "mode": x.mode,
+    }
+
+
 def _bot_dict(bot_id, v, has_binding=False):
-    return {"id": bot_id, "role": bot_id, "name": v.display_name, "description": v.description, "system_prompt": v.system_prompt, "mode": v.mode, "cli": v.cli, "model": v.model, "effort": v.effort, "timeout_sec": v.timeout_sec, "idle_timeout_sec": v.idle_timeout_sec, "heartbeat_sec": v.heartbeat_sec, "fallback": [{"cli": x.cli, "model": x.model, "effort": x.effort} for x in v.fallback], "has_feishu_binding": bool(has_binding)}
+    return {
+        "id": bot_id,
+        "role": bot_id,
+        "name": v.display_name,
+        "description": v.description,
+        "system_prompt": v.system_prompt,
+        "mode": v.mode,
+        "cli": v.cli,
+        "model": v.model,
+        "effort": v.effort,
+        "timeout_sec": v.timeout_sec,
+        "idle_timeout_sec": v.idle_timeout_sec,
+        "heartbeat_sec": v.heartbeat_sec,
+        "service_tier": v.service_tier,
+        "fallback": [_fallback_dict(x) for x in v.fallback],
+        "has_feishu_binding": bool(has_binding),
+    }
+
+
+def _validate_schedule_fields(cfg, body: dict, existing: dict | None = None) -> tuple[str | None, str | None]:
+    if "project_id" in body:
+        raw_pid = body.get("project_id")
+        if raw_pid is None or (isinstance(raw_pid, str) and not raw_pid.strip()):
+            project_id = None
+        elif not isinstance(raw_pid, str):
+            raise ValueError("invalid project_id")
+        else:
+            project_id = raw_pid.strip()
+            if project_id not in cfg.projects:
+                raise ValueError(f"unknown project_id: {project_id}")
+    else:
+        project_id = existing.get("project_id") if isinstance(existing, dict) else None
+
+    if "preset" in body:
+        raw_preset = body.get("preset")
+        if raw_preset is None or (isinstance(raw_preset, str) and not raw_preset.strip()):
+            preset = None
+        elif not isinstance(raw_preset, str):
+            raise ValueError("invalid preset")
+        else:
+            preset = raw_preset.strip()
+            if not _SCHEDULE_PRESET_RE.fullmatch(preset):
+                raise ValueError("invalid preset")
+    else:
+        preset = existing.get("preset") if isinstance(existing, dict) else None
+
+    return project_id, preset
 
 def _workflow_dict(w):
     return {"id": w.id, "name": w.name, "description": w.description, "builtin": w.builtin, "steps": [{"id": s.id, "kind": s.kind, "bot_id": s.bot_id, "description": s.description, "max_loops": s.max_loops, "on_reject": s.on_reject} for s in w.steps]}
@@ -1211,7 +1275,28 @@ def make_handler(orch, scheduler, issue_syncer=None):
                     "require_plan_approval": bool(orch.cfg.pipeline.require_plan_approval),
                 })
             if path == "/api/schedules/runs": return self._send(200, orch.store.list_schedule_runs(qs.get("schedule_id",[None])[0]))
-            if path == "/api/roles": return self._send(200,{r:{"role":r,"cli":v.cli,"model":v.model,"effort":v.effort,"timeout_sec":v.timeout_sec,"idle_timeout_sec":v.idle_timeout_sec,"heartbeat_sec":v.heartbeat_sec,"fallback":[{"cli":x.cli,"model":x.model,"effort":x.effort} for x in v.fallback]} for r,v in orch.cfg.roles.items()})
+            if path == "/api/roles":
+                return self._send(
+                    200,
+                    {
+                        r: {
+                            "role": r,
+                            "cli": v.cli,
+                            "model": v.model,
+                            "effort": v.effort,
+                            "timeout_sec": v.timeout_sec,
+                            "idle_timeout_sec": v.idle_timeout_sec,
+                            "heartbeat_sec": v.heartbeat_sec,
+                            "service_tier": v.service_tier,
+                            "name": v.display_name,
+                            "description": v.description,
+                            "mode": v.mode,
+                            "system_prompt": v.system_prompt,
+                            "fallback": [_fallback_dict(x) for x in v.fallback],
+                        }
+                        for r, v in orch.cfg.roles.items()
+                    },
+                )
             if path == "/api/bots": return self._send(200, [_bot_dict(r, v, r in orch.cfg.feishu.bots) for r, v in orch.cfg.roles.items()])
             if path == "/api/workflows": return self._send(200, [_workflow_dict(w) for w in orch.cfg.workflows.values()])
             if path == "/api/metrics/models": return self._send(200,_model_metrics(orch, cfg))
@@ -1247,17 +1332,13 @@ def make_handler(orch, scheduler, issue_syncer=None):
                     return self._send(400, {"error": "unknown project_id"})
                 preset = str(body.get("preset", "")).strip()
                 release_text = str(body.get("release_text", "") or "").strip()
-                if project_id and not orch.cfg.match_project_hint(request_text):
-                    request_text = f"{project_id}: {request_text}"
-                if preset:
-                    request_text = f"#{preset} {request_text}"
-                if release_text:
-                    if "\n" in release_text:
-                        request_text = f"{request_text}\n\n## 发布\n{release_text}"
-                    elif re.match(r"^(?:发布(?:方式|方案|说明)?|Release)\s*[:：]", release_text, re.IGNORECASE):
-                        request_text = f"{request_text}\n{release_text}"
-                    else:
-                        request_text = f"{request_text}\n发布：{release_text}"
+                request_text = compose_task_request_text(
+                    orch.cfg,
+                    request_text,
+                    project_id=project_id,
+                    preset=preset,
+                    release_text=release_text,
+                )
                 root=f"web-{uuid.uuid4().hex[:12]}"
                 message_id = root
                 if orch.notifier.enabled:
@@ -1406,8 +1487,25 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 except KeyError:
                     return self._send(404, {"error": "schedule not found"})
             if path == "/api/schedules":
-                try: validate_cron(body["cron_expr"]); sid=str(body.get("id") or uuid.uuid4().hex[:12]); return self._send(200,orch.store.upsert_schedule(schedule_id=sid,name=str(body.get("name",sid)),project_id=body.get("project_id"),cron_expr=body["cron_expr"],mode=body.get("mode","inspect"),prompt=str(body.get("prompt","")),preset=body.get("preset"),enabled=bool(body.get("enabled",True))))
-                except Exception as e:return self._send(400,{"error":str(e)})
+                try:
+                    validate_cron(body["cron_expr"])
+                    project_id, preset = _validate_schedule_fields(orch.cfg, body, existing=None)
+                    sid = str(body.get("id") or uuid.uuid4().hex[:12])
+                    return self._send(
+                        200,
+                        orch.store.upsert_schedule(
+                            schedule_id=sid,
+                            name=str(body.get("name", sid)),
+                            project_id=project_id,
+                            cron_expr=body["cron_expr"],
+                            mode=body.get("mode", "inspect"),
+                            prompt=str(body.get("prompt", "")),
+                            preset=preset,
+                            enabled=bool(body.get("enabled", True)),
+                        ),
+                    )
+                except Exception as e:
+                    return self._send(400, {"error": str(e)})
             if path == "/api/system/cleanup-worktrees":
                 return self._send(200, {"cleaned_task_ids": _cleanup_terminal_worktrees(orch)})
             return self._send(404,{"error":"not found"})
@@ -1448,8 +1546,26 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
                     return self._send(400, {"error": "invalid schedule id"})
-                try: validate_cron(body["cron_expr"]); body["id"]=m.group(1); return self._send(200,orch.store.upsert_schedule(schedule_id=m.group(1),name=body.get("name",m.group(1)),project_id=body.get("project_id"),cron_expr=body["cron_expr"],mode=body.get("mode","inspect"),prompt=body.get("prompt",""),preset=body.get("preset"),enabled=bool(body.get("enabled",True))))
-                except Exception as e:return self._send(400,{"error":str(e)})
+                try:
+                    validate_cron(body["cron_expr"])
+                    existing = orch.store.get_schedule(m.group(1))
+                    project_id, preset = _validate_schedule_fields(orch.cfg, body, existing=existing)
+                    body["id"] = m.group(1)
+                    return self._send(
+                        200,
+                        orch.store.upsert_schedule(
+                            schedule_id=m.group(1),
+                            name=body.get("name", (existing or {}).get("name", m.group(1))),
+                            project_id=project_id,
+                            cron_expr=body["cron_expr"],
+                            mode=body.get("mode", (existing or {}).get("mode", "inspect")),
+                            prompt=body.get("prompt", (existing or {}).get("prompt", "")),
+                            preset=preset,
+                            enabled=bool(body.get("enabled", (existing or {}).get("enabled", True))),
+                        ),
+                    )
+                except Exception as e:
+                    return self._send(400, {"error": str(e)})
             return self._send(404,{"error":"not found"})
         def do_DELETE(self):
             cfg = orch.cfg

@@ -4,15 +4,14 @@ from __future__ import annotations
 from datetime import datetime
 import logging
 import os
+from pathlib import Path
 import re
 import threading
-import time
 import uuid
-from pathlib import Path
 
 from .feishu import IncomingMessage
 from .git_ops import ensure_clean_mirror
-from .prompts import build_plan_prompt
+from .prompts import compose_task_request_text
 from .store import _utc_now
 
 log = logging.getLogger("devflow.scheduler")
@@ -67,21 +66,31 @@ def detect_host_timezone() -> dict[str, str]:
 
 
 def _values(token: str, lo: int, hi: int) -> set[int]:
-    if token == "*": return set(range(lo, hi + 1))
-    if token.startswith("*/"): return set(range(lo, hi + 1, int(token[2:])))
+    if token == "*":
+        return set(range(lo, hi + 1))
+    if token.startswith("*/"):
+        return set(range(lo, hi + 1, int(token[2:])))
     if "/" in token:
-        base, step = token.split("/"); a, b = (int(x) for x in base.split("-")); return set(range(a, b + 1, int(step)))
-    if "," in token: return {int(x) for x in token.split(",")}
+        base, step = token.split("/")
+        a, b = (int(x) for x in base.split("-"))
+        return set(range(a, b + 1, int(step)))
+    if "," in token:
+        return {int(x) for x in token.split(",")}
     if "-" in token:
-        a, b = (int(x) for x in token.split("-")); return set(range(a, b + 1))
+        a, b = (int(x) for x in token.split("-"))
+        return set(range(a, b + 1))
     return {int(token)}
 
 
 def validate_cron(expr: str) -> None:
+    if not isinstance(expr, str):
+        raise ValueError("cron expression must be a string")
     fields = expr.split()
-    if len(fields) != 5: raise ValueError("cron requires five fields")
+    if len(fields) != 5:
+        raise ValueError("cron requires five fields")
     for token, (lo, hi) in zip(fields, _RANGES):
-        if not _PART.fullmatch(token): raise ValueError("invalid cron syntax")
+        if not _PART.fullmatch(token):
+            raise ValueError("invalid cron syntax")
         base = token.split("/", 1)[0]
         for segment in base.split(","):
             if "-" in segment:
@@ -89,7 +98,8 @@ def validate_cron(expr: str) -> None:
                 if start > end:
                     raise ValueError("cron range must be ascending")
         vals = _values(token, lo, hi)
-        if any(v < lo or v > hi for v in vals): raise ValueError("cron value out of range")
+        if any(v < lo or v > hi for v in vals):
+            raise ValueError("cron value out of range")
 
 
 def cron_matches(expr: str, dt: datetime) -> bool:
@@ -102,25 +112,56 @@ class ScheduleRunner:
     def __init__(self, orch):
         self.orch = orch
         self.last_fired_minute: dict[str, str] = {}
+        self._last_invalid_cron_minute: dict[str, str] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self):
-        if self._thread and self._thread.is_alive(): return self
-        self._thread = threading.Thread(target=self._loop, name="devflow-scheduler", daemon=True); self._thread.start(); return self
+        if self._thread and self._thread.is_alive():
+            return self
+        self._thread = threading.Thread(target=self._loop, name="devflow-scheduler", daemon=True)
+        self._thread.start()
+        return self
 
     def stop(self):
         self._stop.set()
 
     def _loop(self):
         while not self._stop.wait(30):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:
+                log.exception("Scheduler loop tick failed unexpectedly")
 
     def tick(self, now: datetime | None = None) -> list[str]:
-        now = now or datetime.now(); minute = now.strftime("%Y-%m-%d %H:%M"); fired = []
-        for row in self.orch.store.list_schedules():
-            if row.get("enabled") and cron_matches(row["cron_expr"], now) and self.last_fired_minute.get(row["id"]) != minute:
-                self.last_fired_minute[row["id"]] = minute; fired.append(row["id"]); self.run_now(row["id"])
+        now = now or datetime.now()
+        minute = now.strftime("%Y-%m-%d %H:%M")
+        fired: list[str] = []
+        try:
+            rows = self.orch.store.list_schedules()
+        except Exception:
+            log.exception("Failed to list schedules in tick()")
+            return []
+
+        for row in rows:
+            sid = str(row.get("id", "<unknown>")) if isinstance(row, dict) else "<unknown>"
+            try:
+                if not row.get("enabled"):
+                    continue
+                try:
+                    matched = cron_matches(row["cron_expr"], now)
+                except Exception:
+                    if self._last_invalid_cron_minute.get(sid) != minute:
+                        self._last_invalid_cron_minute[sid] = minute
+                        log.exception("Invalid cron expression for schedule %s: %r", sid, row.get("cron_expr"))
+                    continue
+                if matched and self.last_fired_minute.get(sid) != minute:
+                    self.last_fired_minute[sid] = minute
+                    self.run_now(sid)
+                    fired.append(sid)
+            except Exception:
+                log.exception("Failed to evaluate or trigger schedule %s", sid)
+                continue
         return fired
 
     def run_now(self, schedule_id: str):
@@ -132,20 +173,38 @@ class ScheduleRunner:
 
     def execute_schedule(self, schedule_id: str) -> dict:
         row = self.orch.store.get_schedule(schedule_id)
-        if not row: raise KeyError(schedule_id)
+        if not row:
+            raise KeyError(schedule_id)
         started_at = _utc_now()
         try:
             if row["mode"] == "task":
+                project_id = row.get("project_id")
+                if project_id and project_id not in self.orch.cfg.projects:
+                    raise ValueError(f"unknown project_id: {project_id}")
+                request_text = compose_task_request_text(
+                    self.orch.cfg,
+                    row["prompt"],
+                    project_id=project_id,
+                    preset=row.get("preset"),
+                )
                 root = f"schedule-{uuid.uuid4().hex[:12]}"
                 message_id = root
                 if self.orch.notifier.enabled:
                     message_id = self.orch.notifier.send_chat(
                         self.orch.cfg.feishu.chat_id,
-                        row["prompt"],
+                        request_text,
                         f"schedule-{schedule_id}-{root}",
                     )
-                msg = IncomingMessage(message_id, self.orch.cfg.feishu.chat_id, None, None, message_id,
-                                      self.orch.cfg.feishu.owner_open_id, row["prompt"], True)
+                msg = IncomingMessage(
+                    message_id,
+                    self.orch.cfg.feishu.chat_id,
+                    None,
+                    None,
+                    message_id,
+                    self.orch.cfg.feishu.owner_open_id,
+                    request_text,
+                    True,
+                )
                 self.orch.handle_incoming(msg)
                 task = self.orch.store.find_by_thread_or_root(thread_id=message_id, root_id=message_id, parent_id=None)
                 summary = f"created task {task.id}" if task else "task submitted"

@@ -1317,7 +1317,7 @@ async function api(url, opts = {}) {
 eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf("function bindGlobalEvents(")));
 
 (async () => {
-  // 1. Submit openScheduleModal form without any draftState in scope
+  // 1. Submit openScheduleModal form without any draftState in scope (and verify preset round-trip)
   openScheduleModal(null);
   assert.equal(typeof modalCallback, "function");
   const schedForm = {
@@ -1325,6 +1325,7 @@ eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf(
     project_id: { value: "ai_factory" },
     cron_expr: { value: "0 9 * * *" },
     mode: { value: "inspect" },
+    preset: { value: "heavy" },
     prompt: { value: "检查状态" },
     querySelector: () => ({}),
   };
@@ -1335,30 +1336,33 @@ eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf(
   });
   await schedForm.onsubmit({ preventDefault() {} });
   assert.equal(modalClosed, true);
-  assert.ok(apiCalls.some((c) => c.url === "/api/schedules" && c.method === "POST"));
+  const schedPost = apiCalls.find((c) => c.url === "/api/schedules" && c.method === "POST");
+  assert.ok(schedPost, "Expected POST /api/schedules");
+  assert.equal(schedPost.body.preset, "heavy");
 
-  // 2. Submit .role-form inside renderModels without any draftState in scope
-  const roleForm = {
-    dataset: { role: "dev" },
-    cli: { value: "codex" },
-    model: { value: "gpt-5" },
-    effort: { value: "high" },
-    timeout_sec: { value: "1200" },
-    idle_timeout_sec: { value: "300" },
-    fallback: { value: "agy/gemini-4-neon-medium/medium" },
-    querySelector: () => ({}),
-  };
+  // 2. renderModels renders read-only summary cards with data-goto-bot and never binds .role-form or sends PUT /api/roles
   const cleanBtn = {};
+  const gotoBtn = { dataset: { gotoBot: "dev" }, onclick: null };
+  let openedBot = null;
+  let hashTarget = null;
+  state.bots = [{ id: "dev", cli: "codex", model: "gpt-5", effort: "high", fallback: [] }];
+  globalThis.stopBoardPoll = () => {};
+  globalThis.setHash = (h) => { hashTarget = h; };
+  globalThis.openBotModal = (b) => { openedBot = b; };
   globalThis.$ = (sel) => (sel === "#btn-clean-wt" ? cleanBtn : null);
-  globalThis.$$ = (sel) => (sel === ".role-form" ? [roleForm] : []);
+  globalThis.$$ = (sel) => (sel === "[data-goto-bot]" ? [gotoBtn] : []);
   const container = { innerHTML: "" };
   await renderModels(container);
-  assert.equal(typeof roleForm.onsubmit, "function");
-  await roleForm.onsubmit({ preventDefault() {} });
-  const rolePut = apiCalls.find((c) => c.url === "/api/roles/dev" && c.method === "PUT");
-  assert.ok(rolePut, "Expected PUT /api/roles/dev");
-  assert.equal(rolePut.body.model, "gpt-5");
-  assert.equal(rolePut.body.fallback.length, 1);
+  assert.ok(!container.innerHTML.includes("4 角色模型链热配置"));
+  assert.ok(!container.innerHTML.includes("role-form"));
+  assert.ok(container.innerHTML.includes('data-goto-bot="dev"'));
+  assert.ok(container.innerHTML.includes("前往 Bot 中心编辑"));
+  assert.ok(!apiCalls.some((c) => c.url.startsWith("/api/roles/") && c.method === "PUT"));
+  assert.equal(typeof gotoBtn.onclick, "function");
+  await gotoBtn.onclick();
+  assert.equal(state.tab, "bots");
+  assert.equal(hashTarget, "bots");
+  assert.equal(openedBot && openedBot.id, "dev");
   assert.equal(rendered, 2);
 })().catch((err) => {
   console.error(err);
@@ -1731,7 +1735,6 @@ eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexO
 });
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
-
 
 
 def test_css_variables_all_defined_in_dark_and_light_themes():
@@ -2251,3 +2254,288 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
     env = dict(os.environ)
     env["TZ"] = "Asia/Shanghai"
     subprocess.run(["node", "-e", script, str(js_path)], check=True, env=env)
+
+
+def test_argv_lines_round_trip_and_validation_in_node():
+    """Verify formatArgvLines/parseArgvLines lossless round-trip and strict rejection of shell-quoted lines."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+eval(source.slice(source.indexOf("function formatArgvLines("), source.indexOf("function hasReleaseDesignBlockers(")));
+
+const cmds = [
+  ["pytest", "-v"],
+  ["pytest", "-k", "not slow"],
+  ["echo", 'say "hello"', "it's", "back\\slash"],
+  ["cmd", "--empty", ""],
+  ["[bracket]", "arg"],
+];
+const formatted = formatArgvLines(cmds);
+const lines = formatted.split("\n");
+assert.equal(lines[0], "pytest -v");
+assert.equal(lines[1], '["pytest","-k","not slow"]');
+assert.deepEqual(parseArgvLines(formatted, "测试命令"), cmds);
+
+// Non-JSON line with quotes or backslash throws with line number
+assert.throws(
+  () => parseArgvLines('pytest -v\npytest -k "not slow"', "测试命令"),
+  /第 2 行/
+);
+assert.throws(
+  () => parseArgvLines("echo foo\\bar", "测试命令"),
+  /第 1 行/
+);
+// Invalid JSON array or empty array throws with line number
+assert.throws(() => parseArgvLines("[]", "测试命令"), /第 1 行/);
+assert.throws(() => parseArgvLines("[1, 2]", "测试命令"), /第 1 行/);
+assert.throws(() => parseArgvLines("[broken", "测试命令"), /第 1 行/);
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_bot_modal_structured_fallback_effort_max_and_xss_in_node():
+    """Verify openBotModal exposes effort=max, preserves hidden fallback keys, escapes XSS, and emits typed JSON."""
+    js_path = STATIC / "app.js"
+    js_src = js_path.read_text(encoding="utf-8")
+    assert "4 角色模型链热配置" not in js_src
+    assert 'BOT_EFFORT_OPTIONS = ["low", "medium", "high", "xhigh", "max"]' in js_src
+
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+
+const apiCalls = [];
+const toasts = [];
+let modalHtml = "";
+let modalMount = null;
+let modalClosed = false;
+let rendered = 0;
+
+const state = { bots: [] };
+const toast = (msg, tone) => toasts.push({ msg, tone });
+const closeModal = () => { modalClosed = true; };
+const render = () => { rendered += 1; };
+const withBusy = (_btn, fn) => fn();
+const confirmDialog = async () => true;
+const $ = () => null;
+const $$ = () => [];
+function openModal(_title, html, onMount) {
+  modalHtml = html;
+  modalMount = onMount;
+}
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+  return { ok: true };
+}
+
+eval(source.slice(source.indexOf("const BOT_CLI_OPTIONS"), source.indexOf("async function renderWorkflows(")));
+
+(async () => {
+  const existingBot = {
+    id: "dev",
+    name: "Dev <script>alert(1)</script>",
+    description: "Desc <b>x</b>",
+    cli: "codex",
+    model: "gpt-6.2-astra",
+    effort: "max",
+    mode: "workspace_write",
+    service_tier: "priority",
+    timeout_sec: 2400,
+    idle_timeout_sec: 240,
+    heartbeat_sec: 180,
+    system_prompt: "prompt <img src=x>",
+    fallback: [
+      {
+        cli: "codex",
+        model: "gpt-6.2-sol",
+        effort: "max",
+        timeout_sec: 1800,
+        idle_timeout_sec: 200,
+        heartbeat_sec: 180,
+        service_tier: "flex",
+        system_prompt: "hidden fallback prompt",
+        mode: "workspace_write",
+        custom_hidden: "keep-value",
+      },
+    ],
+  };
+
+  openBotModal(existingBot);
+  assert.ok(modalHtml.includes('value="max" selected'));
+  assert.ok(!modalHtml.includes("<script>alert(1)</script>"));
+  assert.ok(modalHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(!modalHtml.includes("<img src=x>"));
+  assert.ok(modalHtml.includes('data-fb-field="cli"'));
+  assert.ok(modalHtml.includes('data-fb-field="service_tier"'));
+
+  const fbListEl = {
+    innerHTML: "",
+    querySelectorAll: () => [],
+  };
+  const form = {
+    id: { value: "dev" },
+    name: { value: "Dev Bot" },
+    description: { value: "Updated desc" },
+    cli: { value: "codex" },
+    model: { value: "gpt-6.2-astra" },
+    effort: { value: "max" },
+    mode: { value: "workspace_write" },
+    service_tier: { value: "priority" },
+    timeout_sec: { value: "2400" },
+    idle_timeout_sec: { value: "240" },
+    heartbeat_sec: { value: "180" },
+    system_prompt: { value: "keep clean" },
+    querySelector: () => ({}),
+  };
+  modalMount({
+    querySelector: (sel) => {
+      if (sel === "#bot-form") return form;
+      if (sel === "#bot-fallback-list") return fbListEl;
+      if (sel === "#btn-add-fallback") return { onclick: null };
+      if (sel === "#bot-cancel") return { onclick: null };
+      return null;
+    },
+  });
+
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(modalClosed, true);
+  assert.equal(rendered, 1);
+  const putCall = apiCalls.find((c) => c.url === "/api/bots/dev" && c.method === "PUT");
+  assert.ok(putCall, "Expected PUT /api/bots/dev");
+  assert.equal(putCall.body.effort, "max");
+  assert.strictEqual(putCall.body.timeout_sec, 2400);
+  assert.strictEqual(putCall.body.idle_timeout_sec, 240);
+  assert.strictEqual(putCall.body.heartbeat_sec, 180);
+  assert.equal(putCall.body.service_tier, "priority");
+  assert.equal(putCall.body.fallback.length, 1);
+  assert.equal(putCall.body.fallback[0].effort, "max");
+  assert.strictEqual(putCall.body.fallback[0].timeout_sec, 1800);
+  assert.equal(putCall.body.fallback[0].service_tier, "flex");
+  assert.equal(putCall.body.fallback[0].system_prompt, "hidden fallback prompt");
+  assert.equal(putCall.body.fallback[0].custom_hidden, "keep-value");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_project_modal_release_isolation_and_clear_release_in_node():
+    """Verify valid release ignores broken deploy JSON, and clear-release button emits clear_release=true."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+
+const apiCalls = [];
+const toasts = [];
+let modalHtml = "";
+let modalMount = null;
+let confirmCalls = 0;
+
+const toast = (msg, tone) => toasts.push({ msg, tone });
+const closeModal = () => {};
+const render = () => {};
+const withBusy = (_btn, fn) => fn();
+const confirmDialog = async () => { confirmCalls += 1; return true; };
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+  return { ok: true };
+}
+
+eval(source.slice(source.indexOf("function formatArgvLines("), source.indexOf("/* ==================== TAB 3: MEMORY")));
+
+function mountProjectForm(proj, overrides = {}) {
+  openProjectModal(proj);
+  const clearBtn = { onclick: null };
+  const clearHint = { classList: { toggle() {} } };
+  const probeBtn = { onclick: null };
+  const form = {
+    id: { value: proj.id },
+    label: { value: proj.label },
+    repository: { value: proj.repository },
+    default_branch: { value: "main" },
+    default_workflow: { value: "standard_delivery" },
+    aliases: { value: proj.id },
+    stack: { value: "Python" },
+    description: { value: "demo" },
+    test_commands: { value: '["pytest","-k","not slow"]' },
+    setup_commands: { value: "" },
+    shared_links: { value: "[]" },
+    sensitive_paths: { value: "" },
+    release: { value: overrides.release ?? JSON.stringify(proj.release, null, 2), oninput: null },
+    deploy: { value: overrides.deploy ?? '{"type":"none"}' },
+    gi_enabled: { checked: false },
+    gi_labels: { value: "devflow" },
+    gi_title_prefix: { value: "[devflow]" },
+    gi_ignore_labels: { value: "" },
+    gi_allowed_authors: { value: "" },
+    gi_poll_interval_sec: { value: "300" },
+    gi_require_approval: { checked: true },
+    gi_auto_close: { checked: true },
+    gi_comment_on_issue: { checked: true },
+    querySelector: () => ({ disabled: false }),
+  };
+  modalMount({
+    querySelector: (sel) => {
+      if (sel === "#proj-form") return form;
+      if (sel === "#proj-cancel") return { onclick: null };
+      if (sel === "#btn-probe") return probeBtn;
+      if (sel === "#btn-clear-release") return clearBtn;
+      if (sel === "#clear-release-hint") return clearHint;
+      return null;
+    },
+  });
+  return { form, clearBtn };
+}
+
+function openModal(_title, html, onMount) {
+  modalHtml = html;
+  modalMount = onMount;
+}
+
+(async () => {
+  const proj = {
+    id: "demo",
+    label: "Demo",
+    repository: "owner/demo",
+    has_explicit_release: true,
+    release: { default: "merge_only", recipes: { merge_only: { type: "none" } } },
+    deploy: { type: "none" },
+  };
+
+  // 1. Valid release succeeds even when deploy textarea has invalid JSON
+  const m1 = mountProjectForm(proj, { deploy: "{invalid json!!!" });
+  assert.ok(modalHtml.includes('id="btn-clear-release"'));
+  await m1.form.onsubmit({ preventDefault() {} });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/projects/demo");
+  assert.deepEqual(apiCalls[0].body.test_commands, [["pytest", "-k", "not slow"]]);
+  assert.deepEqual(apiCalls[0].body.release, proj.release);
+  assert.equal("deploy" in apiCalls[0].body, false);
+
+  // 2. Clicking clear-release confirms, clears release textarea, and submits clear_release=true + deploy
+  const m2 = mountProjectForm(proj, { deploy: '{"type":"command","commands":[["echo","ok"]]}' });
+  await m2.clearBtn.onclick();
+  assert.equal(confirmCalls, 1);
+  assert.equal(m2.form.release.value, "");
+  await m2.form.onsubmit({ preventDefault() {} });
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[1].body.clear_release, true);
+  assert.deepEqual(apiCalls[1].body.deploy, { type: "command", commands: [["echo", "ok"]] });
+  assert.equal("release" in apiCalls[1].body, false);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
