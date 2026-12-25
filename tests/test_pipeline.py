@@ -1257,3 +1257,249 @@ def test_run_agy_respects_read_only_flag(tmp_path, monkeypatch):
     assert "--mode" not in rw_argv
 
 
+def test_audit_test_override_persists_consistently_and_stage_isolation_no_tokens(tmp_path: Path):
+    """Audit test-failure override must persist `changes_requested` to tasks & events, isolate release review, and redact test_runs."""
+    import json
+
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    # Audit model mistakenly approves even though independent tests failed on AUDITING resume
+    runner = ScriptedRunner([
+        {"status": "approved", "summary": "looks good to me", "blocking_issues": [], "non_blocking_notes": ["minor"]},
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+
+    wt = cfg.worktrees_dir / "DF-AUD-001-rayctl"
+    wt.mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+    plan_obj = {"title": "Fix", "summary": "S", "project_id": "rayctl", "files_to_change": ["a.py"], "implementation_steps": ["edit"], "acceptance_criteria": ["pass"], "risks": []}
+    task = store.create_task(chat_id="c", root_message_id="m_aud_ov", thread_id="m_aud_ov", project_id="rayctl", request_text="fix", preset=None)
+    store.update_task(
+        task.id,
+        status="NEEDS_USER",
+        paused_stage="AUDITING",
+        worktree_path=str(wt),
+        branch_name="devflow/test",
+        base_sha="1111111111111111",
+        head_sha="2222222222222222",
+        pr_number=5,
+        pr_url="https://github.com/RookieToExpert/rayctl/pull/5",
+        rework_count=cfg.pipeline.max_rework,  # stop at NEEDS_USER after single audit override
+        dev_round=1,
+        plan_json=json.dumps(plan_obj, ensure_ascii=False),
+    )
+
+    failing_report = TestReport(
+        passed=False,
+        summary="❌ `pytest` (rc=1)",
+        output="FAILED test_a.py\napi_key=secret_token_999\nsk-proj1234567890abcdef9876\n",
+        exit_code=1,
+        commands=[{"command": "pytest", "exit_code": 1, "passed": False}],
+    )
+
+    with (
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("2222222222222222", "+x=1\n", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=failing_report),
+    ):
+        orch.run_delivery_stages(task.id, start_stage="AUDITING")
+
+    updated = store.get_task(task.id)
+    assert updated is not None
+    assert updated.audit_review is not None
+    assert updated.audit_review["status"] == "changes_requested"
+    assert updated.audit_review["final_verdict"] == "changes_requested"
+    assert updated.audit_review["model_verdict"] == "approved"
+    assert updated.audit_review["overridden_by_tests"] is True
+    assert updated.audit_review["test_passed"] is False
+    assert updated.last_review["status"] == "changes_requested"
+
+    # Zero token pollution in review JSON columns
+    for raw_col in (updated.last_review_json or "", updated.audit_review_json or ""):
+        assert "_meta" not in raw_col
+        assert "total_tokens" not in raw_col
+        assert "input_tokens" not in raw_col
+
+    # Events table also recorded the final overridden verdict, never `approved`
+    audit_events = [ev for ev in store.list_events(task.id) if ev["stage"] == "AUDITING"]
+    assert any(ev["kind"] == "changes_requested" for ev in audit_events)
+    assert not any(ev["kind"] == "approved" for ev in audit_events)
+
+    # Independent test run evidence recorded and sanitized
+    assert len(updated.test_runs) == 1
+    tr = updated.test_runs[0]
+    assert tr["passed"] is False and tr["exit_code"] == 1
+    assert tr["commands"][0]["command"] == "pytest"
+    assert "secret_token_999" not in tr["output_tail"]
+    assert "sk-proj1234567890abcdef9876" not in tr["output_tail"]
+    assert "[REDACTED]" in tr["output_tail"]
+
+
+def test_release_review_does_not_overwrite_audit_review(tmp_path: Path):
+    import json
+
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        {
+            "status": "changes_requested",
+            "project_kind": "web",
+            "risk_check": "实测接口返回 500",
+            "acceptance_checks": ["GET /healthz -> 500"],
+            "blocking_issues": ["修复 /healthz 500 错误"],
+            "release_note": "",
+            "question": "",
+        }
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+
+    wt = cfg.worktrees_dir / "DF-REL-001-rayctl"
+    wt.mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+    plan_obj = {"title": "Fix", "summary": "S", "project_id": "rayctl", "files_to_change": ["a.py"], "implementation_steps": ["edit"], "acceptance_criteria": ["pass"], "risks": []}
+    task = store.create_task(chat_id="c", root_message_id="m_rel_iso", thread_id="m_rel_iso", project_id="rayctl", request_text="fix", preset=None)
+    wt_real = cfg.worktrees_dir / f"{task.id}-rayctl"
+    wt.rename(wt_real)
+    audit_saved = {"status": "approved", "final_verdict": "approved", "model_verdict": "approved", "stage": "AUDITING", "source": "audit", "summary": "audit ok"}
+    store.update_task(
+        task.id,
+        status="RELEASING",
+        worktree_path=str(wt_real),
+        branch_name="devflow/test",
+        base_sha="1111111111111111",
+        head_sha="2222222222222222",
+        pr_number=9,
+        pr_url="https://github.com/RookieToExpert/rayctl/pull/9",
+        rework_count=cfg.pipeline.max_rework,
+        dev_round=1,
+        plan_json=json.dumps(plan_obj, ensure_ascii=False),
+        audit_review_json=json.dumps(audit_saved, ensure_ascii=False),
+        last_review_json=json.dumps(audit_saved, ensure_ascii=False),
+    )
+
+    with (
+        patch("devflow.pipeline.verify_release_checkout", return_value=None),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "2222222222222222", "1111111111111111")),
+        patch("devflow.pipeline.get_diff_between", return_value="+ok\n"),
+    ):
+        orch.run_delivery_stages(task.id, start_stage="RELEASING")
+
+    updated = store.get_task(task.id)
+    assert updated is not None
+    assert updated.audit_review["summary"] == "audit ok"  # Preserved untouched!
+    assert updated.release_review["status"] == "changes_requested"
+    assert updated.release_review["blocking_issues"] == ["修复 /healthz 500 错误"]
+    assert updated.last_review["source"] == "release_acceptance"
+    assert "_meta" not in (updated.release_review_json or "")
+    assert "total_tokens" not in (updated.release_review_json or "")
+
+
+def test_terminal_reopen_cleans_worktree_reviews_sessions_and_isolates_history(tmp_path: Path):
+    import json
+
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([
+        {
+            "status": "ok",
+            "project_id": "rayctl",
+            "title": "Reopened plan",
+            "summary": "fresh plan",
+            "architecture_notes": "",
+            "files_to_change": ["a.py"],
+            "implementation_steps": ["step 1"],
+            "acceptance_criteria": ["ok"],
+            "risks": [],
+            "question": "",
+        }
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+    task = store.create_task(chat_id="c", root_message_id="m_reopen_1", thread_id="m_reopen_1", project_id="rayctl", request_text="init", preset=None)
+    wt = cfg.worktrees_dir / f"{task.id}-rayctl"
+    wt.mkdir(parents=True)
+    (wt / "leftover.txt").write_text("stale", encoding="utf-8")
+
+    store.update_task(
+        task.id,
+        status="FAILED",
+        worktree_path=str(wt),
+        dev_round=3,
+        last_review_json=json.dumps({"status": "changes_requested", "blocking_issues": ["OLD_ISSUE"]}),
+        audit_review_json=json.dumps({"status": "changes_requested", "blocking_issues": ["OLD_ISSUE"]}),
+        release_review_json=json.dumps({"status": "changes_requested", "blocking_issues": ["OLD_REL"]}),
+        test_runs_json=json.dumps([{"round": 1, "passed": False}]),
+        dev_session_id="sess-old",
+        dev_session_model="gpt-6.2-astra",
+        dev_session_at="2026-12-25T00:00:00Z",
+    )
+    store.log_event(task.id, "AUDITING", "changes_requested", "old audit", {"status": "changes_requested", "blocking_issues": ["OLD_ISSUE"]})
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path),
+        patch("devflow.pipeline.remove_worktree", side_effect=lambda _c, _p, p: __import__("shutil").rmtree(p, ignore_errors=True)),
+    ):
+        orch.handle_incoming(
+            IncomingMessage("om_reopen_reply", "c", "m_reopen_1", "m_reopen_1", "m_reopen_1", "ou_owner", "请重新实现支持批量导出", False)
+        )
+
+    after = store.get_task(task.id)
+    assert after is not None
+    assert after.status == "AWAITING_GO"
+    assert not wt.exists()
+    assert after.worktree_path is None
+    assert after.last_review_json is None
+    assert after.audit_review_json is None
+    assert after.release_review_json is None
+    assert after.test_runs_json is None
+    assert after.dev_session_id is None and after.dev_session_model is None and after.dev_session_at is None
+    assert after.dev_round == 3  # monotonic dev_round preserved!
+    assert orch._collect_previous_reviews(task.id) == []  # old review isolated by reopened event!
+
+
+def test_resume_stage_web_explicit_vs_feishu_role_fallback_and_no_circular_import(tmp_path: Path):
+    import json
+    import subprocess
+    import sys
+
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    orch = Orchestrator(cfg, store, notifier, runner=ScriptedRunner([]), registry=ProcessRegistry())
+    task = store.create_task(chat_id="c", root_message_id="m_rs_1", thread_id="m_rs_1", project_id="rayctl", request_text="init", preset=None)
+    store.update_task(task.id, status="NEEDS_USER", paused_stage="PLANNING")
+
+    # 1. Explicit invalid resume_stage is rejected without calling run_plan_stage / run_delivery_stages
+    with (
+        patch.object(orch, "run_plan_stage") as mock_plan,
+        patch.object(orch, "run_delivery_stages") as mock_deliv,
+    ):
+        orch.handle_incoming(
+            IncomingMessage("om_rs_bad", "c", "m_rs_1", "m_rs_1", "m_rs_1", "ou_owner", "retry", False, resume_stage="AUDITING")
+        )
+        assert not mock_plan.called and not mock_deliv.called
+        assert any("不支持从 `AUDITING` 阶段恢复" in p["text"] for p in notifier.posts)
+
+    # 2. Feishu `@dev` without plan silently falls back to paused_stage (`PLANNING`), keeping legacy UX
+    with (
+        patch.object(orch, "run_plan_stage") as mock_plan,
+        patch.object(orch, "run_delivery_stages") as mock_deliv,
+    ):
+        orch.handle_incoming(
+            IncomingMessage("om_rs_feishu", "c", "m_rs_1", "m_rs_1", "m_rs_1", "ou_owner", "继续", True, mentioned_roles=("dev",))
+        )
+        mock_plan.assert_called_once_with(task.id)
+        assert not mock_deliv.called
+
+    # 3. No circular imports regardless of import order
+    for order in (
+        "import devflow.web, devflow.pipeline, devflow.store, devflow.export_static",
+        "import devflow.pipeline, devflow.web, devflow.store, devflow.export_static",
+        "import devflow.export_static, devflow.pipeline, devflow.web",
+    ):
+        proc = subprocess.run([sys.executable, "-c", order], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+

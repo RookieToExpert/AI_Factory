@@ -675,7 +675,7 @@ def build_snapshot(
             continue
         model_health[str(model_name)] = {
             key: int(counters.get(key, 0))
-            for key in ("starts", "completions", "capacity_hits", "resumes", "failovers")
+            for key in ("starts", "completions", "capacity_hits", "rate_limit_hits", "resumes", "failovers")
         }
 
     exported_tasks = len(tasks)

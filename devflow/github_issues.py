@@ -595,9 +595,24 @@ class IssueSyncRunner:
         for project in list(self.orch.cfg.projects.values()):
             if not project.github_issues.enabled:
                 continue
-            res = self.sync_project(
-                project.id, async_plan=async_plan, resync_terminated=resync_terminated
-            )
+            try:
+                res = self.sync_project(
+                    project.id, async_plan=async_plan, resync_terminated=resync_terminated
+                )
+            except Exception as exc:
+                log.warning("Manual GitHub Issues sync_all failed for %s: %s", project.id, exc)
+                res = {
+                    "project_id": project.id,
+                    "enabled": True,
+                    "scanned": 0,
+                    "matched": 0,
+                    "created": 0,
+                    "resynced": 0,
+                    "skipped_existing": 0,
+                    "skipped_filtered": 0,
+                    "created_tasks": [],
+                    "error": str(exc),
+                }
             per_project.append(res)
             for key in totals:
                 totals[key] += int(res.get(key) or 0)

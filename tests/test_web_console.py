@@ -1189,3 +1189,354 @@ def test_web_bots_roles_full_serialization_invalid_rollback_schedules_and_tasks_
         assert captured_texts == ["#fast rayctl: 排查慢查询"]
     finally:
         handle.stop()
+
+
+def _init_local_git_repo(repo_dir: Path) -> str:
+    import subprocess
+
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "bot@example.com"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo_dir, check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_full_lifecycle_diff_api_ownership_untracked_and_bounds(tmp_path: Path):
+    import subprocess
+    from dataclasses import replace
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    # Build a local mirror repo + real worktree inside cfg.worktrees_dir
+    mirror = cfg.repos_dir / "rayctl"
+    base_sha = _init_local_git_repo(mirror)
+    wt = cfg.worktrees_dir / "DF-DIFF-001-rayctl"
+    cfg.worktrees_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "devflow/df-diff-001", str(wt), base_sha],
+        cwd=mirror, check=True, capture_output=True,
+    )
+
+    # Create task in DEVELOPING with tracked edit, untracked text, untracked binary, and symlink escape
+    t_dev = store.create_task(
+        chat_id="oc_test", root_message_id="om_diff_1", thread_id="om_diff_1",
+        project_id="rayctl", request_text="diff test", preset=None,
+    )
+    store.update_task(t_dev.id, status="DEVELOPING", worktree_path=str(wt), base_sha=base_sha)
+
+    (wt / "README.md").write_text("hello\nworld\n", encoding="utf-8")
+    (wt / "new_file.py").write_text("print('hi')\n", encoding="utf-8")
+    (wt / "asset.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x01")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("SUPER_SECRET_DO_NOT_READ\n", encoding="utf-8")
+    (wt / "escape_link.txt").symlink_to(outside_secret)
+
+    # Record git index bytes before diff query to prove read-only (no `git add -N`)
+    git_dir_raw = subprocess.run(
+        ["git", "rev-parse", "--git-dir"], cwd=wt, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    index_path = (wt / git_dir_raw / "index").resolve()
+    index_bytes_before = index_path.read_bytes()
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+
+        # 1. Alive worktree with uncommitted + untracked changes
+        code, d1, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d1["available"] is True
+        assert d1["source"] == "worktree_vs_base"
+        assert d1["file_count"] == 3  # README.md + new_file.py + asset.bin (symlink excluded)
+        assert "new_file.py" in d1["untracked_files"]
+        assert "asset.bin" in d1["untracked_files"]
+        assert "escape_link.txt" not in d1["untracked_files"]
+        assert "asset.bin" in d1["binary_files"]
+        assert "+print('hi')" in d1["diff"]
+        assert "SUPER_SECRET_DO_NOT_READ" not in d1["diff"]
+        assert index_path.read_bytes() == index_bytes_before
+
+        # 2. Clean worktree after commit -> committed_range
+        (wt / "escape_link.txt").unlink()
+        subprocess.run(["git", "add", "-A"], cwd=wt, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"{t_dev.id}: implement feature"], cwd=wt, check=True, capture_output=True)
+        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip()
+        store.update_task(t_dev.id, status="AUDITING", head_sha=head_sha)
+
+        code, d2, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d2["available"] is True
+        assert d2["source"] == "committed_range"
+        assert d2["file_count"] == 3
+        assert d2["untracked_files"] == []
+        assert "asset.bin" in d2["binary_files"]
+
+        # 3. Worktree removed -> squash merged commit verified by task.id
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=mirror, check=True, capture_output=True)
+        (mirror / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "feature.py"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"[{t_dev.id}] squash merge (#42)"], cwd=mirror, check=True, capture_output=True)
+        squash_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, check=True, capture_output=True, text=True).stdout.strip()
+        store.update_task(t_dev.id, status="DONE", worktree_path=None, merged_sha=squash_sha, pr_number=42)
+
+        code, d3, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d3["available"] is True
+        assert d3["source"] == "merged_commit"
+        assert d3["file_count"] == 1
+        assert "+x = 1" in d3["diff"]
+
+        # 4. Concurrent merge mismatch: merged_sha points to another task's commit -> MUST degrade safely!
+        (mirror / "other.py").write_text("other = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "other.py"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "[DF-OTHER-999] unrelated PR (#99)"], cwd=mirror, check=True, capture_output=True)
+        other_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, check=True, capture_output=True, text=True).stdout.strip()
+        store.update_task(t_dev.id, merged_sha=other_sha)
+
+        code, d4, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d4["available"] is False
+        assert d4["source"] == "unavailable"
+        assert "归属无法核实" in d4["unavailable_reason"]
+        assert d4["diff"] == ""
+        assert "other = True" not in d4["diff"]
+
+        # 5. Rebase mode: consecutive task commits C1, C2 on top of unrelated commit other_sha -> ONLY C1..C2 shown!
+        orch.cfg = replace(orch.cfg, pipeline=replace(orch.cfg.pipeline, merge_method="rebase"))
+        (mirror / "reb1.py").write_text("r1 = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "reb1.py"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"{t_dev.id}: rebase commit 1"], cwd=mirror, check=True, capture_output=True)
+        (mirror / "reb2.py").write_text("r2 = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "reb2.py"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"{t_dev.id}: rebase commit 2"], cwd=mirror, check=True, capture_output=True)
+        reb_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, check=True, capture_output=True, text=True).stdout.strip()
+        store.update_task(t_dev.id, merged_sha=reb_head, base_sha=base_sha)
+
+        code, d5, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d5["available"] is True
+        assert d5["source"] == "committed_range"
+        assert d5["file_count"] == 2
+        assert "+r1 = 1" in d5["diff"] and "+r2 = 2" in d5["diff"]
+        assert "other = True" not in d5["diff"]
+
+        # 6. Merge commit (2 parents) where second parent matches task.id -> merged_commit
+        orch.cfg = replace(orch.cfg, pipeline=replace(orch.cfg.pipeline, merge_method="merge"))
+        subprocess.run(["git", "checkout", "-b", "feat-merge-test"], cwd=mirror, check=True, capture_output=True)
+        (mirror / "merged_branch.py").write_text("mb = 42\n", encoding="utf-8")
+        subprocess.run(["git", "add", "merged_branch.py"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"{t_dev.id}: branch work"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "main"], cwd=mirror, check=True, capture_output=True)
+        subprocess.run(["git", "merge", "--no-ff", "feat-merge-test", "-m", "Merge feature branch"], cwd=mirror, check=True, capture_output=True)
+        merge_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, check=True, capture_output=True, text=True).stdout.strip()
+        store.update_task(t_dev.id, merged_sha=merge_sha)
+
+        code, d6, _ = _http_json(f"{base}/api/tasks/{t_dev.id}/diff")
+        assert code == 200
+        assert d6["available"] is True
+        assert d6["source"] == "merged_commit"
+        assert "+mb = 42" in d6["diff"]
+
+        # 7. Planning task (no worktree / no commits) -> 200 unavailable; unknown task -> 404; path escape -> 400
+        t_plan = store.create_task(
+            chat_id="oc_test", root_message_id="om_diff_2", thread_id="om_diff_2",
+            project_id="rayctl", request_text="planning only", preset=None,
+        )
+        code, dp, _ = _http_json(f"{base}/api/tasks/{t_plan.id}/diff")
+        assert code == 200 and dp["available"] is False and dp["source"] == "unavailable"
+
+        code, _, _ = _http_json(f"{base}/api/tasks/DOES-NOT-EXIST/diff")
+        assert code == 404
+
+        store.update_task(t_plan.id, worktree_path=str(tmp_path))  # escapes cfg.worktrees_dir
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_plan.id}/diff")
+        assert code == 400
+    finally:
+        handle.stop()
+
+    # 8. Bounded output truncation via inspect_task_diff(max_bytes=...)
+    from devflow.git_ops import inspect_task_diff
+
+    t_big = store.create_task(
+        chat_id="oc_test", root_message_id="om_diff_big", thread_id="om_diff_big",
+        project_id="rayctl", request_text="big diff", preset=None,
+    )
+    (mirror / "big.txt").write_text(("LINE_" + "X" * 100 + "\n") * 500, encoding="utf-8")
+    subprocess.run(["git", "add", "big.txt"], cwd=mirror, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", f"[{t_big.id}] add big file"], cwd=mirror, check=True, capture_output=True)
+    big_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, check=True, capture_output=True, text=True).stdout.strip()
+    t_big = store.update_task(t_big.id, status="DONE", merged_sha=big_sha)
+    bounded = inspect_task_diff(cfg, cfg.projects["rayctl"], t_big, max_bytes=2048, max_diff_chars=100_000)
+    assert bounded["available"] is True
+    assert bounded["truncated"] is True
+    assert len(bounded["diff"].encode("utf-8")) <= 2048
+
+
+def test_list_payload_strips_large_review_and_test_json_while_detail_expands(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    t = store.create_task(
+        chat_id="oc_test", root_message_id="om_bloat_1", thread_id="om_bloat_1",
+        project_id="rayctl", request_text="bloat check", preset=None,
+    )
+    audit_obj = {"status": "changes_requested", "final_verdict": "changes_requested", "model_verdict": "approved", "overridden_by_tests": True, "summary": "override"}
+    rel_obj = {"status": "ok", "final_verdict": "ok", "acceptance_checks": ["curl /healthz -> 200"]}
+    runs_obj = [{"round": 1, "stage": "DEVELOPING", "passed": False, "exit_code": 1, "summary": "fail", "commands": [], "output_tail": "E" * 2500}]
+    store.update_task(
+        t.id,
+        audit_review_json=json.dumps(audit_obj, ensure_ascii=False),
+        release_review_json=json.dumps(rel_obj, ensure_ascii=False),
+        test_runs_json=json.dumps(runs_obj, ensure_ascii=False),
+    )
+
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        code, items, _ = _http_json(f"{base}/api/tasks")
+        assert code == 200 and len(items) == 1
+        row = items[0]
+        for forbidden in ("audit_review_json", "release_review_json", "test_runs_json", "audit_review", "release_review", "test_runs"):
+            assert forbidden not in row
+
+        code, detail, _ = _http_json(f"{base}/api/tasks/{t.id}")
+        assert code == 200
+        for raw_key in ("audit_review_json", "release_review_json", "test_runs_json"):
+            assert raw_key not in detail
+        assert detail["audit_review"]["overridden_by_tests"] is True
+        assert detail["release_review"]["acceptance_checks"] == ["curl /healthz -> 200"]
+        assert len(detail["test_runs"]) == 1 and detail["test_runs"][0]["exit_code"] == 1
+    finally:
+        handle.stop()
+
+
+def test_drawer_quick_actions_tier_resume_stage_reopen_policy_schedules_and_sync_all(tmp_path: Path):
+    from dataclasses import replace
+    from devflow.config import GitHubIssuesConfig
+    from devflow.github_issues import IssueSyncRunner
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    # Add two GitHub-issues-enabled projects for sync_all exception isolation test
+    p1 = replace(cfg.projects["rayctl"], github_issues=GitHubIssuesConfig(enabled=True, labels=("devflow",)))
+    p2 = ProjectConfig(
+        id="broken_proj",
+        label="Broken Proj",
+        aliases=("broken",),
+        repository="RookieToExpert/broken",
+        default_branch="main",
+        stack="Python",
+        description="",
+        test_commands=(),
+        github_issues=GitHubIssuesConfig(enabled=True, labels=("devflow",)),
+    )
+    cfg = replace(cfg, projects={"rayctl": p1, "broken_proj": p2})
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+
+    def fake_fetcher(_cfg, proj):
+        if proj.id == "broken_proj":
+            raise RuntimeError("simulated gh error")
+        return [{"number": 10, "title": "Fix bug", "body": "", "labels": [{"name": "devflow"}], "author": {"login": "dev"}, "url": "https://github.com/RookieToExpert/rayctl/issues/10", "state": "OPEN"}]
+
+    syncer = IssueSyncRunner(orch, max_workers=2, fetcher=fake_fetcher)
+    # Simulate hot-reload changing cfg.pipeline.issue_plan_concurrency to 5 while running pool stays 2
+    orch.cfg = replace(orch.cfg, pipeline=replace(orch.cfg.pipeline, issue_plan_concurrency=5))
+
+    # Schedule run with schedule_name/schedule_mode via LEFT JOIN
+    store.upsert_schedule(
+        schedule_id="daily_chk", name="每日巡检", project_id="rayctl",
+        cron_expr="0 9 * * *", mode="inspect", prompt="check",
+    )
+    store.record_schedule_run("daily_chk", "ok", "## 巡检报告\n- 全部正常", task_id="DF-1225-001")
+
+    plan_json = json.dumps({"title": "Demo Plan", "summary": "S", "project_id": "rayctl"}, ensure_ascii=False)
+    t_go = store.create_task(chat_id="oc_test", root_message_id="om_act_1", thread_id="om_act_1", project_id="rayctl", request_text="a", preset=None)
+    store.update_task(t_go.id, status="AWAITING_GO", tier="L", plan_json=plan_json)
+
+    t_nu = store.create_task(chat_id="oc_test", root_message_id="om_act_2", thread_id="om_act_2", project_id="rayctl", request_text="b", preset=None)
+    store.update_task(t_nu.id, status="NEEDS_USER", paused_stage="DEVELOPING", tier="M", plan_json=plan_json)
+
+    t_rel_fail = store.create_task(chat_id="oc_test", root_message_id="om_act_3", thread_id="om_act_3", project_id="rayctl", request_text="c", preset=None)
+    store.update_task(t_rel_fail.id, status="RELEASE_FAILED", merged_sha="abcdef1234567890")
+
+    t_done = store.create_task(chat_id="oc_test", root_message_id="om_act_4", thread_id="om_act_4", project_id="rayctl", request_text="d", preset=None)
+    store.update_task(t_done.id, status="DONE")
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0, issue_syncer=syncer)
+    try:
+        base = handle.url
+
+        # 1. Overview pipeline_policy shows effective max_workers=2 vs configured=5 (pending restart)
+        code, ov, _ = _http_json(f"{base}/api/overview")
+        assert code == 200
+        pol = ov["pipeline_policy"]
+        assert pol["issue_plan_concurrency"] == 2
+        assert pol["issue_plan_concurrency_configured"] == 5
+        assert pol["issue_plan_concurrency_pending_restart"] is True
+
+        # 2. Schedule runs include schedule_name & schedule_mode
+        code, runs, _ = _http_json(f"{base}/api/schedules/runs")
+        assert code == 200 and len(runs) == 1
+        assert runs[0]["schedule_name"] == "每日巡检"
+        assert runs[0]["schedule_mode"] == "inspect"
+        assert runs[0]["task_id"] == "DF-1225-001"
+
+        # 3. Quick tier change: AWAITING_GO allows downgrade L -> S; NEEDS_USER(DEVELOPING) rejects M -> S but allows M -> L
+        code, res, _ = _http_json(f"{base}/api/tasks/{t_go.id}/action", method="POST", body={"action": "set_tier", "tier": "S"})
+        assert code == 200 and res["tier"] == "S" and res["changed"] is True
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_nu.id}/action", method="POST", body={"action": "set_tier", "tier": "S"})
+        assert code == 400  # non-PLANNING downgrade forbidden
+
+        code, res, _ = _http_json(f"{base}/api/tasks/{t_nu.id}/action", method="POST", body={"action": "set_tier", "tier": "L"})
+        assert code == 200 and res["tier"] == "L"
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "set_tier", "tier": "L"})
+        assert code == 400  # terminal state cannot change tier
+
+        # 4. NEEDS_USER allowed_resume_stages & strict 400 rejection of illegal explicit resume_stage
+        code, nu_detail, _ = _http_json(f"{base}/api/tasks/{t_nu.id}")
+        assert code == 200
+        assert nu_detail["allowed_resume_stages"] == ["PLANNING", "DEVELOPING"]
+
+        code, _, _ = _http_json(
+            f"{base}/api/tasks/{t_nu.id}/action",
+            method="POST",
+            body={"action": "retry", "text": "retry", "resume_stage": "AUDITING"},
+        )
+        assert code == 400  # no head_sha
+
+        code, _, _ = _http_json(
+            f"{base}/api/tasks/{t_nu.id}/action",
+            method="POST",
+            body={"action": "reply", "text": "go ahead", "resume_stage": "RELEASING"},
+        )
+        assert code == 400  # no head_sha / pr_url
+
+        # 5. Terminal reopen validation
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_rel_fail.id}/action", method="POST", body={"action": "reopen", "text": "重新做"})
+        assert code == 400  # RELEASE_FAILED excluded from reopen
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "reopen", "text": "好的"})
+        assert code == 400  # trivial ack word rejected
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "reopen", "text": "   "})
+        assert code == 400  # empty rejected
+
+        # 6. Global POST /api/issues/sync isolates broken_proj error while rayctl succeeds
+        code, sync_res, _ = _http_json(f"{base}/api/issues/sync", method="POST", body={"resync_terminated": False})
+        assert code == 200
+        assert sync_res["created"] == 1
+        by_pid = {p["project_id"]: p for p in sync_res["projects"]}
+        assert by_pid["rayctl"]["created"] == 1 and not by_pid["rayctl"].get("error")
+        assert "simulated gh error" in by_pid["broken_proj"]["error"]
+    finally:
+        syncer.stop()
+        handle.stop()

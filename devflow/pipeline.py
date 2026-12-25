@@ -16,6 +16,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 from typing import Any, Callable
@@ -42,6 +43,7 @@ from .release import (
 from .web import task_web_url
 from .git_ops import (
     DiffStats,
+    TestReport,
     commit_worktree_changes,
     create_worktree,
     ensure_clean_mirror,
@@ -96,10 +98,12 @@ from .store import (
     ACTIVE_STATES,
     TERMINAL_STATES,
     TIER_SOURCE_LABELS,
+    TRIVIAL_ACK_WORDS,
     ReleaseDraftSession,
     Task,
     TaskStore,
     _utc_now,
+    allowed_resume_stages_for_task,
     extract_tier_source,
     tier_source_label,
 )
@@ -116,9 +120,7 @@ _CANCEL_RELEASE_DRAFT_WORDS = frozenset({"stop", "cancel", "abort", "取消", "�
 _RELEASE_DESIGN_LINE_RE = re.compile(r"^\s*发布方案\s*[:：]\s*(\S+)(.*)$")
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
-_TRIVIAL_ACK_WORDS = frozenset({
-    "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
-})
+_TRIVIAL_ACK_WORDS = TRIVIAL_ACK_WORDS
 
 
 _WARM_DEV_SESSION_TTL_SEC = 600
@@ -467,11 +469,14 @@ class Orchestrator:
         return next_round
 
     def _collect_previous_reviews(self, task_id: str) -> list[dict[str, Any]]:
-        """Load audit and release acceptance verdicts from SQLite so review standards survive restarts and pauses."""
+        """Load audit and release acceptance verdicts from SQLite since the latest reopen event."""
         reviews: list[dict[str, Any]] = []
-        for event in self.store.list_events(task_id):
+        for event in self.store.list_events(task_id, limit=1000):
             stage = event.get("stage")
             kind = event.get("kind")
+            if kind == "reopened":
+                reviews.clear()
+                continue
             is_audit = stage == "AUDITING" and kind in {"changes_requested", "approved", "needs_user", "blocked"}
             is_release_reject = stage == "RELEASING" and kind == "changes_requested"
             if not (is_audit or is_release_reject):
@@ -488,6 +493,73 @@ class Orchestrator:
                 }
             reviews.append(payload)
         return reviews
+
+    def _record_test_run(
+        self,
+        task_id: str,
+        project: ProjectConfig,
+        report: TestReport,
+        *,
+        round_num: int,
+        stage: str,
+    ) -> dict[str, Any]:
+        """Persist sanitized structured evidence for an independent orchestrator test run."""
+        from .export_static import sanitize_text
+
+        raw_cmds = getattr(report, "commands", None)
+        commands_list: list[dict[str, Any]] = []
+        if isinstance(raw_cmds, list) and raw_cmds:
+            for item in raw_cmds:
+                if not isinstance(item, dict):
+                    continue
+                cmd_entry: dict[str, Any] = {
+                    "command": sanitize_text(str(item.get("command") or "")),
+                    "exit_code": item.get("exit_code"),
+                    "passed": bool(item.get("passed", False)),
+                }
+                if item.get("error"):
+                    cmd_entry["error"] = sanitize_text(str(item["error"]))[:400]
+                commands_list.append(cmd_entry)
+        elif project.test_commands:
+            fallback_rc = getattr(report, "exit_code", None)
+            if fallback_rc is None:
+                fallback_rc = 0 if report.passed else 1
+            for cmd in project.test_commands:
+                commands_list.append({
+                    "command": sanitize_text(" ".join(str(x) for x in cmd)),
+                    "exit_code": fallback_rc,
+                    "passed": bool(report.passed),
+                })
+
+        exit_code = getattr(report, "exit_code", None)
+        if exit_code is None:
+            if commands_list:
+                exit_code = commands_list[-1].get("exit_code")
+            else:
+                exit_code = 0 if report.passed else 1
+
+        raw_tail = (report.output or report.summary or "") if not report.passed else ""
+        output_tail = sanitize_text(raw_tail)[-3000:] if raw_tail else ""
+        entry: dict[str, Any] = {
+            "round": int(round_num),
+            "stage": str(stage),
+            "passed": bool(report.passed),
+            "exit_code": exit_code,
+            "summary": sanitize_text(str(report.summary or ""))[:600],
+            "commands": commands_list,
+            "output_tail": output_tail,
+            "at": _utc_now(),
+        }
+        cur_task = self.store.get_task(task_id)
+        existing_runs = list(cur_task.test_runs) if cur_task is not None else []
+        existing_runs.append(entry)
+        if len(existing_runs) > 20:
+            existing_runs = existing_runs[-20:]
+        self.store.update_task(
+            task_id,
+            test_runs_json=json.dumps(existing_runs, ensure_ascii=False),
+        )
+        return entry
 
     # ------------------------------------------------------------------
     # Feishu / CLI message entrypoint
@@ -1082,6 +1154,27 @@ class Orchestrator:
             feedback = msg.text.strip()
             if not feedback or normalized in _TRIVIAL_ACK_WORDS:
                 return
+            if task.worktree_path:
+                wt_candidate = Path(task.worktree_path)
+                if task.project_id and task.project_id in self.cfg.projects:
+                    try:
+                        with self._mirror_lock(task.project_id):
+                            remove_worktree(self.cfg, self.cfg.projects[task.project_id], wt_candidate)
+                    except Exception:
+                        log.warning(
+                            "Failed to clean residual worktree %s during reopen of %s",
+                            wt_candidate,
+                            task.id,
+                            exc_info=True,
+                        )
+                else:
+                    try:
+                        resolved_wt = wt_candidate.resolve()
+                        allowed_root = self.cfg.worktrees_dir.resolve()
+                        if resolved_wt != allowed_root and allowed_root in resolved_wt.parents and resolved_wt.exists():
+                            shutil.rmtree(resolved_wt, ignore_errors=True)
+                    except Exception:
+                        pass
             prev_status = task.status
             prev_pr = f"（上次 PR：{task.pr_url}）" if task.pr_url else ""
             self.store.append_user_note(
@@ -1105,6 +1198,13 @@ class Orchestrator:
                 pr_url=None,
                 rework_count=0,
                 last_diff_hash=None,
+                last_review_json=None,
+                audit_review_json=None,
+                release_review_json=None,
+                test_runs_json=None,
+                dev_session_id=None,
+                dev_session_model=None,
+                dev_session_at=None,
                 last_question=None,
                 error_message=None,
             )
@@ -1193,6 +1293,21 @@ class Orchestrator:
 
         if task.status == "NEEDS_USER":
             stage = task.paused_stage or "PLANNING"
+            if msg.resume_stage is not None:
+                requested_stage = str(msg.resume_stage).strip().upper()
+                allowed_stages = allowed_resume_stages_for_task(task, self.cfg.projects)
+                if requested_stage not in allowed_stages:
+                    self.notifier.post(
+                        role="supervisor",
+                        parent_message_id=task.root_message_id,
+                        text=(
+                            f"⚠️ `{task.id}` 当前不支持从 `{requested_stage}` 阶段恢复"
+                            f"（允许：{', '.join(allowed_stages) or '无'}）。"
+                        ),
+                        dedup_key=f"invalid-resume-{msg.message_id}",
+                    )
+                    return
+                stage = requested_stage
             # Legacy deploy post-merge retry: code is already merged, only re-run deploy!
             if stage == "RELEASING" and task.merged_sha and str(task.merged_sha).strip():
                 if normalized in _SKIP_RELEASE_WORDS:
@@ -1231,16 +1346,20 @@ class Orchestrator:
             else:
                 reply_text = msg.text.strip()
                 reply_norm = normalized
-            target_roles = [r for r in msg.mentioned_roles if r != "supervisor"]
-            target_role = target_roles[0] if target_roles else ""
-            if target_role == "audit" and task.head_sha:
-                stage = "AUDITING"
-            elif target_role == "dev":
-                stage = "DEVELOPING"
-            elif target_role == "release" and task.pr_url and not (
-                task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
-            ):
-                stage = "RELEASING"
+            if msg.resume_stage is not None:
+                target_role = ""
+            else:
+                target_roles = [r for r in msg.mentioned_roles if r != "supervisor"]
+                target_role = target_roles[0] if target_roles else ""
+                is_conflict_pause = (
+                    task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+                )
+                if target_role == "audit" and task.head_sha and not is_conflict_pause:
+                    stage = "AUDITING"
+                elif target_role == "dev" and task.project_id in self.cfg.projects and task.plan:
+                    stage = "DEVELOPING"
+                elif target_role == "release" and task.pr_url and not is_conflict_pause:
+                    stage = "RELEASING"
             if reply_norm not in {"retry", "继续", "resume"}:
                 self.store.append_user_note(task.id, f"{stage}@{target_role}" if target_role else stage, reply_text)
             self.registry.clear_cancel(task.id)
@@ -1488,6 +1607,26 @@ class Orchestrator:
             {"from": cur, "to": target, "reason": reason, "source": "manual_command"},
         )
         return updated, True, f"✅ 已将 `{task.id}` 档位从 `{cur}` {direction}为 `{target}`。"
+
+    def change_task_tier(self, task_id: str, target_tier: str) -> tuple[Task, bool, str]:
+        """Synchronously change task tier from Web/API for `AWAITING_GO` or unmerged `NEEDS_USER`."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            raise KeyError(f"task not found: {task_id}")
+        if task.status == "AWAITING_GO":
+            allow_downgrade = True
+        elif task.status == "NEEDS_USER" and not (task.merged_sha and str(task.merged_sha).strip()):
+            allow_downgrade = str(task.paused_stage or "PLANNING").strip().upper() == "PLANNING"
+        else:
+            raise ValueError(f"当前状态 `{task.status}` 不允许调整任务档位")
+
+        target = str(target_tier or "").strip().upper()
+        if target not in _TIER_RANK:
+            raise ValueError(f"无效档位 `{target_tier}`（仅支持 S / M / L）")
+        cur = task.effective_tier
+        if _TIER_RANK[target] < _TIER_RANK[cur] and not allow_downgrade:
+            raise ValueError(f"当前阶段不允许降档（降档仅在方案阶段有效，当前档位 `{cur}`）")
+        return self._apply_manual_tier_change(task, target, allow_downgrade=allow_downgrade)
 
     def _ensure_task_tier(
         self,
@@ -2777,6 +2916,9 @@ class Orchestrator:
                 # Independently run project tests (never trust model self-reports)
                 self.registry.set_activity(task_id, stage="dev", step_label=f"test-r{round_num}", activity="执行编排器独立测试")
                 test_report = run_project_tests(self.cfg, project, wt_path)
+                test_run_entry = self._record_test_run(
+                    task_id, project, test_report, round_num=round_num, stage="DEVELOPING"
+                )
                 last_diff_text = diff_text
                 last_test_report_text = test_report.output or test_report.summary
                 last_test_passed = test_report.passed
@@ -2792,7 +2934,12 @@ class Orchestrator:
                         "DEVELOPING",
                         "test_failed",
                         f"r{round_num} sha={head_sha[:8]} {test_report.summary}",
-                        {"dev": last_dev_result, "tests": test_report.summary, "_meta": _result_meta(dev_res)},
+                        {
+                            "dev": last_dev_result,
+                            "tests": test_report.summary,
+                            "test_run": test_run_entry,
+                            "_meta": _result_meta(dev_res),
+                        },
                     )
                     if task.rework_count >= self.cfg.pipeline.max_rework:
                         self._pause_for_user(
@@ -2862,7 +3009,12 @@ class Orchestrator:
                     "DEVELOPING",
                     "dev_done",
                     f"r{round_num} sha={head_sha[:8]} tests={test_report.passed} pr=#{pr_number}",
-                    {"dev": last_dev_result, "tests": test_report.summary, "_meta": _result_meta(dev_res)},
+                    {
+                        "dev": last_dev_result,
+                        "tests": test_report.summary,
+                        "test_run": test_run_entry,
+                        "_meta": _result_meta(dev_res),
+                    },
                 )
                 done_header = (
                     f"✅ 合并冲突已解决并通过测试（第 {round_num} 轮 · `{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）"
@@ -2908,6 +3060,7 @@ class Orchestrator:
                 if not last_diff_text and task.head_sha and base_sha:
                     _, last_diff_text, _ = commit_worktree_changes(self.cfg, wt_path, base_sha, f"{task_id}: resume")
                     tr = run_project_tests(self.cfg, project, wt_path)
+                    self._record_test_run(task_id, project, tr, round_num=round_num, stage="AUDITING")
                     last_test_report_text = tr.output or tr.summary
                     last_test_passed = tr.passed
 
@@ -2947,23 +3100,54 @@ class Orchestrator:
 
                 self._record_readonly_violation(task_id, "AUDITING", audit_role, audit_res, audit_ro_warnings)
                 ro_suffix = ("\n" + "\n".join(audit_ro_warnings)) if audit_ro_warnings else ""
-                audit_data = audit_res.data
-                self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
-                audit_payload = dict(audit_data)
-                audit_payload["_meta"] = _result_meta(audit_res)
-                self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_payload)
+                raw_audit_data = dict(audit_res.data)
+                model_verdict = str(raw_audit_data.get("status") or "unknown")
+                final_verdict = model_verdict
+                overridden_by_tests = False
+                blocking_issues = list(raw_audit_data.get("blocking_issues") or [])
+                non_blocking_notes = list(raw_audit_data.get("non_blocking_notes") or [])
 
-                verdict = audit_data.get("status")
+                # Hard guard: never approve if independent tests failed — compute BEFORE persisting!
+                if final_verdict == "approved" and not last_test_passed:
+                    final_verdict = "changes_requested"
+                    overridden_by_tests = True
+                    if "编排器独立测试未通过，禁止合并。" not in blocking_issues:
+                        blocking_issues.append("编排器独立测试未通过，禁止合并。")
+
+                audit_record: dict[str, Any] = {
+                    "status": final_verdict,
+                    "final_verdict": final_verdict,
+                    "model_verdict": model_verdict,
+                    "overridden_by_tests": overridden_by_tests,
+                    "test_passed": bool(last_test_passed),
+                    "stage": "AUDITING",
+                    "source": "audit",
+                    "round": round_num,
+                    "summary": str(raw_audit_data.get("summary") or ""),
+                    "blocking_issues": blocking_issues,
+                    "non_blocking_notes": non_blocking_notes,
+                    "question": str(raw_audit_data.get("question") or ""),
+                    "cli": str(getattr(audit_res, "cli", "") or ""),
+                    "model": str(getattr(audit_res, "model", "") or ""),
+                    "effort": str(getattr(audit_res, "effort", "") or ""),
+                    "duration_sec": getattr(audit_res, "duration_sec", 0.0),
+                }
+                audit_json = json.dumps(audit_record, ensure_ascii=False)
+                self.store.update_task(
+                    task_id,
+                    last_review_json=audit_json,
+                    audit_review_json=audit_json,
+                )
+                audit_payload = dict(audit_record)
+                audit_payload["_meta"] = _result_meta(audit_res)
+                self.store.log_event(task_id, "AUDITING", final_verdict, audit_record["summary"], audit_payload)
+
+                verdict = final_verdict
+                audit_data = audit_record
                 if verdict in ("needs_user", "blocked"):
                     q = audit_data.get("question") or audit_data.get("summary") or "审查发现需你决策的问题。"
                     self._pause_for_user(task_id, "AUDITING", "audit", f"{q}{ro_suffix}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
-
-                # Hard guard: never approve if independent tests failed!
-                if verdict == "approved" and not last_test_passed:
-                    verdict = "changes_requested"
-                    audit_data["status"] = "changes_requested"
-                    audit_data.setdefault("blocking_issues", []).append("编排器独立测试未通过，禁止合并。")
 
                 if verdict == "approved":
                     notes = audit_data.get("non_blocking_notes") or []
@@ -3073,8 +3257,19 @@ class Orchestrator:
                             continue
                         if rebased and new_sha:
                             rebased_test = run_project_tests(self.cfg, project, wt_path)
+                            rebased_round = max(task.dev_round, task.rework_count + 1)
+                            rebased_test_entry = self._record_test_run(
+                                task_id, project, rebased_test, round_num=rebased_round, stage="RELEASING"
+                            )
                             last_test_passed = rebased_test.passed
                             if not rebased_test.passed:
+                                self.store.log_event(
+                                    task_id,
+                                    "RELEASING",
+                                    "test_failed",
+                                    f"rebased ({new_sha[:8]}) {rebased_test.summary}",
+                                    {"tests": rebased_test.summary, "test_run": rebased_test_entry},
+                                )
                                 self._pause_for_user(
                                     task_id,
                                     "DEVELOPING",
@@ -3090,6 +3285,7 @@ class Orchestrator:
                                 "RELEASING",
                                 "rebased",
                                 f"rebased onto {project.default_branch} ({new_sha[:8]}), tests={rebased_test.summary}",
+                                {"test_run": rebased_test_entry},
                             )
                             self._post_notification(
                                 role="release",
@@ -3113,7 +3309,7 @@ class Orchestrator:
                         rel_prompt = build_release_prompt(
                             project=project,
                             plan=plan,
-                            audit_result=task.last_review or {},
+                            audit_result=task.audit_review or task.last_review or {},
                             head_sha=task.head_sha,
                             pr_url=task.pr_url,
                             test_passed=last_test_passed or (start_stage == "RELEASING"),
@@ -3154,7 +3350,46 @@ class Orchestrator:
                         for item in (rel_res.data.get("acceptance_checks") or [])
                         if str(item).strip()
                     ]
+                    rel_round = max(task.dev_round, task.rework_count + 1)
+                    rel_blocking = [
+                        str(item).strip()
+                        for item in (rel_res.data.get("blocking_issues") or [])
+                        if str(item).strip()
+                    ]
+                    rel_review_record: dict[str, Any] = {
+                        "status": str(rel_status or "unknown"),
+                        "final_verdict": str(rel_status or "unknown"),
+                        "model_verdict": str(rel_status or "unknown"),
+                        "stage": "RELEASING",
+                        "source": "release_acceptance",
+                        "round": rel_round,
+                        "project_kind": str(rel_res.data.get("project_kind") or ""),
+                        "summary": str(
+                            rel_res.data.get("risk_check")
+                            or rel_res.data.get("release_note")
+                            or rel_res.data.get("question")
+                            or ""
+                        ),
+                        "release_note": str(rel_res.data.get("release_note") or ""),
+                        "blocking_issues": rel_blocking,
+                        "acceptance_checks": acceptance_checks,
+                        "non_blocking_notes": [],
+                        "question": str(rel_res.data.get("question") or ""),
+                        "cli": str(getattr(rel_res, "cli", "") or ""),
+                        "model": str(getattr(rel_res, "model", "") or ""),
+                        "effort": str(getattr(rel_res, "effort", "") or ""),
+                        "duration_sec": getattr(rel_res, "duration_sec", 0.0),
+                    }
                     if rel_status == "ok" and "acceptance_checks" in rel_res.data and not acceptance_checks:
+                        rel_review_record["status"] = "blocked"
+                        rel_review_record["final_verdict"] = "blocked"
+                        rel_review_record["summary"] = (
+                            "发布前实测验收未提供任何执行证据（acceptance_checks 为空），已阻止盲目合并。"
+                        )
+                        self.store.update_task(
+                            task_id,
+                            release_review_json=json.dumps(rel_review_record, ensure_ascii=False),
+                        )
                         self._pause_for_user(
                             task_id,
                             "RELEASING",
@@ -3164,27 +3399,22 @@ class Orchestrator:
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
                     if rel_status == "changes_requested":
-                        blocking_issues = [
-                            str(item).strip()
-                            for item in (rel_res.data.get("blocking_issues") or [])
-                            if str(item).strip()
-                        ] or [
+                        blocking_issues = rel_blocking or [
                             str(rel_res.data.get("risk_check") or rel_res.data.get("question") or "发布前实测验收未通过")
                         ]
                         issues_md = "\n".join(f"  - {i}" for i in blocking_issues)
                         acceptance_feedback = {
+                            **rel_review_record,
                             "status": "changes_requested",
-                            "source": "release_acceptance",
-                            "project_kind": str(rel_res.data.get("project_kind") or ""),
+                            "final_verdict": "changes_requested",
                             "summary": str(rel_res.data.get("risk_check") or "发布前实测验收未通过"),
                             "blocking_issues": blocking_issues,
-                            "acceptance_checks": acceptance_checks,
-                            "non_blocking_notes": [],
-                            "question": "",
                         }
+                        rel_feedback_json = json.dumps(acceptance_feedback, ensure_ascii=False)
                         self.store.update_task(
                             task_id,
-                            last_review_json=json.dumps(acceptance_feedback, ensure_ascii=False),
+                            release_review_json=rel_feedback_json,
+                            last_review_json=rel_feedback_json,
                         )
                         rel_reject_payload = dict(rel_res.data)
                         rel_reject_payload["_meta"] = _result_meta(rel_res)
@@ -3222,6 +3452,10 @@ class Orchestrator:
                         bounce_to_dev = True
                         continue
 
+                    self.store.update_task(
+                        task_id,
+                        release_review_json=json.dumps(rel_review_record, ensure_ascii=False),
+                    )
                     if rel_status != "ok":
                         q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
                         self._pause_for_user(task_id, "RELEASING", "release", q)
