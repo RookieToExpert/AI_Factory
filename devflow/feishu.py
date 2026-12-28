@@ -199,6 +199,10 @@ class Notifier:
             role: BotSender(bcfg) for role, bcfg in feishu_cfg.bots.items()
         }
 
+    @property
+    def is_verbose(self) -> bool:
+        return getattr(self.cfg, "notify_mode", "concise") == "verbose"
+
     def post(
         self,
         *,
@@ -208,7 +212,10 @@ class Notifier:
         dedup_key: str,
         mention_owner: bool = False,
         fallback_url: str = "",
+        verbose_only: bool = False,
     ) -> None:
+        if verbose_only and not self.is_verbose:
+            return
         prefix = f'<at user_id="{self.cfg.owner_open_id}"></at> ' if mention_owner else ""
         full_text = prefix + text
         if (

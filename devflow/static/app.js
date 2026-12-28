@@ -4277,9 +4277,13 @@ async function renderModels(container) {
     </div>
   ` : "";
 
+  const feishuNotifyMode = String(overview.feishu_notify_mode || "concise").toLowerCase();
+  const feishuModeLabel = feishuNotifyMode === "verbose" ? "详细" : (feishuNotifyMode === "concise" ? "精简" : feishuNotifyMode);
+  const feishuStatusText = overview.feishu_enabled ? `OK 已启用 · ${feishuModeLabel}` : `未启用 · ${feishuModeLabel}`;
+
   container.innerHTML = `
     <div class="stats-row">
-      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${overview.feishu_enabled ? "OK 已启用" : "未启用"}</div></div>
+      <div class="stat-card"><div class="stat-label">飞书通知</div><div class="stat-value" style="font-size:18px">${esc(feishuStatusText)}</div></div>
       <div class="stat-card"><div class="stat-label">代理配置</div><div class="stat-value" style="font-size:18px">${overview.proxy_configured ? "OK 已配置" : "直连"}</div></div>
       <div class="stat-card"><div class="stat-label">磁盘剩余</div><div class="stat-value" style="font-size:18px">${esc(diskFreeGb)}</div></div>
       <div class="stat-card">

@@ -26,6 +26,8 @@ feishu:
   chat_id: oc_replace_with_your_group_chat_id
   owner_open_id: ou_replace_with_your_open_id
   require_mention: true
+  # 飞书话题通知模式：concise（默认，仅发送卡点、待确认方案、最终结论与用户主动消息回复）| verbose（全量过程播报）
+  notify_mode: concise
   bots:
     supervisor:
       name: supervisor

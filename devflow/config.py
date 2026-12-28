@@ -238,12 +238,28 @@ class PipelineConfig:
     pool_cooldown_max_sec: int = 86400
 
 
+FEISHU_NOTIFY_MODES: tuple[str, ...] = ("concise", "verbose")
+
+
 @dataclass(frozen=True)
 class FeishuConfig:
     chat_id: str
     owner_open_id: str
     require_mention: bool
     bots: dict[str, BotConfig]
+    notify_mode: str = "concise"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.notify_mode, str):
+            raise ValueError(
+                f"feishu.notify_mode must be one of {FEISHU_NOTIFY_MODES}, got: {self.notify_mode!r}"
+            )
+        mode = self.notify_mode.strip().lower()
+        if mode not in FEISHU_NOTIFY_MODES:
+            raise ValueError(
+                f"feishu.notify_mode must be one of {FEISHU_NOTIFY_MODES}, got: {self.notify_mode!r}"
+            )
+        object.__setattr__(self, "notify_mode", mode)
 
 
 @dataclass(frozen=True)
@@ -470,11 +486,14 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         role: BotConfig(role=role, name=b["name"], env_file=_expand(b["env_file"]))
         for role, b in raw["feishu"]["bots"].items()
     }
+    raw_notify_mode = raw["feishu"].get("notify_mode")
+    notify_mode = "concise" if raw_notify_mode is None else raw_notify_mode
     feishu = FeishuConfig(
         chat_id=raw["feishu"]["chat_id"],
         owner_open_id=raw["feishu"]["owner_open_id"],
         require_mention=bool(raw["feishu"].get("require_mention", True)),
         bots=bots,
+        notify_mode=notify_mode,
     )
     roles = {}
     for role, r in raw["roles"].items():

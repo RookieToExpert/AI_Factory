@@ -41,7 +41,7 @@ def test_tier_source_label_mapping():
 
 
 def test_triage_notifications_cover_all_sources_and_model_meta(tmp_path: Path):
-    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
 
     # 1. Model triage -> includes source label, model name, and duration
@@ -102,7 +102,7 @@ def test_triage_notifications_cover_all_sources_and_model_meta(tmp_path: Path):
 
 
 def test_triage_disabled_shows_default_label_and_fixed_reason(tmp_path: Path):
-    cfg = _cfg_with_tiering(tmp_path, triage=False, plan_review=False)
+    cfg = _cfg_with_tiering(tmp_path, triage=False, plan_review=False, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     runner = _RecordingRunner([_ok_plan()])
@@ -126,7 +126,7 @@ def test_triage_disabled_shows_default_label_and_fixed_reason(tmp_path: Path):
 
 def test_triage_failure_shows_fallback_label_and_error_reason(tmp_path: Path):
     # 1. Triage runner exception -> fallback with error message
-    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     runner = _RecordingRunner([
@@ -148,7 +148,7 @@ def test_triage_failure_shows_fallback_label_and_error_reason(tmp_path: Path):
     assert any("档位：M（分诊失败·兜底）· " in p["text"] for p in notifier.posts)
 
     # 2. Missing triage role -> fallback with missing role reason
-    cfg_no_role = _cfg_with_tiering(tmp_path / "norole", triage=True, plan_review=False, include_triage_role=False)
+    cfg_no_role = _cfg_with_tiering(tmp_path / "norole", triage=True, plan_review=False, include_triage_role=False, notify_mode="verbose")
     store2 = TaskStore(cfg_no_role.db_path)
     notifier2 = FakeNotifier(cfg_no_role.feishu)
     orch2 = Orchestrator(cfg_no_role, store2, notifier2, runner=_RecordingRunner([_ok_plan()]), registry=ProcessRegistry())
@@ -162,7 +162,7 @@ def test_triage_failure_shows_fallback_label_and_error_reason(tmp_path: Path):
 
 
 def test_plan_review_approve_and_revise_notifications_and_unique_dedup_keys(tmp_path: Path):
-    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
 
     # 1. Approve flow
@@ -234,7 +234,7 @@ def test_plan_review_approve_and_revise_notifications_and_unique_dedup_keys(tmp_
 
 def test_plan_review_skip_silent_for_tier_but_notified_for_fast_missing_or_error(tmp_path: Path):
     # 1. Tier M does not require review -> card marks unreviewed, NO standalone skip notification
-    cfg_m = _cfg_with_tiering(tmp_path / "m", triage=True, plan_review=True)
+    cfg_m = _cfg_with_tiering(tmp_path / "m", triage=True, plan_review=True, notify_mode="verbose")
     store_m = TaskStore(cfg_m.db_path)
     n_m = FakeNotifier(cfg_m.feishu)
     r_m = _RecordingRunner([
@@ -254,7 +254,7 @@ def test_plan_review_skip_silent_for_tier_but_notified_for_fast_missing_or_error
     assert any("未复核：M 档不需要复核" in p["text"] for p in n_m.posts)
 
     # 2. #fast preset (non-tier mode with plan_review=True) -> posts skip notification
-    cfg_fast = _cfg_with_tiering(tmp_path / "fast", triage=False, plan_review=True)
+    cfg_fast = _cfg_with_tiering(tmp_path / "fast", triage=False, plan_review=True, notify_mode="verbose")
     store_fast = TaskStore(cfg_fast.db_path)
     n_fast = FakeNotifier(cfg_fast.feishu)
     orch_fast = Orchestrator(cfg_fast, store_fast, n_fast, runner=_RecordingRunner([_ok_plan()]), registry=ProcessRegistry())
@@ -266,7 +266,7 @@ def test_plan_review_skip_silent_for_tier_but_notified_for_fast_missing_or_error
     assert skip_fast["text"] == "⏭ 跳过交叉复核：#fast 预设跳过复核"
 
     # 3. Missing plan_reviewer role -> posts skip notification
-    cfg_miss = _cfg_with_tiering(tmp_path / "miss", triage=False, plan_review=True, include_plan_reviewer=False)
+    cfg_miss = _cfg_with_tiering(tmp_path / "miss", triage=False, plan_review=True, include_plan_reviewer=False, notify_mode="verbose")
     store_miss = TaskStore(cfg_miss.db_path)
     n_miss = FakeNotifier(cfg_miss.feishu)
     orch_miss = Orchestrator(cfg_miss, store_miss, n_miss, runner=_RecordingRunner([_ok_plan()]), registry=ProcessRegistry())
@@ -278,7 +278,7 @@ def test_plan_review_skip_silent_for_tier_but_notified_for_fast_missing_or_error
     assert skip_miss["text"] == "⏭ 跳过交叉复核：未配置 plan_reviewer 角色"
 
     # 4. Reviewer exception -> posts start then skip notification
-    cfg_err = _cfg_with_tiering(tmp_path / "err", triage=True, plan_review=False)
+    cfg_err = _cfg_with_tiering(tmp_path / "err", triage=True, plan_review=False, notify_mode="verbose")
     store_err = TaskStore(cfg_err.db_path)
     n_err = FakeNotifier(cfg_err.feishu)
     r_err = _RecordingRunner([
@@ -302,6 +302,7 @@ def test_escalation_supplemental_review_posts_start_and_end_notifications(tmp_pa
         triage=True,
         plan_review=False,
         escalation=EscalationConfig(max_files_S=2, max_lines_S=20, max_files_M=4, max_lines_M=50),
+        notify_mode="verbose",
     )
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
@@ -444,3 +445,298 @@ assert.ok(cardXss.includes("&lt;script&gt;bad()&lt;/script&gt;"));
         subprocess.run(["node", "-e", node_script, str(READONLY_JS)], check=True, capture_output=True, text=True)
     except FileNotFoundError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Feishu notify_mode ("concise" default vs "verbose") tests
+# ---------------------------------------------------------------------------
+
+
+def test_feishu_notify_mode_config_defaults_validation_and_hot_reload(tmp_path: Path):
+    import pytest
+    import yaml
+
+    from devflow.config import BotConfig, FeishuConfig, load_config
+    from devflow.feishu import Notifier
+    from devflow.project_admin import reload_config_into
+
+    # Positional 4-arg construction remains 100% backward compatible and defaults to "concise"
+    bots = {"supervisor": BotConfig("supervisor", "sup", tmp_path / "sup.env")}
+    f_pos = FeishuConfig("oc_1", "ou_1", True, bots)
+    assert f_pos.notify_mode == "concise"
+    assert FeishuConfig("oc_1", "ou_1", True, bots, " VERBOSE ").notify_mode == "verbose"
+
+    for bad in ("quiet", "", "all", 123, True):
+        with pytest.raises(ValueError, match="notify_mode"):
+            FeishuConfig("oc_1", "ou_1", True, bots, bad)  # type: ignore[arg-type]
+
+    # Legacy config.yaml without notify_mode defaults to concise; invalid raises ValueError
+    cfg_path, cfg_init = _write_temp_config(tmp_path)
+    assert cfg_init.feishu.notify_mode == "concise"
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    raw["feishu"]["notify_mode"] = "verbose"
+    cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    store = TaskStore(cfg_init.db_path)
+    notifier = Notifier(cfg_init.feishu, enabled=False)
+    assert notifier.is_verbose is False
+    orch = Orchestrator(cfg_init, store, notifier, runner=_RecordingRunner([]), registry=ProcessRegistry())
+    reloaded = reload_config_into(orch, cfg_path)
+    assert reloaded.feishu.notify_mode == "verbose"
+    assert orch.cfg.feishu.notify_mode == "verbose"
+    assert orch.notifier.is_verbose is True
+
+    raw["feishu"]["notify_mode"] = "invalid_mode"
+    cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="notify_mode"):
+        load_config(cfg_path)
+
+
+def test_notifier_post_and_idle_reload_verbose_only_gate(tmp_path: Path):
+    from devflow.config import BotConfig, FeishuConfig
+    from devflow.deploy import schedule_idle_reload
+    from devflow.feishu import Notifier
+
+    bots = {"supervisor": BotConfig("supervisor", "sup", tmp_path / "sup.env"), "release": BotConfig("release", "rel", tmp_path / "rel.env")}
+
+    sent_concise: list[str] = []
+    n_concise = Notifier(FeishuConfig("oc_1", "ou_1", True, bots, "concise"), enabled=True)
+    n_concise._bots["release"].reply_thread = lambda mid, text, dk: sent_concise.append(dk) or "m1"  # type: ignore[method-assign]
+    n_concise.post(role="release", parent_message_id="om_1", text="noise", dedup_key="reload-ok-1", verbose_only=True)
+    n_concise.post(role="release", parent_message_id="om_1", text="alert", dedup_key="reload-fail-1", verbose_only=False)
+    assert sent_concise == ["reload-fail-1"]
+
+    sent_verbose: list[str] = []
+    n_verbose = Notifier(FeishuConfig("oc_1", "ou_1", True, bots, "verbose"), enabled=True)
+    n_verbose._bots["release"].reply_thread = lambda mid, text, dk: sent_verbose.append(dk) or "m1"  # type: ignore[method-assign]
+    n_verbose.post(role="release", parent_message_id="om_1", text="ok", dedup_key="reload-ok-1", verbose_only=True)
+    assert sent_verbose == ["reload-ok-1"]
+
+    # Verify deploy.schedule_idle_reload marks ONLY reload-ok as verbose_only=True
+    _, cfg = _write_temp_config(tmp_path)
+    proj = next(iter(cfg.projects.values()))
+    deploy_cfg = {
+        "type": "command",
+        "reload_when_idle_cmd": ["echo", "reload"],
+        "health_checks": [{"cmd": ["true"]}],
+    }
+    captured_popen: list[list[str]] = []
+    with patch("devflow.deploy.subprocess.Popen", side_effect=lambda argv, **kw: captured_popen.append(list(argv))):
+        scheduled = schedule_idle_reload(
+            cfg,
+            proj,
+            task_id="DF-TEST-1",
+            root_message_id="om_root",
+            merged_sha="abcdef123456",
+            deploy_cfg=deploy_cfg,
+        )
+    assert scheduled is True
+    helper_code = captured_popen[0][2]
+    assert "dedup_key=f'reload-ok-{sha[:8]}', verbose_only=True" in helper_code
+    assert "dedup_key=f'reload-fail-{sha[:8]}', mention_owner=True)" in helper_code
+    assert "dedup_key=f'reload-skip-{sha[:8]}')" in helper_code
+    assert "dedup_key=f'verify-fail-{sha[:8]}', mention_owner=True)" in helper_code
+
+
+def test_concise_mode_full_lifecycle_suppresses_noise_and_preserves_observability(tmp_path: Path):
+    from devflow.config import RoleConfig
+    from devflow.runners import PoolCooldownTracker, RunResult, format_pool_cooldown_reason
+
+    cfg = _cfg_with_tiering(tmp_path, triage=True, plan_review=False)
+    assert cfg.feishu.notify_mode == "concise"
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    tracker = PoolCooldownTracker(store=store)
+
+    revised_plan = {
+        **_ok_plan(),
+        "title": "Revised concise plan",
+        "review_responses": ["[采纳] #1 已补充测试"],
+    }
+    outcomes = [
+        {"tier": "L", "reason": "架构调整", "risk_flags": ["arch"]},
+        _ok_plan(),
+        {
+            "status": "revise",
+            "summary": "补测试",
+            "issues": [{"severity": "major", "point": "补单测", "evidence": "a.go", "suggestion": "加单测"}],
+        },
+        revised_plan,
+        # dev r1 -> test fails -> auto rework
+        _ok_dev("r1 initial"),
+        # dev r2 -> test passes -> audit rejects -> auto rework
+        _ok_dev("r2 fixed test"),
+        {"status": "changes_requested", "summary": "missing edge case", "blocking_issues": ["handle empty"], "non_blocking_notes": [], "question": ""},
+        # dev r3 -> test passes -> audit approves -> release hits merge conflict -> auto bounce
+        _ok_dev("r3 fixed audit"),
+        _ok_audit(),
+        # dev r4 (conflict fix) -> test passes -> audit approves -> release auto-syncs default -> merges
+        _ok_dev("r4 resolved conflict"),
+        _ok_audit(),
+        _ok_release(),
+    ]
+
+    class NoisyLifecycleRunner:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def run_structured(self, *, task_id, stage, role_cfg, prompt, schema, cwd, on_failover=None, on_heartbeat=None, **kwargs):
+            data = outcomes[self._idx]
+            self._idx += 1
+            if stage == "plan" and on_heartbeat is not None:
+                on_heartbeat(240, "reading repo")
+            if stage == "dev-r1" and on_failover is not None:
+                prev_cfg = RoleConfig("dev", "codex", "gpt-6.2-astra", "high", 60)
+                next_cfg = RoleConfig("dev", "agy", "gemini-4-carbon-high", "high", 60)
+                cd_entry, _ = tracker.record_rate_limit("codex", "gpt-6.2-astra", "Resets in 15 minutes", cfg.pipeline)
+                on_failover(prev_cfg, next_cfg, format_pool_cooldown_reason(cd_entry))
+                on_failover(prev_cfg, next_cfg, "capacity")
+            return RunResult(data=data, raw_output="{}", duration_sec=0.2, cli=role_cfg.cli, model=role_cfg.model, effort=role_cfg.effort)
+
+    orch = Orchestrator(cfg, store, notifier, runner=NoisyLifecycleRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-concise"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/concise", "base1")),
+        patch(
+            "devflow.pipeline.commit_worktree_changes",
+            side_effect=[
+                ("head1", "diff1", "hash1"),
+                ("head2", "diff2", "hash2"),
+                ("head3", "diff3", "hash3"),
+                ("head4", "diff4", "hash4"),
+            ],
+        ),
+        patch(
+            "devflow.pipeline.run_project_tests",
+            side_effect=[
+                TestReport(False, "FAIL TestA", "assertion failed"),
+                TestReport(True, "PASS", "ok"),
+                TestReport(True, "PASS", "ok"),
+                TestReport(True, "PASS", "ok"),
+                TestReport(True, "PASS", "ok"),
+            ],
+        ),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(88, "https://github.com/x/y/pull/88")),
+        patch(
+            "devflow.pipeline.rebase_worktree_onto_default",
+            side_effect=[RuntimeError("UU a.go 合并冲突"), (True, "head5", "base2")],
+        ),
+        patch("devflow.pipeline.push_worktree_branch"),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged88"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("concise-1", "rayctl refactor core"))
+        orch.handle_incoming(_msg("concise-go", "go", root_id="concise-1", mentioned=False))
+
+    task = store.find_by_thread_or_root(thread_id=None, root_id="concise-1", parent_id=None)
+    assert task is not None and task.status == "DONE"
+
+    # In concise mode, ONLY the plan-ready card and final release-done card are sent to Feishu
+    keys = [p["dedup_key"] for p in notifier.posts]
+    assert len(keys) == 2, f"unexpected Feishu notifications in concise mode: {keys}"
+    assert keys[0].startswith("plan-")
+    assert keys[1].startswith("release-done-")
+
+    # Full observability preserved in SQLite events and PoolCooldownTracker
+    event_kinds = {e["kind"] for e in store.list_events(task.id, limit=200)}
+    for expected_kind in ("triaged", "plan_review", "model_failover", "test_failed", "dev_done", "changes_requested", "merge_conflict", "merged_default", "done"):
+        assert expected_kind in event_kinds
+    assert any(c["pool_key"] == "codex" for c in tracker.list_active())
+
+
+def test_concise_mode_preserves_blockers_readonly_warnings_and_direct_user_replies(tmp_path: Path):
+    from devflow.readonly_guard import ReadOnlyViolation
+    from devflow.runners import RunResult
+    from devflow.web import start_web_server
+    from tests.test_web_console import _http_json
+
+    cfg = _cfg_with_tiering(tmp_path, triage=False, plan_review=False)
+    assert cfg.feishu.notify_mode == "concise"
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+
+    class ViolationRunner:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def run_structured(self, *, stage, role_cfg, **kwargs):
+            self.step += 1
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                return RunResult(_ok_dev(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("audit-"):
+                return RunResult(
+                    _ok_audit(),
+                    "{}",
+                    0.1,
+                    role_cfg.cli,
+                    role_cfg.model,
+                    role_cfg.effort,
+                    readonly_violation=ReadOnlyViolation(
+                        role="audit",
+                        cli=role_cfg.cli,
+                        model=role_cfg.model,
+                        stage=stage,
+                        directories=[str(tmp_path)],
+                        paths=["dirty.txt"],
+                        fully_reverted=True,
+                        repos=[],
+                    ),
+                )
+            return RunResult(
+                {"status": "needs_user", "release_note": "", "risk_check": "need confirmation", "question": "请确认是否继续发布"},
+                "{}",
+                0.1,
+                role_cfg.cli,
+                role_cfg.model,
+                role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=ViolationRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-ro"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/ro", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(99, "https://github.com/x/y/pull/99")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+    ):
+        orch.handle_incoming(_msg("ro-1", "rayctl check alerts"))
+        # Direct user queries / commands MUST still receive replies in concise mode
+        orch.handle_incoming(_msg("ro-help", "help"))
+        orch.handle_incoming(_msg("ro-status", "status", root_id="ro-1", mentioned=False))
+        orch.handle_incoming(_msg("ro-go", "go", root_id="ro-1", mentioned=False))
+
+    keys = [p["dedup_key"] for p in notifier.posts]
+    assert any(k.startswith("plan-") for k in keys)
+    assert any(k.startswith("help-") for k in keys)
+    assert any(k.startswith("status-") for k in keys)
+    # Audit passed WITH readonly violation -> MUST NOT be silenced
+    assert any(k.startswith("audit-pass-") for k in keys)
+    # NEEDS_USER pause -> MUST NOT be silenced
+    assert any(k.startswith("pause-RELEASING-") for k in keys)
+
+    # Cancel task -> MUST notify
+    task = store.find_by_thread_or_root(thread_id=None, root_id="ro-1", parent_id=None)
+    assert task is not None
+    orch.cancel_task(task.id, reason="测试终止")
+    assert any(p["dedup_key"] == f"cancelled-{task.id}" for p in notifier.posts)
+
+    # Web /api/overview exposes feishu_notify_mode
+    server = start_web_server(orch, host="127.0.0.1", port=0)
+    try:
+        status, overview, _headers = _http_json(f"{server.url}/api/overview")
+        assert status == 200
+        assert overview["feishu_notify_mode"] == "concise"
+    finally:
+        server.stop()
