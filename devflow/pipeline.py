@@ -125,6 +125,106 @@ _TRIVIAL_ACK_WORDS = frozenset({
 
 
 _WARM_DEV_SESSION_TTL_SEC = 600
+_STRUCTURED_NON_CONFLICT_REVIEW_SOURCES = frozenset({"rebase_test_failed", "test_failed", "release_acceptance"})
+
+
+def _build_merge_conflict_note(default_branch: str, detail: str, *, label: str = "冲突详情") -> str:
+    return (
+        f"合并队列检测到与最新 `origin/{default_branch}` 存在代码冲突（本地 `origin/{default_branch}` 引用已同步至最新）。"
+        f"请直接在当前工作区执行 `git merge origin/{default_branch}`（或 `git rebase origin/{default_branch}`）解决所有冲突，"
+        f"完整保留主干已有新功能和本任务改动，提交解决结果并跑通全部测试命令。\n\n{label}：\n{detail}"
+    )
+
+
+def _extract_conflict_note_from_review(review: dict[str, Any] | None) -> str:
+    """Return persisted rebase conflict note if review represents a pending rebase conflict."""
+    if not isinstance(review, dict):
+        return ""
+    if str(review.get("source") or "").strip() != "rebase_conflict":
+        return ""
+    if str(review.get("status") or "").strip() == "approved":
+        return ""
+    note = str(review.get("merge_conflict_note") or "").strip()
+    if note:
+        return note
+    issues = review.get("blocking_issues")
+    if isinstance(issues, list):
+        for item in issues:
+            text = str(item or "").strip()
+            if text:
+                return text
+    return str(review.get("summary") or "").strip()
+
+
+def _extract_test_output_from_review(review: dict[str, Any] | None) -> str:
+    """Return persisted orchestrator failed test output from review payload if present."""
+    if not isinstance(review, dict):
+        return ""
+    if str(review.get("status") or "").strip() == "approved":
+        return ""
+    return str(review.get("test_output") or "").strip()
+
+
+def _is_pending_rebase_conflict(task: Task) -> bool:
+    """Determine whether a task has an unresolved rebase conflict awaiting dev resolution."""
+    review = task.last_review
+    if isinstance(review, dict):
+        source = str(review.get("source") or "").strip()
+        if source == "rebase_conflict" and str(review.get("status") or "").strip() != "approved":
+            return True
+        if source in _STRUCTURED_NON_CONFLICT_REVIEW_SOURCES:
+            return False
+    last_q = (task.last_question or "").lower()
+    return "rebase" in last_q and "测试未通过" not in last_q
+
+
+def _build_test_failed_review(
+    existing_review: dict[str, Any] | None,
+    summary: str,
+    output: str,
+    *,
+    source: str = "test_failed",
+    preserve_existing_blocking: bool = True,
+) -> dict[str, Any]:
+    """Persist failed independent test output into last_review_json without losing active review/conflict blockers."""
+    truncated_output = (output or summary or "")[-4000:]
+    if (
+        preserve_existing_blocking
+        and isinstance(existing_review, dict)
+        and str(existing_review.get("status") or "").strip() != "approved"
+        and str(existing_review.get("source") or "").strip() not in {"test_failed", "rebase_test_failed"}
+        and (
+            existing_review.get("blocking_issues")
+            or str(existing_review.get("source") or "").strip() in {"rebase_conflict", "release_acceptance"}
+        )
+    ):
+        updated = dict(existing_review)
+        updated["status"] = "changes_requested"
+        updated["test_output"] = truncated_output
+        return updated
+    return {
+        "status": "changes_requested",
+        "source": source,
+        "summary": f"编排器独立测试未通过：{summary}",
+        "blocking_issues": [f"编排器独立测试未通过：{summary}"],
+        "non_blocking_notes": [],
+        "question": "",
+        "test_output": truncated_output,
+    }
+
+
+def _clear_stale_test_review_fields(existing_review: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Clear stale test-failure review state or test_output field once tests pass."""
+    if not isinstance(existing_review, dict):
+        return False, None
+    source = str(existing_review.get("source") or "").strip()
+    if source in {"test_failed", "rebase_test_failed"}:
+        return True, None
+    if "test_output" in existing_review:
+        cleaned = dict(existing_review)
+        cleaned.pop("test_output", None)
+        return True, json.dumps(cleaned, ensure_ascii=False)
+    return False, None
 
 
 def _eligible_warm_dev_session(task: Task, dev_role: RoleConfig, ttl_sec: int = _WARM_DEV_SESSION_TTL_SEC) -> str | None:
@@ -1131,6 +1231,7 @@ class Orchestrator:
                 pr_url=None,
                 rework_count=0,
                 last_diff_hash=None,
+                last_review_json=None,
                 last_question=None,
                 error_message=None,
             )
@@ -1264,7 +1365,7 @@ class Orchestrator:
             elif target_role == "dev":
                 stage = "DEVELOPING"
             elif target_role == "release" and task.pr_url and not (
-                task.paused_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
+                task.paused_stage == "DEVELOPING" and _is_pending_rebase_conflict(task)
             ):
                 stage = "RELEASING"
             if reply_norm not in {"retry", "继续", "resume"}:
@@ -1273,9 +1374,7 @@ class Orchestrator:
             # If paused after hitting max_rework, user guidance grants 1 fresh rework pass
             if stage == "DEVELOPING" and task.rework_count >= self.cfg.pipeline.max_rework:
                 self.store.update_task(task.id, rework_count=max(0, self.cfg.pipeline.max_rework - 1))
-            is_conflict_resume = (
-                stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower()
-            )
+            is_conflict_resume = stage == "DEVELOPING" and _is_pending_rebase_conflict(task)
             resume_text = (
                 f"🔀 `{task.id}` 已收到你的指示，将在原分支交由开发 Bot 解决与最新主干的合并冲突并复测..."
                 if is_conflict_resume
@@ -2645,17 +2744,23 @@ class Orchestrator:
         last_test_passed = False
         last_failed_test_output = ""
         merge_conflict_note = ""
-        if start_stage == "DEVELOPING" and "rebase" in (task.last_question or "").lower():
-            try:
-                with self._mirror_lock(project.id):
-                    ensure_clean_mirror(self.cfg, project)
-            except Exception:
-                pass
-            merge_conflict_note = (
-                f"合并队列检测到与最新 `origin/{project.default_branch}` 存在代码冲突（本地 `origin/{project.default_branch}` 引用已同步至最新）。"
-                f"请直接在当前工作区执行 `git merge origin/{project.default_branch}`（或 `git rebase origin/{project.default_branch}`）解决所有冲突，"
-                f"完整保留主干已有新功能和本任务改动，提交解决结果并跑通全部测试命令。\n\n上次失败详情：\n{task.last_question}"
-            )
+        if start_stage == "DEVELOPING":
+            if _is_pending_rebase_conflict(task):
+                try:
+                    with self._mirror_lock(project.id):
+                        ensure_clean_mirror(self.cfg, project)
+                except Exception:
+                    pass
+                merge_conflict_note = _extract_conflict_note_from_review(task.last_review)
+                if not merge_conflict_note:
+                    merge_conflict_note = _build_merge_conflict_note(
+                        project.default_branch,
+                        task.last_question or "",
+                        label="上次失败详情",
+                    )
+            saved_test_output = _extract_test_output_from_review(task.last_review)
+            if saved_test_output:
+                last_failed_test_output = saved_test_output
         prev_commit_sha: str | None = task.head_sha
         last_incremental_diff = ""
         extra_audit_review_notes = ""
@@ -2673,6 +2778,10 @@ class Orchestrator:
                 # the same round. Persist only after the model returns a completed
                 # development result below.
                 round_num = self._next_dev_round(task, persist=False)
+                if not merge_conflict_note:
+                    merge_conflict_note = _extract_conflict_note_from_review(task.last_review)
+                if not last_failed_test_output:
+                    last_failed_test_output = _extract_test_output_from_review(task.last_review)
                 is_conflict_round = bool(merge_conflict_note)
                 task = self.store.update_task(task_id, status="DEVELOPING", paused_stage=None)
                 dev_role, _, _ = self._resolve_role_for_tier(task, "dev", project)
@@ -2710,9 +2819,18 @@ class Orchestrator:
                             if is_conflict_round
                             else "继续当前工作区的开发任务，基于已有上下文和工作区改动补全剩余步骤、跑完项目测试并输出严格 JSON。"
                         ]
-                        if round_num > 1 and task.last_review:
-                            issues = "\n".join(f"- {i}" for i in task.last_review.get("blocking_issues", []))
-                            parts.append(f"审核打回意见（第 {round_num} 轮修复，必须逐条解决）：\n{issues}")
+                        review_data = task.last_review if isinstance(task.last_review, dict) else None
+                        review_status = str(review_data.get("status") or "").strip() if review_data else ""
+                        review_source = str(review_data.get("source") or "").strip() if review_data else ""
+                        if (
+                            round_num > 1
+                            and review_data
+                            and review_status != "approved"
+                            and not (merge_conflict_note and review_source == "rebase_conflict")
+                        ):
+                            issues = "\n".join(f"- {i}" for i in review_data.get("blocking_issues", []))
+                            if issues:
+                                parts.append(f"审核打回意见（第 {round_num} 轮修复，必须逐条解决）：\n{issues}")
                         if task.user_notes:
                             parts.append(f"用户最新补充：{task.user_notes[-1]['text']}")
                         if merge_conflict_note:
@@ -2720,7 +2838,7 @@ class Orchestrator:
                                 f"## 合并队列冲突自动修复（第 {round_num} 轮，必须先合入最新 origin/{project.default_branch} 并保留双方功能）\n"
                                 f"{merge_conflict_note[-4000:]}"
                             )
-                        if round_num > 1 and last_failed_test_output:
+                        if last_failed_test_output:
                             parts.append(
                                 f"## 编排器实测失败输出（第 {round_num} 轮修复，必须修复至全绿）\n"
                                 "以下是编排器在宿主机真实环境中运行项目测试命令后的失败输出，请直接定位根因并修复：\n"
@@ -2736,7 +2854,7 @@ class Orchestrator:
                             attempt=round_num,
                             memory_context=self.memory.compose_for("dev", task.project_id),
                             bot_name=dev_role.display_name, custom_system_prompt=dev_role.system_prompt,
-                            last_test_output=(last_failed_test_output[-4000:] if round_num > 1 else ""),
+                            last_test_output=(last_failed_test_output[-4000:] if last_failed_test_output else ""),
                             attachments=[str(p) for p in attach_paths],
                             merge_conflict_note=merge_conflict_note,
                         )
@@ -2837,17 +2955,31 @@ class Orchestrator:
                 last_test_passed = test_report.passed
 
                 if not test_report.passed:
+                    truncated_test_out = (test_report.output or test_report.summary)[-4000:]
+                    persisted_test_review = _build_test_failed_review(
+                        task.last_review,
+                        test_report.summary,
+                        truncated_test_out,
+                        source="test_failed",
+                        preserve_existing_blocking=True,
+                    )
                     task = self.store.update_task(
                         task_id,
                         head_sha=head_sha,
                         last_diff_hash=diff_hash,
+                        last_review_json=json.dumps(persisted_test_review, ensure_ascii=False),
                     )
                     self.store.log_event(
                         task_id,
                         "DEVELOPING",
                         "test_failed",
                         f"r{round_num} sha={head_sha[:8]} {test_report.summary}",
-                        {"dev": last_dev_result, "tests": test_report.summary, "_meta": _result_meta(dev_res)},
+                        {
+                            "dev": last_dev_result,
+                            "tests": test_report.summary,
+                            "output": truncated_test_out,
+                            "_meta": _result_meta(dev_res),
+                        },
                     )
                     if task.rework_count >= self.cfg.pipeline.max_rework:
                         self._pause_for_user(
@@ -2856,7 +2988,7 @@ class Orchestrator:
                             "dev",
                             f"🛑 已达最大返工上限（{self.cfg.pipeline.max_rework} 轮），编排器实测仍未通过。\n"
                             f"实测摘要：{test_report.summary}\n"
-                            f"失败输出：\n{(test_report.output or test_report.summary)[-4000:]}",
+                            f"失败输出：\n{truncated_test_out}",
                         )
                         return self.store.get_task(task_id)  # type: ignore[return-value]
 
@@ -2905,13 +3037,16 @@ class Orchestrator:
                     self._pause_for_user(task_id, "DEVELOPING", "dev", f"推送分支或创建 PR 失败：{exc}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
 
-                task = self.store.update_task(
-                    task_id,
-                    head_sha=head_sha,
-                    last_diff_hash=diff_hash,
-                    pr_number=pr_number,
-                    pr_url=pr_url,
-                )
+                dev_done_updates: dict[str, Any] = {
+                    "head_sha": head_sha,
+                    "last_diff_hash": diff_hash,
+                    "pr_number": pr_number,
+                    "pr_url": pr_url,
+                }
+                should_clean_review, cleaned_review_json = _clear_stale_test_review_fields(task.last_review)
+                if should_clean_review:
+                    dev_done_updates["last_review_json"] = cleaned_review_json
+                task = self.store.update_task(task_id, **dev_done_updates)
                 self.store.log_event(
                     task_id,
                     "DEVELOPING",
@@ -3002,23 +3137,27 @@ class Orchestrator:
 
                 self._record_readonly_violation(task_id, "AUDITING", audit_role, audit_res, audit_ro_warnings)
                 ro_suffix = ("\n" + "\n".join(audit_ro_warnings)) if audit_ro_warnings else ""
-                audit_data = audit_res.data
+                audit_data = dict(audit_res.data)
+                verdict = audit_data.get("status")
+                # Hard guard: never approve if independent tests failed!
+                if verdict == "approved" and not last_test_passed:
+                    verdict = "changes_requested"
+                    audit_data["status"] = "changes_requested"
+                    issues_list = list(audit_data.get("blocking_issues") or [])
+                    issues_list.append("编排器独立测试未通过，禁止合并。")
+                    audit_data["blocking_issues"] = issues_list
+                    if last_test_report_text:
+                        audit_data["test_output"] = last_test_report_text[-4000:]
+
                 self.store.update_task(task_id, last_review_json=json.dumps(audit_data, ensure_ascii=False))
                 audit_payload = dict(audit_data)
                 audit_payload["_meta"] = _result_meta(audit_res)
                 self.store.log_event(task_id, "AUDITING", audit_data.get("status", "unknown"), audit_data.get("summary", ""), audit_payload)
 
-                verdict = audit_data.get("status")
                 if verdict in ("needs_user", "blocked"):
                     q = audit_data.get("question") or audit_data.get("summary") or "审查发现需你决策的问题。"
                     self._pause_for_user(task_id, "AUDITING", "audit", f"{q}{ro_suffix}")
                     return self.store.get_task(task_id)  # type: ignore[return-value]
-
-                # Hard guard: never approve if independent tests failed!
-                if verdict == "approved" and not last_test_passed:
-                    verdict = "changes_requested"
-                    audit_data["status"] = "changes_requested"
-                    audit_data.setdefault("blocking_issues", []).append("编排器独立测试未通过，禁止合并。")
 
                 if verdict == "approved":
                     notes = audit_data.get("non_blocking_notes") or []
@@ -3098,7 +3237,22 @@ class Orchestrator:
                                 )
                         except Exception as exc:
                             self.store.log_event(task_id, "RELEASING", "rebase_conflict", str(exc)[:300])
+                            merge_conflict_note = _build_merge_conflict_note(
+                                project.default_branch,
+                                str(exc),
+                                label="冲突详情",
+                            )
+                            conflict_review = {
+                                "status": "changes_requested",
+                                "source": "rebase_conflict",
+                                "summary": f"合并队列与最新 {project.default_branch} 存在代码冲突，需解决冲突并复测",
+                                "blocking_issues": [merge_conflict_note],
+                                "non_blocking_notes": [],
+                                "question": "",
+                            }
+                            conflict_review_json = json.dumps(conflict_review, ensure_ascii=False)
                             if task.rework_count >= self.cfg.pipeline.max_rework:
+                                self.store.update_task(task_id, last_review_json=conflict_review_json)
                                 self._pause_for_user(
                                     task_id,
                                     "DEVELOPING",
@@ -3107,11 +3261,10 @@ class Orchestrator:
                                 )
                                 return self.store.get_task(task_id)  # type: ignore[return-value]
                             new_rework = task.rework_count + 1
-                            self.store.update_task(task_id, rework_count=new_rework)
-                            merge_conflict_note = (
-                                f"合并队列检测到与最新 `origin/{project.default_branch}` 存在代码冲突（本地 `origin/{project.default_branch}` 引用已同步至最新）。"
-                                f"请直接在当前工作区执行 `git merge origin/{project.default_branch}`（或 `git rebase origin/{project.default_branch}`）解决所有冲突，"
-                                f"完整保留主干已有新功能和本任务改动，提交解决结果并跑通全部测试命令。\n\n冲突详情：\n{exc}"
+                            task = self.store.update_task(
+                                task_id,
+                                rework_count=new_rework,
+                                last_review_json=conflict_review_json,
                             )
                             self._post_notification(
                                 role="release",
@@ -3130,13 +3283,33 @@ class Orchestrator:
                             rebased_test = run_project_tests(self.cfg, project, wt_path)
                             last_test_passed = rebased_test.passed
                             if not rebased_test.passed:
+                                truncated_rebased_out = (rebased_test.output or rebased_test.summary)[-4000:]
+                                rebased_test_review = _build_test_failed_review(
+                                    None,
+                                    rebased_test.summary,
+                                    truncated_rebased_out,
+                                    source="rebase_test_failed",
+                                    preserve_existing_blocking=False,
+                                )
+                                rebased_test_review["summary"] = (
+                                    f"合并队列自动 rebase 到最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
+                                )
+                                rebased_test_review["blocking_issues"] = [
+                                    f"自动 rebase 到最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
+                                ]
+                                task = self.store.update_task(
+                                    task_id,
+                                    head_sha=new_sha,
+                                    base_sha=new_base or task.base_sha,
+                                    last_review_json=json.dumps(rebased_test_review, ensure_ascii=False),
+                                )
                                 self._pause_for_user(
                                     task_id,
                                     "DEVELOPING",
                                     "release",
                                     f"🛑 合并队列自动 rebase 到最新 `{project.default_branch}` 后测试未通过，已阻止合并。\n"
                                     f"实测摘要：{rebased_test.summary}\n"
-                                    f"失败输出：\n{(rebased_test.output or rebased_test.summary)[-4000:]}",
+                                    f"失败输出：\n{truncated_rebased_out}",
                                 )
                                 return self.store.get_task(task_id)  # type: ignore[return-value]
                             task = self.store.update_task(task_id, head_sha=new_sha, base_sha=new_base or task.base_sha)

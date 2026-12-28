@@ -277,7 +277,7 @@ eval(source.slice(source.indexOf("function navigateToHistory"), source.indexOf("
   assert.equal((emptyBody.match(/class="section-empty"/g) || []).length, 3);
   assert.ok(emptyBody.includes("当前无待处理任务"));
   assert.ok(emptyBody.includes("当前无正在运行的 Agent 任务"));
-  assert.ok(emptyBody.includes("暂无最近完成的任务"));
+  assert.ok(emptyBody.includes("暂无最近结束的任务"));
   assert.ok(!emptyBody.includes("load-terminal"));
 
   // 2. Populated workbench: attention merges AWAITING_GO + NEEDS_USER, running shows 7 real elements, recent capped at 5, XSS escaped
@@ -651,9 +651,10 @@ eval(source.slice(source.indexOf("async function renderDrawerBody"), source.inde
 def test_token_ui_views_and_deep_link_allowlists():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     js = (STATIC / "app.js").read_text(encoding="utf-8")
-    # 1. Drawer has Token 明细 tab and both deep-link allowlists include "tokens"
+    # 1. Drawer has Token 明细 tab and single KNOWN_DRAWER_SUBS allowlist includes "tokens"
     assert 'data-sub="tokens"' in html
-    assert js.count('["plan", "logs", "diff", "events", "tokens"]') == 2
+    assert 'const KNOWN_DRAWER_SUBS = new Set(["plan", "logs", "diff", "events", "tokens"])' in js
+    assert "KNOWN_DRAWER_SUBS.has(" in js
     # 2. Old Models & System legacy counter columns are removed from app.js
     models_slice = js[js.index("async function renderModels"):js.index("/* ==================== BOOTSTRAP")]
     for old_col in ("启动次数", "满载次数", "同会话续跑", "切模型次数"):
@@ -1734,6 +1735,525 @@ eval(source.slice(source.indexOf("function renderDrawerActions("), source.indexO
 });
 '''
     subprocess.run(["node", "-e", script, str(STATIC / "app.js")], check=True)
+
+
+def test_css_variables_all_defined_in_dark_and_light_themes():
+    """Every var(--*) referenced across styles.css, index.html, and app.js must be defined in :root."""
+    css = (STATIC / "styles.css").read_text(encoding="utf-8")
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+
+    root_match = re.search(r":root\{([^}]+)\}", css)
+    light_match = re.search(r"html\[data-theme=light\]\{([^}]+)\}", css)
+    assert root_match and light_match
+    root_vars = set(re.findall(r"(--[a-zA-Z0-9-]+)\s*:", root_match.group(1)))
+    light_vars = set(re.findall(r"(--[a-zA-Z0-9-]+)\s*:", light_match.group(1)))
+
+    referenced = set(re.findall(r"var\(\s*(--[a-zA-Z0-9-]+)", css + "\n" + html + "\n" + js))
+    assert referenced
+    missing = referenced - root_vars
+    assert not missing, f"Undefined CSS variables referenced: {sorted(missing)}"
+    # Ensure legacy undefined tokens are completely removed
+    for legacy_var in ("--accent", "--panel", "--panel-2"):
+        assert legacy_var not in referenced
+    # Every theme color token defined in light theme must exist in root, and key palette tokens must exist in light theme
+    assert light_vars.issubset(root_vars)
+    for color_tok in ("--bg", "--surface-1", "--surface-2", "--line", "--line-strong", "--text", "--text-2", "--signal", "--run", "--ok", "--danger"):
+        assert color_tok in root_vars and color_tok in light_vars
+
+
+def test_routing_deeplink_login_recovery_single_render_and_logout_cleanup_in_node():
+    """Verify unauthenticated query/hash deep-link recovery after login, localStorage restore, #/invalid fallback, single render, and logout/401 SSE cleanup."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+let currentUrl = new URL("http://127.0.0.1:8787/?task=DF-1225-001&sub=logs");
+const hashListeners = [];
+const window = {
+  location: {
+    get href() { return currentUrl.href; },
+    get search() { return currentUrl.search; },
+    get hash() { return currentUrl.hash; },
+    set hash(v) {
+      const next = v ? (v.startsWith("#") ? v : "#" + v) : "";
+      if (currentUrl.hash === next) return;
+      currentUrl.hash = next;
+      for (const fn of hashListeners) fn();
+    },
+  },
+  history: {
+    replaceState(_s, _t, url) {
+      currentUrl = new URL(url.href || String(url), currentUrl.href);
+    },
+  },
+  addEventListener(name, fn) {
+    if (name === "hashchange") hashListeners.push(fn);
+  },
+};
+const document = { visibilityState: "visible" };
+const storage = new Map([["devflow-tab", "projects"]]);
+const localStorage = {
+  getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem(k, v) { storage.set(k, String(v)); },
+};
+
+const state = {
+  tab: "tasks",
+  theme: "dark",
+  auth: { authenticated: false, auth_required: true, is_local: false, lan_urls: [] },
+  projects: [{ id: "rayctl", label: "rayctl" }],
+  bots: [{ id: "dev" }],
+  workflows: [{ id: "standard_delivery" }],
+  scheduleMeta: { timezone: "Asia/Shanghai" },
+  drawerTaskId: null,
+  drawerSub: "plan",
+  selectedLogFile: "a.log",
+  logCursor: { file: "a.log", nextBefore: 100, hasMore: true },
+  sse: null,
+  boardVersion: "v1",
+  boardScopeKey: "*",
+  activeTaskCount: 1,
+  queuedTaskCount: 0,
+  lastBoard: { tasks: [{ id: "DF-1" }] },
+  drawerDrafts: new Map([["DF-1", "secret draft"]]),
+  drawerSignature: "sig",
+  drawerEventId: 10,
+};
+
+function makeEl(id, hidden = true) {
+  const cls = new Set(hidden ? ["hidden"] : []);
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    dataset: {},
+    classList: {
+      add(c) { cls.add(c); },
+      remove(c) { cls.delete(c); },
+      toggle(c, force) { if (force) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+  };
+}
+const nodes = {
+  "#content": makeEl("content", false),
+  "#drawer": makeEl("drawer", false),
+  "#drawer-backdrop": makeEl("drawer-backdrop", false),
+  "#drawer-title": makeEl("drawer-title", false),
+  "#drawer-meta": makeEl("drawer-meta", false),
+  "#drawer-actions": makeEl("drawer-actions", false),
+  "#drawer-body": makeEl("drawer-body", false),
+  "#modal-backdrop": makeEl("modal-backdrop", true),
+  "#modal-body": makeEl("modal-body", false),
+  "#confirm-backdrop": makeEl("confirm-backdrop", true),
+  "#login-overlay": makeEl("login-overlay", true),
+  "#login-token": makeEl("login-token", false),
+  "#login-error": makeEl("login-error", true),
+  "#login-form": makeEl("login-form", false),
+  "#btn-refresh": makeEl("btn-refresh", false),
+  "#btn-theme": makeEl("btn-theme", false),
+  "#btn-logout": makeEl("btn-logout", false),
+  "#drawer-close": makeEl("drawer-close", false),
+  "#modal-close": makeEl("modal-close", false),
+  "#page-title": makeEl("page-title", false),
+  "#lan-box": makeEl("lan-box", false),
+  "#health-badge": makeEl("health-badge", false),
+};
+const navButtons = ["tasks", "history", "projects", "bots", "workflows", "memory", "schedules", "models"].map((tab) => {
+  const btn = makeEl(`nav-${tab}`, false);
+  btn.dataset.tab = tab;
+  btn.setAttribute = () => {};
+  return btn;
+});
+const $ = (sel) => nodes[sel] || null;
+const $$ = (sel) => (sel === "#nav button" ? navButtons : []);
+const esc = String;
+const TAB_TITLES = { tasks: "工作台", history: "任务历史", projects: "项目中心", bots: "Bot 中心", workflows: "工作流编排", memory: "记忆与规范", schedules: "定时任务", models: "模型与系统" };
+const overlayStack = [{ el: nodes["#drawer"] }];
+const closeOverlay = (el) => {
+  const idx = overlayStack.findIndex((e) => e.el === el);
+  if (idx >= 0) overlayStack.splice(idx, 1);
+  el.classList.add("hidden");
+};
+const closeModal = () => closeOverlay(nodes["#modal-backdrop"]);
+const bindBackdropDismiss = () => {};
+const withBusy = (_b, fn) => fn();
+const toast = () => {};
+const applyTheme = () => {};
+let boardPollStopped = 0;
+let liveTickStopped = 0;
+const stopBoardPoll = () => { boardPollStopped += 1; };
+const stopLiveTicker = () => { liveTickStopped += 1; };
+const scheduleBoardPoll = () => {};
+let loginShown = 0;
+const showLogin = () => { loginShown += 1; nodes["#login-overlay"].classList.remove("hidden"); };
+const hideLogin = () => { nodes["#login-overlay"].classList.add("hidden"); };
+
+const opened = [];
+const openTaskDrawer = async (id, sub) => {
+  opened.push({ id, sub, tab: state.tab });
+  state.drawerTaskId = id;
+  state.drawerSub = sub;
+  nodes["#drawer"].classList.remove("hidden");
+};
+const renderedTabs = [];
+const renderTasks = async () => { renderedTabs.push("tasks"); };
+const renderHistory = async () => { renderedTabs.push("history"); };
+const renderProjects = async () => { renderedTabs.push("projects"); };
+const renderBots = async () => { renderedTabs.push("bots"); };
+const renderWorkflows = async () => { renderedTabs.push("workflows"); };
+const renderMemory = async () => { renderedTabs.push("memory"); };
+const renderSchedules = async () => { renderedTabs.push("schedules"); };
+const renderModels = async () => { renderedTabs.push("models"); };
+
+let authOk = false;
+let fetchImpl = async (path) => {
+  if (path === "/api/auth/status") return { status: 200, ok: true, text: async () => JSON.stringify({ authenticated: authOk, auth_required: true, is_local: false, lan_urls: [] }) };
+  if (path === "/api/auth/login") { authOk = true; return { status: 200, ok: true, text: async () => '{"authenticated":true}' }; }
+  if (path === "/api/auth/logout") { authOk = false; return { status: 200, ok: true, text: async () => '{"authenticated":false}' }; }
+  return { status: 401, ok: false, text: async () => '{"error":"auth"}' };
+};
+const fetch = (...args) => fetchImpl(...args);
+
+eval([
+  source.slice(source.indexOf("function parseHash"), source.indexOf("\nconst initialHash")),
+  source.slice(source.indexOf("async function api("), source.indexOf("function applyTheme")),
+  source.slice(source.indexOf("function stopSSE("), source.indexOf("function stopLiveTicker")),
+  source.slice(source.indexOf("function navigateToTab("), source.indexOf("async function renderTasks")),
+  source.slice(source.indexOf("async function applyRouteAndRender"), source.lastIndexOf("applyTheme();")),
+].join("\n"));
+
+bindGlobalEvents();
+
+(async () => {
+  // 1. Unauthenticated visit to /?task=DF-1225-001&sub=logs -> shows login, after login opens target drawer ONCE
+  assert.equal(await loadAuthAndChrome(), false);
+  assert.equal(opened.length, 0);
+  nodes["#login-token"].value = "tok";
+  await nodes["#login-form"].onsubmit({ preventDefault() {}, target: { querySelector: () => ({}) } });
+  assert.deepEqual(renderedTabs, ["tasks"]);
+  assert.deepEqual(opened, [{ id: "DF-1225-001", sub: "logs", tab: "tasks" }]);
+
+  // 2. Unauthenticated visit to #/tasks/DF-1225-002/plan -> after login opens DF-1225-002 on plan ONCE
+  opened.length = 0;
+  renderedTabs.length = 0;
+  authOk = false;
+  currentUrl = new URL("http://127.0.0.1:8787/#/tasks/DF-1225-002/plan");
+  assert.equal(await loadAuthAndChrome(), false);
+  nodes["#login-token"].value = "tok";
+  await nodes["#login-form"].onsubmit({ preventDefault() {}, target: { querySelector: () => ({}) } });
+  assert.deepEqual(renderedTabs, ["tasks"]);
+  assert.deepEqual(opened, [{ id: "DF-1225-002", sub: "plan", tab: "tasks" }]);
+
+  // 3. No hash visit to / restores localStorage valid tab ("projects")
+  renderedTabs.length = 0;
+  opened.length = 0;
+  currentUrl = new URL("http://127.0.0.1:8787/");
+  storage.set("devflow-tab", "projects");
+  await applyRouteAndRender();
+  assert.equal(state.tab, "projects");
+  assert.deepEqual(renderedTabs, ["projects"]);
+  assert.equal(opened.length, 0);
+
+  // 4. Invalid hash #/invalid falls back to tasks (NOT models) and normalizes URL
+  renderedTabs.length = 0;
+  currentUrl = new URL("http://127.0.0.1:8787/#/invalid");
+  await applyRouteAndRender();
+  assert.equal(state.tab, "tasks");
+  assert.deepEqual(renderedTabs, ["tasks"]);
+  assert.equal(currentUrl.hash, "#/tasks");
+  // render() itself also guards unknown state.tab
+  renderedTabs.length = 0;
+  state.tab = "totally_unknown";
+  await render();
+  assert.equal(state.tab, "tasks");
+  assert.deepEqual(renderedTabs, ["tasks"]);
+
+  // 5. Sidebar click switches tab via single path -> strictly 1 render() call
+  renderedTabs.length = 0;
+  const histBtn = navButtons.find((b) => b.dataset.tab === "history");
+  histBtn.onclick();
+  assert.equal(state.tab, "history");
+  assert.equal(currentUrl.hash, "#/history");
+  assert.deepEqual(renderedTabs, ["history"]);
+
+  // 6. Logout closes EventSource and clears in-memory state
+  let sseClosed = 0;
+  state.sse = { close() { sseClosed += 1; } };
+  state.lastBoard = { tasks: [{ id: "secret" }] };
+  state.projects = [{ id: "p1" }];
+  state.drawerDrafts.set("DF-1", "draft");
+  nodes["#content"].innerHTML = "sensitive dom";
+  await nodes["#btn-logout"].onclick();
+  assert.equal(sseClosed, 1);
+  assert.equal(state.sse, null);
+  assert.equal(state.lastBoard, null);
+  assert.deepEqual(state.projects, []);
+  assert.equal(state.drawerDrafts.size, 0);
+  assert.equal(nodes["#content"].innerHTML, "");
+
+  // 7. 401 response also closes EventSource, clears state, and preserves deep-link URL
+  let sseClosed401 = 0;
+  state.sse = { close() { sseClosed401 += 1; } };
+  state.lastBoard = { tasks: [{ id: "secret2" }] };
+  currentUrl = new URL("http://127.0.0.1:8787/?task=DF-999&sub=diff");
+  await assert.rejects(api("/api/board"), /登录/);
+  assert.equal(sseClosed401, 1);
+  assert.equal(state.sse, null);
+  assert.equal(state.lastBoard, null);
+  assert.equal(currentUrl.search, "?task=DF-999&sub=diff");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_workbench_stats_history_tz_logs_pagination_and_schedules_ui_in_node():
+    """Verify workbench stat card totals, navigateToHistory reset, UTC+8 localDateBoundsToUtc, static/SSE logs pagination, and schedules meta UI."""
+    import os
+
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("const STATUS_META"), source.indexOf("function parseHash")));
+eval(source.slice(source.indexOf("function parseHash"), source.indexOf("\nconst initialHash")));
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("function fmtTime("), source.indexOf("let toastTimer")));
+
+// 1. localDateBoundsToUtc in Asia/Shanghai (UTC+8)
+const bounds = localDateBoundsToUtc("2026-12-25", "2026-12-25");
+assert.equal(bounds.tsFrom, "2026-12-24T16:00:00Z");
+assert.equal(bounds.tsTo, "2026-12-25T16:00:00Z");
+const taskUrl = buildTaskListUrl({ scope: "terminal", tsFrom: bounds.tsFrom, tsTo: bounds.tsTo });
+assert.ok(taskUrl.includes("ts_from=2026-12-24T16%3A00%3A00Z"));
+assert.ok(taskUrl.includes("ts_to=2026-12-25T16%3A00%3A00Z"));
+
+// 2. Workbench stat cards: attention = AWAITING_GO + AWAITING_RELEASE + NEEDS_USER; terminal card = 累计结束 across 4 terminal statuses
+eval(source.slice(source.indexOf("function boardStatsHtml("), source.indexOf("function bindTaskCards")));
+const statsHtml = boardStatsHtml({
+  counts: { PLANNING: 1, AWAITING_GO: 2, AWAITING_RELEASE: 1, NEEDS_USER: 3, DONE: 5, RELEASE_FAILED: 2, FAILED: 1, CANCELLED: 4 },
+  active_tasks: 1,
+  queued_tasks: 0,
+  attention_tasks: 6,
+  terminal_total: 12,
+  project_count: 2,
+  schedule_count: 1,
+});
+assert.ok(statsHtml.includes("待确认方案 2 · 待发布 1 · 阻塞待介入 3"));
+assert.ok(statsHtml.includes("累计结束"));
+assert.ok(statsHtml.includes(">12<"));
+assert.ok(statsHtml.includes("已完成 5 · 发布失败 2 · 失败 1 · 已取消 4"));
+assert.ok(!statsHtml.includes("累计完成"));
+
+// 3. navigateToHistory clears residual search/date filters and navigates to terminal status
+let hashVal = "#/tasks";
+const window = {
+  location: {
+    get hash() { return hashVal; },
+    set hash(v) { hashVal = v.startsWith("#") ? v : "#" + v; },
+  },
+};
+const localStorage = { setItem() {} };
+const state = {
+  tab: "tasks",
+  projectFilter: "rayctl",
+  historyStatus: "DONE",
+  historyProject: "old",
+  historyQuery: "stale keyword",
+  historyDays: "7",
+  historyDateFrom: "2026-01-01",
+  historyDateTo: "2026-01-02",
+  historyPage: 4,
+  drawerTaskId: "T-TERM",
+  drawerSub: "logs",
+  drawerBodyRequest: 0,
+  selectedLogFile: "",
+  rawLogs: false,
+  autoScroll: true,
+  sse: null,
+  logCursor: null,
+  scheduleMeta: null,
+  projects: [],
+};
+const render = () => {};
+const closeDrawer = () => {};
+eval([
+  source.slice(source.indexOf("function parseHash"), source.indexOf("\nconst initialHash")),
+  source.slice(source.indexOf("function navigateToTab("), source.indexOf("async function renderTasks")),
+].join("\n"));
+navigateToHistory({ status: "terminal", projectId: "rayctl" });
+assert.equal(hashVal, "#/history");
+assert.equal(state.historyStatus, "terminal");
+assert.equal(state.historyProject, "rayctl");
+assert.equal(state.historyQuery, "");
+assert.equal(state.historyDays, "");
+assert.equal(state.historyDateFrom, "");
+assert.equal(state.historyDateTo, "");
+assert.equal(state.historyPage, 1);
+
+// 4. Terminal task logs use GET /api/tasks/<id>/logs (NO EventSource) + "加载更早日志" prepends and preserves scroll position
+function makeDomNode(tag = "div") {
+  const cls = new Set();
+  const children = [];
+  let textVal = "";
+  return {
+    tag,
+    children,
+    childNodes: children,
+    get textContent() { return textVal; },
+    set textContent(v) { textVal = String(v ?? ""); children.length = 0; },
+    innerHTML: "",
+    scrollTop: 0,
+    get scrollHeight() { return children.length * 20; },
+    get firstChild() { return children[0] || null; },
+    appendChild(n) { children.push(n); return n; },
+    insertBefore(n, ref) {
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx >= 0) children.splice(idx, 0, n);
+      else children.unshift(n);
+      return n;
+    },
+    removeChild(n) {
+      const idx = children.indexOf(n);
+      if (idx >= 0) children.splice(idx, 1);
+    },
+    classList: {
+      toggle(c, force) { if (force) cls.add(c); else cls.delete(c); },
+      contains(c) { return cls.has(c); },
+    },
+    disabled: false,
+  };
+}
+const document = { createElement: (t) => makeDomNode(t) };
+const termEl = makeDomNode("div");
+const olderBtn = makeDomNode("button");
+olderBtn.classList.toggle("hidden", true);
+const fileSel = makeDomNode("select");
+const chkRaw = makeDomNode("input");
+const chkScroll = makeDomNode("input");
+const drawerBody = makeDomNode("div");
+const schedAddBtn = makeDomNode("button");
+const $ = (sel) => ({
+  "#drawer-body": drawerBody,
+  "#log-terminal": termEl,
+  "#btn-load-older-logs": olderBtn,
+  "#log-file-sel": fileSel,
+  "#chk-raw": chkRaw,
+  "#chk-scroll": chkScroll,
+  "#btn-add-sched": schedAddBtn,
+}[sel] || null);
+const $$ = () => [];
+const stopSSE = () => { if (state.sse) { state.sse.close(); state.sse = null; } };
+const renderMarkdown = (s) => s;
+
+const esInstances = [];
+class EventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    this.closed = false;
+    esInstances.push(this);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  emit(type, data) {
+    for (const fn of this.listeners.get(type) || []) fn({ data });
+  }
+  close() { this.closed = true; }
+}
+
+const apiCalls = [];
+const api = async (url) => {
+  apiCalls.push(url);
+  if (url === "/api/tasks/T-TERM/logs?limit=200") {
+    return { file: "20261226-000100-dev-codex.live.log", lines: ["L3", "L4"], next_before: 100, has_more: true, eof_offset: 200, is_terminal: true };
+  }
+  if (url.startsWith("/api/tasks/T-TERM/logs?limit=200&before=100")) {
+    return { file: "20261226-000100-dev-codex.live.log", lines: ["L1", "L2"], next_before: 0, has_more: false, eof_offset: 200, is_terminal: true };
+  }
+  if (url.startsWith("/api/tasks/T-RUN/logs?limit=200&file=old.live.log")) {
+    return { file: "old.live.log", lines: ["OLD1"], next_before: 0, has_more: false, eof_offset: 10, is_terminal: false };
+  }
+  if (url === "/api/schedules") return [{ id: "s1", name: "巡检", cron_expr: "0 9 * * *", mode: "task", project_id: "rayctl", prompt: "hi", enabled: 1 }];
+  if (url === "/api/schedules/runs") return [{ schedule_id: "s1", status: "ok", summary: "done", started_at: "2026-12-25T08:00:00Z", finished_at: "2026-12-25T08:00:15Z" }];
+  if (url === "/api/projects") return [{ id: "rayctl", label: "rayctl" }];
+  if (url === "/api/schedules/meta") return { timezone: "Asia/Shanghai", utc_offset: "UTC+08:00", timezone_label: "Asia/Shanghai (UTC+08:00)", require_plan_approval: false };
+  throw new Error("unexpected url: " + url);
+};
+
+eval(source.slice(source.indexOf("async function renderDrawerBody"), source.indexOf("\n}", source.indexOf("function connectLogSSE")) + 2));
+
+(async () => {
+  await renderDrawerBody({ id: "T-TERM", status: "DONE", log_files: ["20261226-000100-dev-codex.live.log"] });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(esInstances.length, 0);
+  assert.deepEqual(termEl.children.map((n) => n.textContent), ["L3", "L4"]);
+  assert.equal(olderBtn.classList.contains("hidden"), false);
+
+  // Scroll to top=10, click "加载更早日志" -> prepends L1, L2 and preserves scrollTop
+  termEl.scrollTop = 10;
+  await olderBtn.onclick();
+  assert.deepEqual(termEl.children.map((n) => n.textContent), ["L1", "L2", "L3", "L4"]);
+  assert.equal(termEl.scrollTop, 50); // 10 + (80 - 40)
+  assert.equal(olderBtn.classList.contains("hidden"), true);
+
+  // Selecting an older historical log file on a RUNNING task also uses static JSON (no EventSource)
+  state.drawerTaskId = "T-RUN";
+  state.selectedLogFile = "old.live.log";
+  await renderDrawerBody({ id: "T-RUN", status: "DEVELOPING", log_files: ["old.live.log", "new.live.log"], latest_log_file: "new.live.log" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(esInstances.length, 0);
+
+  // Following latest log on a RUNNING task opens SSE, handles meta.reset without duplication, and closes on eof
+  state.selectedLogFile = "";
+  await renderDrawerBody({ id: "T-RUN", status: "DEVELOPING", log_files: ["old.live.log", "new.live.log"], latest_log_file: "new.live.log" });
+  assert.equal(esInstances.length, 1);
+  const es = esInstances[0];
+  es.emit("meta", JSON.stringify({ file: "new.live.log", next_before: 0, has_more: false, reset: true }));
+  es.onmessage({ data: "line-A" });
+  es.onmessage({ data: "line-B" });
+  assert.deepEqual(termEl.children.map((n) => n.textContent), ["line-A", "line-B"]);
+  // Simulate reconnect with reset:true -> clears before replaying so no duplicate lines!
+  es.emit("meta", JSON.stringify({ file: "new.live.log", next_before: 0, has_more: false, reset: true }));
+  assert.deepEqual(termEl.children, []);
+  es.onmessage({ data: "line-A" });
+  es.onmessage({ data: "line-B" });
+  assert.deepEqual(termEl.children.map((n) => n.textContent), ["line-A", "line-B"]);
+  es.emit("eof", JSON.stringify({ reason: "terminal" }));
+  assert.equal(es.closed, true);
+  assert.equal(state.sse, null);
+
+  // 5. Schedules page renders dynamic timezone, require_plan_approval=false copy, and real 15s duration
+  let modalHtml = "";
+  const openModal = (_t, html) => { modalHtml = html; };
+  const schedContainer = makeDomNode("div");
+  eval(source.slice(source.indexOf("async function renderSchedules"), source.indexOf("async function renderModels")));
+  await renderSchedules(schedContainer);
+  assert.ok(schedContainer.innerHTML.includes("Asia/Shanghai (UTC+08:00)"));
+  assert.ok(schedContainer.innerHTML.includes("未开启审批闸门"));
+  assert.ok(schedContainer.innerHTML.includes("15s"));
+  openScheduleModal(null);
+  assert.ok(modalHtml.includes("Asia/Shanghai (UTC+08:00)"));
+  assert.ok(modalHtml.includes("规划后自动开发"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    env = dict(os.environ)
+    env["TZ"] = "Asia/Shanghai"
+    subprocess.run(["node", "-e", script, str(js_path)], check=True, env=env)
 
 
 def test_argv_lines_round_trip_and_validation_in_node():

@@ -12,7 +12,8 @@ import pytest
 from devflow.config import AppConfig, FeishuConfig, PipelineConfig, ProjectConfig, ProxyConfig
 from devflow.git_ops import TestReport, rebase_worktree_onto_default
 from devflow.pipeline import Orchestrator
-from devflow.runners import ProcessRegistry, RunResult
+from devflow.prompts import build_dev_prompt
+from devflow.runners import ModelRateLimitError, ProcessRegistry, RunResult
 from devflow.store import TaskStore
 from tests.test_pipeline import FakeNotifier, _make_cfg, _msg, _ok_plan
 
@@ -374,8 +375,458 @@ def test_rebase_worktree_distinguishes_non_conflict_failure_from_conflict(tmp_pa
         "devflow.git_ops._run",
         make_fake_run("CONFLICT (content): Merge conflict in app.py", ""),
     )
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(RuntimeError) as exc_info2:
         rebase_worktree_onto_default(cfg, proj, wt, "feat/conflict")
-    msg2 = str(exc_info.value)
+    msg2 = str(exc_info2.value)
     assert "存在合并冲突" in msg2
     assert "CONFLICT (content)" in msg2
+
+
+def test_rebase_conflict_persists_across_429_pause_and_resume_cold_and_warm(tmp_path: Path):
+    """AUDITING(approved) -> RELEASING(rebase_conflict) -> dev-r2 429 pause -> resume (cold & warm)."""
+    for use_warm_session in (False, True):
+        sub_dir = tmp_path / ("warm" if use_warm_session else "cold")
+        sub_dir.mkdir()
+        cfg = _make_cfg(sub_dir)
+        store = TaskStore(cfg.db_path)
+        notifier = FakeNotifier(cfg.feishu)
+        seen_dev_prompts: list[str] = []
+        dev_calls = 0
+
+        class RateLimitAfterConflictRunner:
+            def run_structured(self, *, stage, role_cfg, prompt, resume_session_id=None, **kwargs):
+                nonlocal dev_calls
+                if stage == "plan":
+                    return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+                if stage.startswith("dev-"):
+                    dev_calls += 1
+                    seen_dev_prompts.append(prompt)
+                    if dev_calls == 2:
+                        # Second dev call (conflict fix round) hits upstream 429 before making progress
+                        raise ModelRateLimitError("HTTP 429 rate_limit_exceeded", had_progress=False)
+                    sid = "codex-warm-sid-1" if use_warm_session else None
+                    return RunResult(
+                        {"status": "ok", "summary": f"dev-call-{dev_calls}", "changed_files": ["conflict_file.py"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                        "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort, session_id=sid,
+                    )
+                if stage.startswith("audit-"):
+                    return RunResult(
+                        {"status": "approved", "summary": "LGTM-clean", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                        "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                    )
+                return RunResult(
+                    {"status": "ok", "release_note": "merged", "risk_check": "ok", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+
+        orch = Orchestrator(cfg, store, notifier, runner=RateLimitAfterConflictRunner(), registry=ProcessRegistry())
+        wt = sub_dir / "wt-429"
+        wt.mkdir()
+        conflict_detail = "UU conflict_file.py 存在合并冲突"
+        with (
+            patch("devflow.pipeline.ensure_clean_mirror", return_value=sub_dir / "repos/rayctl") as mock_mirror,
+            patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/c429", "base1")),
+            patch("devflow.pipeline.commit_worktree_changes", side_effect=[("head1", "diff1", "hash1"), ("head2", "diff2", "hash2")]),
+            patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+            patch("devflow.pipeline.push_and_upsert_pr", return_value=(77, "https://example/77")),
+            patch("devflow.pipeline.rebase_worktree_onto_default", side_effect=[RuntimeError(conflict_detail), (False, "head2", "base2")]),
+            patch("devflow.pipeline.verify_release_checkout"),
+            patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+            patch("devflow.pipeline.merge_pr_locked", return_value="merged77") as mock_merge,
+            patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+            patch("devflow.pipeline.remove_worktree"),
+        ):
+            orch.handle_incoming(_msg("r429-1", "rayctl fix 429"))
+            orch.handle_incoming(_msg("r429-2", "go", root_id="r429-1"))
+            paused = store.find_by_thread_or_root(thread_id=None, root_id="r429-1", parent_id=None)
+            assert paused is not None
+            assert paused.status == "NEEDS_USER"
+            assert paused.paused_stage == "DEVELOPING"
+            assert "429" in (paused.last_question or "")
+            assert "rebase" not in (paused.last_question or "").lower()
+            assert paused.last_review is not None
+            assert paused.last_review["status"] == "changes_requested"
+            assert paused.last_review["source"] == "rebase_conflict"
+            assert any(conflict_detail in item for item in paused.last_review.get("blocking_issues", []))
+
+            # User replies 继续 to resume
+            mirror_calls_before = mock_mirror.call_count
+            orch.handle_incoming(_msg("r429-3", "继续", root_id="r429-1"))
+            done = store.find_by_thread_or_root(thread_id=None, root_id="r429-1", parent_id=None)
+            assert done is not None
+            assert done.status == "DONE"
+            assert mock_mirror.call_count > mirror_calls_before
+            mock_merge.assert_called_once_with(cfg, cfg.projects["rayctl"], 77, "head2")
+
+            # Verify resumed dev prompt (3rd dev call) has conflict context, no stale LGTM, and no duplication
+            assert len(seen_dev_prompts) == 3
+            resumed_prompt = seen_dev_prompts[2]
+            assert conflict_detail in resumed_prompt
+            assert resumed_prompt.count(conflict_detail) == 1
+            assert "LGTM-clean" not in resumed_prompt
+            assert "审核打回意见" not in resumed_prompt
+            if use_warm_session:
+                assert "仅做合并冲突解决与复测" in resumed_prompt
+                assert "合并队列冲突自动修复" in resumed_prompt
+            else:
+                assert "专门解决合并冲突" in resumed_prompt
+
+            # Verify final AUDITING result overwrote last_review_json back to approved
+            assert done.last_review is not None
+            assert done.last_review["status"] == "approved"
+            assert done.last_review.get("source") != "rebase_conflict"
+
+            # Verify supervisor resume notification used conflict-resolution wording
+            sup_msgs = [m["text"] for m in notifier.posts if m["role"] == "supervisor"]
+            assert any("解决与最新主干的合并冲突" in t for t in sup_msgs)
+
+
+def test_rebase_conflict_restores_after_boot_recovery(tmp_path: Path):
+    """rebase_conflict -> boot recovery overwrites last_question -> resume still restores conflict mode."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    seen_dev_prompts: list[str] = []
+
+    class ResumeRunner:
+        def run_structured(self, *, stage, role_cfg, prompt, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                seen_dev_prompts.append(prompt)
+                return RunResult(
+                    {"status": "ok", "summary": "resolved after reboot", "changed_files": ["boot.py"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            return RunResult(
+                {"status": "ok", "release_note": "ok", "risk_check": "ok", "question": ""},
+                "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=ResumeRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-boot"
+    wt.mkdir()
+    conflict_detail = "UU boot.py 合并冲突"
+
+    # Seed a task that bounced back from RELEASING(rebase_conflict) into DEVELOPING right before crash
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("boot-1", "rayctl boot test"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="boot-1", parent_id=None)
+    assert task is not None
+    import json
+    conflict_note = (
+        "合并队列检测到与最新 `origin/main` 存在代码冲突（本地 `origin/main` 引用已同步至最新）。"
+        f"请直接在当前工作区执行 `git merge origin/main` 解决所有冲突。\n\n冲突详情：\n{conflict_detail}"
+    )
+    store.update_task(
+        task.id,
+        status="DEVELOPING",
+        paused_stage=None,
+        worktree_path=str(wt),
+        branch_name="devflow/boot",
+        base_sha="base1",
+        head_sha="head1",
+        last_diff_hash="hash1",
+        dev_round=1,
+        rework_count=1,
+        pr_number=88,
+        pr_url="https://example/88",
+        last_review_json=json.dumps(
+            {
+                "status": "changes_requested",
+                "source": "rebase_conflict",
+                "summary": "合并队列与最新 main 存在代码冲突",
+                "blocking_issues": [conflict_note],
+                "non_blocking_notes": [],
+                "question": "",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    # Simulate daemon restart overwriting last_question with reboot text
+    recovered = store.recover_interrupted_on_boot()
+    assert len(recovered) == 1
+    assert recovered[0].status == "NEEDS_USER"
+    assert recovered[0].paused_stage == "DEVELOPING"
+    assert "rebase" not in (recovered[0].last_question or "").lower()
+
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl") as mock_mirror,
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head2", "diff2", "hash2")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(88, "https://example/88")),
+        patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head2", "base2")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged88"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("boot-2", "继续", root_id="boot-1"))
+
+    final = store.get_task(task.id)
+    assert final is not None
+    assert final.status == "DONE"
+    assert mock_mirror.call_count >= 1
+    assert len(seen_dev_prompts) == 1
+    assert conflict_detail in seen_dev_prompts[0]
+    assert seen_dev_prompts[0].count(conflict_detail) == 1
+    assert "专门解决合并冲突" in seen_dev_prompts[0]
+    assert "审核打回意见" not in seen_dev_prompts[0]
+    dev_msgs = [m["text"] for m in notifier.posts if m["role"] == "dev"]
+    assert any("开始解决与最新" in t for t in dev_msgs)
+
+
+def test_dev_test_failed_persists_across_429_pause_and_clears_on_pass(tmp_path: Path):
+    """DEVELOPING test_failed -> next round hits 429 -> resume retains last_test_output and clears on pass."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    seen_dev_prompts: list[str] = []
+    dev_calls = 0
+
+    class TestFailThen429Runner:
+        def run_structured(self, *, stage, role_cfg, prompt, **kwargs):
+            nonlocal dev_calls
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                dev_calls += 1
+                seen_dev_prompts.append(prompt)
+                if dev_calls == 2:
+                    raise ModelRateLimitError("HTTP 429 quota", had_progress=False)
+                return RunResult(
+                    {"status": "ok", "summary": f"dev-{dev_calls}", "changed_files": ["a.py"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            return RunResult(
+                {"status": "ok", "release_note": "ok", "risk_check": "ok", "question": ""},
+                "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=TestFailThen429Runner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-tf"
+    wt.mkdir()
+    failing_output = "AssertionError: expected 42 got 0 in tests/test_core.py"
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/tf", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", side_effect=[("head1", "diff1", "hash1"), ("head2", "diff2", "hash2")]),
+        patch("devflow.pipeline.run_project_tests", side_effect=[TestReport(False, "1 failed", failing_output), TestReport(True, "all passed", "ok")]),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(66, "https://example/66")),
+        patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head2", "base1")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged66"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("tf-1", "rayctl fix tf"))
+        orch.handle_incoming(_msg("tf-2", "go", root_id="tf-1"))
+        paused = store.find_by_thread_or_root(thread_id=None, root_id="tf-1", parent_id=None)
+        assert paused is not None
+        assert paused.status == "NEEDS_USER"
+        assert paused.last_review is not None
+        assert paused.last_review["status"] == "changes_requested"
+        assert paused.last_review["source"] == "test_failed"
+        assert failing_output in paused.last_review.get("test_output", "")
+        tf_events = [e for e in store.list_events(paused.id, limit=50) if e["kind"] == "test_failed"]
+        import json
+        assert tf_events and failing_output in json.loads(tf_events[-1]["payload_json"]).get("output", "")
+
+        orch.handle_incoming(_msg("tf-3", "继续", root_id="tf-1"))
+        done = store.get_task(paused.id)
+        assert done is not None
+        assert done.status == "DONE"
+        assert len(seen_dev_prompts) == 3
+        resumed_prompt = seen_dev_prompts[2]
+        assert failing_output in resumed_prompt
+        assert "专门解决合并冲突" not in resumed_prompt
+        assert done.last_review is not None
+        assert done.last_review["status"] == "approved"
+        assert "test_output" not in done.last_review
+
+
+def test_rebased_test_failure_persists_output_and_is_not_misclassified_as_conflict(tmp_path: Path):
+    """RELEASING auto-rebase succeeds then test fails -> pause -> resume keeps test_output and is NOT conflict mode."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    seen_dev_prompts: list[str] = []
+
+    class RebaseTestFailRunner:
+        def run_structured(self, *, stage, role_cfg, prompt, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                seen_dev_prompts.append(prompt)
+                return RunResult(
+                    {"status": "ok", "summary": "fixed after rebase", "changed_files": ["a.go"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM-before-rebase", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            return RunResult(
+                {"status": "ok", "release_note": "ok", "risk_check": "ok", "question": ""},
+                "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=RebaseTestFailRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-rbtf"
+    wt.mkdir()
+    rebased_fail_out = "FAIL TestRebaseRegression: missing symbol NewHelper"
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/rbtf", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", side_effect=[("head1", "diff1", "hash1"), ("head3", "diff3", "hash3")]),
+        patch(
+            "devflow.pipeline.run_project_tests",
+            side_effect=[
+                TestReport(True, "ok", "ok"),
+                TestReport(False, "FAIL after rebase", rebased_fail_out),
+                TestReport(True, "ok after fix", "ok"),
+            ],
+        ),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(99, "https://example/99")),
+        patch("devflow.pipeline.rebase_worktree_onto_default", side_effect=[(True, "head2", "base2"), (False, "head3", "base2")]),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged99"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("rbtf-1", "rayctl fix rbtf"))
+        orch.handle_incoming(_msg("rbtf-2", "go", root_id="rbtf-1"))
+        paused = store.find_by_thread_or_root(thread_id=None, root_id="rbtf-1", parent_id=None)
+        assert paused is not None
+        assert paused.status == "NEEDS_USER"
+        assert paused.paused_stage == "DEVELOPING"
+        assert paused.head_sha == "head2"
+        assert paused.base_sha == "base2"
+        assert paused.last_review is not None
+        assert paused.last_review["status"] == "changes_requested"
+        assert paused.last_review["source"] == "rebase_test_failed"
+        assert rebased_fail_out in paused.last_review.get("test_output", "")
+
+        # Resume -> must NOT be misclassified as merge conflict, must include rebased_fail_out and no stale LGTM
+        orch.handle_incoming(_msg("rbtf-3", "继续", root_id="rbtf-1"))
+        done = store.get_task(paused.id)
+        assert done is not None
+        assert done.status == "DONE"
+        assert len(seen_dev_prompts) == 2
+        resumed_prompt = seen_dev_prompts[1]
+        assert rebased_fail_out in resumed_prompt
+        assert "专门解决合并冲突" not in resumed_prompt
+        assert "LGTM-before-rebase" not in resumed_prompt
+        sup_msgs = [m["text"] for m in notifier.posts if m["role"] == "supervisor"]
+        assert not any("解决与最新主干的合并冲突" in t for t in sup_msgs)
+
+
+def test_build_dev_prompt_ignores_approved_and_deduplicates_rebase_conflict(tmp_path: Path):
+    proj = ProjectConfig("demo", "Demo", (), "owner/demo", "main", "python", "", (("pytest",),))
+    approved_prompt = build_dev_prompt(
+        project=proj,
+        plan={"title": "t"},
+        user_notes=[],
+        review_feedback={"status": "approved", "summary": "LGTM", "blocking_issues": []},
+        attempt=2,
+    )
+    assert "LGTM" not in approved_prompt
+    assert "审核打回意见" not in approved_prompt
+
+    conflict_note = "UU src/main.py 冲突详情"
+    conflict_prompt = build_dev_prompt(
+        project=proj,
+        plan={"title": "t"},
+        user_notes=[],
+        review_feedback={
+            "status": "changes_requested",
+            "source": "rebase_conflict",
+            "summary": "合并冲突",
+            "blocking_issues": [conflict_note],
+            "test_output": "AssertionError: boom",
+        },
+        attempt=2,
+    )
+    assert "专门解决合并冲突" in conflict_prompt
+    assert conflict_prompt.count(conflict_note) == 1
+    assert "审核打回意见" not in conflict_prompt
+    assert "AssertionError: boom" in conflict_prompt
+
+
+def test_audit_hard_guard_and_terminal_reopen_clear_stale_approved(tmp_path: Path):
+    """(1) AUDITING approved with failing tests persists changes_requested; (2) terminal FOLLOWUP clears last_review_json."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+
+    class GuardRunner:
+        def run_structured(self, *, stage, role_cfg, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM-erroneous", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            raise ModelRateLimitError("HTTP 429 pause", had_progress=False)
+
+    orch = Orchestrator(cfg, store, notifier, runner=GuardRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "wt-guard"
+    wt.mkdir()
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("grd-1", "rayctl guard test"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="grd-1", parent_id=None)
+    assert task is not None
+    store.update_task(
+        task.id,
+        status="NEEDS_USER",
+        paused_stage="AUDITING",
+        worktree_path=str(wt),
+        branch_name="devflow/grd",
+        base_sha="base1",
+        head_sha="head1",
+        dev_round=1,
+        pr_number=11,
+        pr_url="https://example/11",
+    )
+    with (
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(False, "1 failed", "FAILED test_x")),
+    ):
+        orch.run_delivery_stages(task.id, start_stage="AUDITING")
+
+    after_guard = store.get_task(task.id)
+    assert after_guard is not None
+    assert after_guard.last_review is not None
+    assert after_guard.last_review["status"] == "changes_requested"
+    assert any("编排器独立测试未通过" in item for item in after_guard.last_review.get("blocking_issues", []))
+    assert "FAILED test_x" in after_guard.last_review.get("test_output", "")
+
+    # Mark task DONE with an approved last_review, then reopen via FOLLOWUP reply
+    import json
+    store.update_task(
+        task.id,
+        status="DONE",
+        last_review_json=json.dumps({"status": "approved", "summary": "old-LGTM", "blocking_issues": []}),
+    )
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("grd-2", "再加一个小功能", root_id="grd-1"))
+    reopened = store.get_task(task.id)
+    assert reopened is not None
+    assert reopened.status == "AWAITING_GO"
+    assert reopened.last_review is None
