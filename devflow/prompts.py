@@ -605,8 +605,30 @@ def build_dev_prompt(
         notes_block = "\n\n## 用户最新补充\n" + "\n".join(
             f"- [{n['stage']}] {n['text']}" for n in user_notes
         )
+    review_source = str(review_feedback.get("source") or "").strip() if isinstance(review_feedback, dict) else ""
+    review_status = str(review_feedback.get("status") or "").strip() if isinstance(review_feedback, dict) else ""
+    if not merge_conflict_note and isinstance(review_feedback, dict) and review_source == "rebase_conflict" and review_status != "approved":
+        raw_note = str(review_feedback.get("merge_conflict_note") or "").strip()
+        if not raw_note:
+            issues_list = review_feedback.get("blocking_issues") or []
+            if isinstance(issues_list, list):
+                for item in issues_list:
+                    text = str(item or "").strip()
+                    if text:
+                        raw_note = text
+                        break
+        if raw_note:
+            merge_conflict_note = raw_note
+    if not last_test_output and isinstance(review_feedback, dict) and review_status != "approved":
+        saved_test_output = str(review_feedback.get("test_output") or "").strip()
+        if saved_test_output:
+            last_test_output = saved_test_output
     rework_block = ""
-    if review_feedback:
+    if (
+        isinstance(review_feedback, dict)
+        and review_status != "approved"
+        and not (merge_conflict_note and review_source == "rebase_conflict")
+    ):
         issues = "\n".join(f"- {i}" for i in review_feedback.get("blocking_issues", []))
         rework_block = f"""
 
