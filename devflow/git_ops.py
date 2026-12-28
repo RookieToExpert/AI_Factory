@@ -625,6 +625,25 @@ def push_worktree_branch(cfg: AppConfig, wt_path: Path | None, branch: str) -> b
     return True
 
 
+def reset_worktree_head(cfg: AppConfig, wt_path: Path | None, target_sha: str | None) -> bool:
+    """Safely hard-reset a real git worktree HEAD back to target_sha (e.g. rolling back an unpushed sync)."""
+    target = str(target_sha or "").strip()
+    if not wt_path or not target or not (wt_path / ".git").exists():
+        return False
+    env = build_subprocess_env(cfg)
+    check_proc = _run(
+        ["git", "cat-file", "-e", f"{target}^{{commit}}"],
+        cwd=wt_path,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if check_proc.returncode != 0:
+        return False
+    _run(["git", "reset", "--hard", target], cwd=wt_path, env=env, timeout=60)
+    return True
+
+
 def merge_default_into_worktree(
     cfg: AppConfig,
     project: ProjectConfig,

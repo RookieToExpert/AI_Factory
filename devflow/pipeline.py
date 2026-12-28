@@ -55,6 +55,7 @@ from .git_ops import (
     push_worktree_branch,
     rebase_worktree_onto_default,
     remove_worktree,
+    reset_worktree_head,
     resolve_merge_base,
     run_project_tests,
     verify_release_checkout,
@@ -2712,6 +2713,41 @@ class Orchestrator:
             violation.to_payload(),
         )
 
+    def _rollback_unpushed_sync(
+        self,
+        task_id: str,
+        wt_path: Path | None,
+        pre_sync_sha: str | None,
+        *,
+        reason: str,
+    ) -> bool:
+        """Rollback an unpushed local merge/rebase commit so RELEASING retry passes checkout verification."""
+        try:
+            rolled_back = reset_worktree_head(self.cfg, wt_path, pre_sync_sha)
+        except Exception as rb_exc:
+            log.warning(
+                "Failed to rollback worktree %s to %s for task %s: %s",
+                wt_path,
+                pre_sync_sha,
+                task_id,
+                rb_exc,
+            )
+            self.store.log_event(
+                task_id,
+                "RELEASING",
+                "sync_rollback_failed",
+                f"回滚 worktree HEAD 至 {(pre_sync_sha or '')[:8]} 失败：{rb_exc}",
+            )
+            return False
+        if rolled_back:
+            self.store.log_event(
+                task_id,
+                "RELEASING",
+                "sync_rollback",
+                f"已回滚 worktree HEAD 至 {(pre_sync_sha or '')[:8]}（{reason[:200]}）",
+            )
+        return rolled_back
+
     def _pause_for_user(self, task_id: str, stage: str, role: str, question: str) -> None:
         self.registry.clear_activity(task_id)
         task = self.store.update_task(
@@ -3886,60 +3922,90 @@ class Orchestrator:
                         if bounce_to_dev:
                             continue
                         if synced and new_sha:
-                            effective_base = new_base or base_sha
-                            if wt_path and (wt_path / ".git").exists():
-                                resolved_mb = resolve_merge_base(
-                                    self.cfg, wt_path, effective_base, new_sha, default_branch=project.default_branch
-                                )
-                                if resolved_mb:
-                                    effective_base = resolved_mb
-                            if effective_base:
-                                base_sha = effective_base
-                            rebased_test = run_project_tests(self.cfg, project, wt_path)
-                            last_test_passed = rebased_test.passed
-                            if not rebased_test.passed:
-                                truncated_rebased_out = (rebased_test.output or rebased_test.summary)[-4000:]
-                                fail_source = "rebase_test_failed" if use_rebase_mode else "merge_test_failed"
-                                rebased_test_review = _build_test_failed_review(
-                                    None,
-                                    rebased_test.summary,
-                                    truncated_rebased_out,
-                                    source=fail_source,
-                                    preserve_existing_blocking=False,
-                                )
-                                rebased_test_review["summary"] = (
-                                    f"合并队列自动{sync_verb}最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
-                                )
-                                rebased_test_review["blocking_issues"] = [
-                                    f"自动{sync_verb}最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
-                                ]
-                                task = self.store.update_task(
-                                    task_id,
-                                    head_sha=new_sha,
-                                    base_sha=base_sha or task.base_sha,
-                                    last_review_json=json.dumps(rebased_test_review, ensure_ascii=False),
-                                )
-                                self._pause_for_user(
-                                    task_id,
-                                    "DEVELOPING",
-                                    "release",
-                                    f"🛑 合并队列自动{sync_verb}最新 `{project.default_branch}` 后测试未通过（未推送更新 PR），已阻止合并。\n"
-                                    f"实测摘要：{rebased_test.summary}\n"
-                                    f"失败输出：\n{truncated_rebased_out}",
-                                )
-                                return self.store.get_task(task_id)  # type: ignore[return-value]
+                            pre_sync_sha = task.head_sha
+                            pre_sync_base = base_sha
+                            synced_persisted = False
+                            rollback_done = False
                             try:
-                                with self._mirror_lock(project.id):
-                                    push_worktree_branch(self.cfg, wt_path, task.branch_name)
-                            except Exception as exc:
-                                self._pause_for_user(
-                                    task_id,
-                                    "RELEASING",
-                                    "release",
-                                    f"🛑 自动{sync_verb}主干并复测通过，但推送更新 PR 分支失败：{exc}",
-                                )
-                                return self.store.get_task(task_id)  # type: ignore[return-value]
-                            task = self.store.update_task(task_id, head_sha=new_sha, base_sha=base_sha or task.base_sha)
+                                effective_base = new_base or base_sha
+                                if wt_path and (wt_path / ".git").exists():
+                                    resolved_mb = resolve_merge_base(
+                                        self.cfg, wt_path, effective_base, new_sha, default_branch=project.default_branch
+                                    )
+                                    if resolved_mb:
+                                        effective_base = resolved_mb
+                                if effective_base:
+                                    base_sha = effective_base
+                                rebased_test = run_project_tests(self.cfg, project, wt_path)
+                                last_test_passed = rebased_test.passed
+                                if not rebased_test.passed:
+                                    truncated_rebased_out = (rebased_test.output or rebased_test.summary)[-4000:]
+                                    fail_source = "rebase_test_failed" if use_rebase_mode else "merge_test_failed"
+                                    rebased_test_review = _build_test_failed_review(
+                                        None,
+                                        rebased_test.summary,
+                                        truncated_rebased_out,
+                                        source=fail_source,
+                                        preserve_existing_blocking=False,
+                                    )
+                                    rebased_test_review["summary"] = (
+                                        f"合并队列自动{sync_verb}最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
+                                    )
+                                    rebased_test_review["blocking_issues"] = [
+                                        f"自动{sync_verb}最新 {project.default_branch} 后独立测试未通过：{rebased_test.summary}"
+                                    ]
+                                    task = self.store.update_task(
+                                        task_id,
+                                        head_sha=new_sha,
+                                        base_sha=base_sha or task.base_sha,
+                                        last_review_json=json.dumps(rebased_test_review, ensure_ascii=False),
+                                    )
+                                    synced_persisted = True
+                                    self._pause_for_user(
+                                        task_id,
+                                        "DEVELOPING",
+                                        "release",
+                                        f"🛑 合并队列自动{sync_verb}最新 `{project.default_branch}` 后测试未通过（未推送更新 PR），已阻止合并。\n"
+                                        f"实测摘要：{rebased_test.summary}\n"
+                                        f"失败输出：\n{truncated_rebased_out}",
+                                    )
+                                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                                try:
+                                    with self._mirror_lock(project.id):
+                                        push_worktree_branch(self.cfg, wt_path, task.branch_name)
+                                except Exception as exc:
+                                    base_sha = pre_sync_base
+                                    rolled_back = self._rollback_unpushed_sync(
+                                        task_id,
+                                        wt_path,
+                                        pre_sync_sha,
+                                        reason=f"推送更新 PR 分支失败：{exc}",
+                                    )
+                                    rollback_done = True
+                                    rollback_note = (
+                                        "（已回滚本地工作区至同步前提交，可直接回复 `retry` 重试）"
+                                        if rolled_back
+                                        else ""
+                                    )
+                                    self._pause_for_user(
+                                        task_id,
+                                        "RELEASING",
+                                        "release",
+                                        f"🛑 自动{sync_verb}主干并复测通过，但推送更新 PR 分支失败{rollback_note}：{exc}",
+                                    )
+                                    return self.store.get_task(task_id)  # type: ignore[return-value]
+                                task = self.store.update_task(task_id, head_sha=new_sha, base_sha=base_sha or task.base_sha)
+                                synced_persisted = True
+                            except BaseException:
+                                if not synced_persisted and not rollback_done:
+                                    base_sha = pre_sync_base
+                                    self._rollback_unpushed_sync(
+                                        task_id,
+                                        wt_path,
+                                        pre_sync_sha,
+                                        reason="主干同步后未完成持久化异常中止",
+                                    )
+                                raise
                             if wt_path and (wt_path / ".git").exists() and base_sha:
                                 last_diff_text = get_diff_between(self.cfg, wt_path, base_sha, new_sha)
                             self.store.log_event(

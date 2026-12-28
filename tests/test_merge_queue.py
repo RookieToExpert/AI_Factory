@@ -14,7 +14,9 @@ from devflow.git_ops import (
     MergeConflictError,
     TestReport,
     merge_default_into_worktree,
+    push_worktree_branch as real_push_worktree_branch,
     rebase_worktree_onto_default,
+    reset_worktree_head,
 )
 from devflow.github_issues import format_issue_lifecycle_comment
 from devflow.pipeline import Orchestrator
@@ -1401,3 +1403,141 @@ def test_project_max_dev_concurrency_serial_queue_slot_hold_and_boot_recovery(tm
         assert orch_idle.wait_for_dev_queue(timeout=10)
     t_idle_done = store_idle.get_task(t_idle.id)
     assert t_idle_done is not None and t_idle_done.status == "DONE"
+
+
+def test_releasing_push_failure_rolls_back_worktree_and_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression test: if push_worktree_branch fails after local merge+tests in RELEASING,
+    worktree HEAD is rolled back to pre_sync_sha so retry passes verify_release_checkout,
+    re-merges latest origin/main, pushes the updated SHA, and merges cleanly."""
+    from dataclasses import replace
+
+    base_cfg = _make_cfg(tmp_path / "push_retry")
+    proj_serial = replace(base_cfg.projects["rayctl"], max_dev_concurrency=1)
+    cfg = replace(base_cfg, projects={"rayctl": proj_serial})
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+
+    # Real bare remote + local mirror
+    bare = tmp_path / "push_retry" / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    mirror = cfg.repos_dir / "rayctl"
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(mirror)], check=True)
+    _git(mirror, "config", "user.name", "test")
+    _git(mirror, "config", "user.email", "test@example.invalid")
+    (mirror / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(mirror, "add", "base.txt")
+    _git(mirror, "commit", "-qm", "init")
+    _git(mirror, "branch", "-M", "main")
+    _git(mirror, "push", "-qu", "origin", "main")
+    base_main_sha = _git(mirror, "rev-parse", "origin/main")
+
+    # Sanity check reset_worktree_head on non-git dir / unknown SHA
+    non_git = tmp_path / "push_retry" / "not-a-repo"
+    non_git.mkdir(parents=True)
+    assert reset_worktree_head(cfg, non_git, base_main_sha) is False
+    assert reset_worktree_head(cfg, mirror, "deadbeef" * 5) is False
+
+    class _PushRetryRunner:
+        def run_structured(self, *, stage, role_cfg, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                return RunResult(
+                    {"status": "ok", "summary": "done", "changed_files": ["feat.txt"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            if stage.startswith("audit-"):
+                return RunResult(
+                    {"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""},
+                    "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+                )
+            return RunResult(
+                {"status": "ok", "release_note": "ok", "risk_check": "ok", "question": ""},
+                "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort,
+            )
+
+    orch = Orchestrator(cfg, store, notifier, runner=_PushRetryRunner(), registry=ProcessRegistry())
+    monkeypatch.setattr("devflow.git_ops.ensure_clean_mirror", lambda _c, _p: mirror)
+    monkeypatch.setattr("devflow.git_ops._git_auth_args", lambda: ["git"])
+
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=mirror):
+        orch.handle_incoming(_msg("pr-1", "rayctl feature push retry"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="pr-1", parent_id=None)
+    assert task is not None
+
+    # Create real worktree at the exact path verified by verify_release_checkout
+    branch = f"devflow/{task.id.lower()}-push-retry"
+    wt = cfg.worktrees_dir / f"{task.id}-rayctl"
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    _git(mirror, "worktree", "add", "-q", "-b", branch, str(wt), "origin/main")
+    _git(wt, "config", "user.name", "test")
+    _git(wt, "config", "user.email", "test@example.invalid")
+    (wt / "feat.txt").write_text("feature work\n", encoding="utf-8")
+    _git(wt, "add", "feat.txt")
+    _git(wt, "commit", "-qm", "feat commit")
+    _git(wt, "push", "-qu", "origin", f"HEAD:refs/heads/{branch}")
+    pre_sync_sha = _git(wt, "rev-parse", "HEAD")
+
+    # Advance origin/main with a non-conflicting commit so RELEASING performs a local 3-way merge
+    (mirror / "main_advance.txt").write_text("main update 1\n", encoding="utf-8")
+    _git(mirror, "add", "main_advance.txt")
+    _git(mirror, "commit", "-qm", "main advance 1")
+    _git(mirror, "push", "-qu", "origin", "main")
+    _git(mirror, "fetch", "origin", "main")
+    advanced_main_sha = _git(mirror, "rev-parse", "origin/main")
+
+    push_attempts = 0
+
+    def _flaky_push(c, w, b):
+        nonlocal push_attempts
+        push_attempts += 1
+        if push_attempts == 1:
+            raise RuntimeError("HTTP 502 Bad Gateway while pushing branch")
+        return real_push_worktree_branch(c, w, b)
+
+    # Note: verify_release_checkout, rebase_worktree_onto_default, verify_and_clean_worktree,
+    # and reset_worktree_head ALL run their real git implementations here!
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=mirror),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, branch, base_main_sha)),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=(pre_sync_sha, "diff", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(42, "https://example/42")),
+        patch("devflow.pipeline.push_worktree_branch", side_effect=_flaky_push),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged42") as mock_merge,
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        # 1st attempt: local merge succeeds, tests pass, push fails -> rolls back wt HEAD to pre_sync_sha and pauses
+        orch.handle_incoming(_msg("pr-2", "go", root_id="pr-1"))
+        paused = store.get_task(task.id)
+        assert paused is not None
+        assert paused.status == "NEEDS_USER"
+        assert paused.paused_stage == "RELEASING"
+        assert paused.head_sha == pre_sync_sha
+        assert push_attempts == 1
+        assert _git(wt, "rev-parse", "HEAD") == pre_sync_sha
+        assert _git(wt, "status", "--porcelain") == ""
+        assert _git(bare, "rev-parse", f"refs/heads/{branch}") == pre_sync_sha
+        assert "已回滚本地工作区至同步前提交" in (paused.last_question or "")
+        mock_merge.assert_not_called()
+        events = store.list_events(task.id, limit=50)
+        assert any(e["kind"] == "sync_rollback" for e in events)
+
+        # 2nd attempt via `retry`: passes real verify_release_checkout, re-merges, pushes, and merges locked SHA!
+        orch.handle_incoming(_msg("pr-3", "retry", root_id="pr-1"))
+        done = store.get_task(task.id)
+        assert done is not None
+        assert done.status == "DONE"
+        assert push_attempts == 2
+        final_head = _git(wt, "rev-parse", "HEAD")
+        assert final_head != pre_sync_sha
+        assert done.merged_sha == "merged42"
+        assert done.base_sha == advanced_main_sha
+        assert _git(bare, "rev-parse", f"refs/heads/{branch}") == final_head
+        assert (wt / "main_advance.txt").read_text(encoding="utf-8") == "main update 1\n"
+        assert (wt / "feat.txt").read_text(encoding="utf-8") == "feature work\n"
+        mock_merge.assert_called_once_with(cfg, proj_serial, 42, final_head)
