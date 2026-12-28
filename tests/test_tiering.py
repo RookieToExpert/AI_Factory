@@ -1404,3 +1404,113 @@ def test_escalation_excludes_test_files_but_keeps_sensitive_paths_in_tests(tmp_p
     legacy_cfg = load_config(legacy_path)
     assert legacy_cfg.pipeline.escalation.escalated_effort_preset is None
     assert legacy_cfg.pipeline.escalation.test_path_globs == DEFAULT_ESCALATION_TEST_PATH_GLOBS
+
+
+def test_three_dot_net_diff_after_merging_large_main_commit_prevents_false_escalation(tmp_path: Path):
+    """AC3: Merging a 700-line commit from origin/main into a small task branch must NOT trigger M -> L escalation;
+    commit_worktree_changes, get_diff_numstat, and pipeline base_sha all advance to merge-base(origin/main, HEAD)."""
+    from devflow.git_ops import commit_worktree_changes, resolve_merge_base
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    mirror = tmp_path / "repos" / "rayctl"
+    subprocess.run(["git", "clone", "-q", str(bare), str(mirror)], check=True)
+
+    def _git_run(cwd: Path, *args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            text=True,
+        ).strip()
+
+    (mirror / "small.py").write_text("x = 1\n", encoding="utf-8")
+    _git_run(mirror, "add", ".")
+    _git_run(mirror, "commit", "-qm", "init")
+    _git_run(mirror, "branch", "-M", "main")
+    _git_run(mirror, "push", "-qu", "origin", "main")
+    base_sha_1 = _git_run(mirror, "rev-parse", "origin/main")
+
+    # Task branch forks from base_sha_1 and makes a tiny 3-line change
+    wt = tmp_path / "wt-small"
+    _git_run(mirror, "worktree", "add", "-q", "-b", "feat/small", str(wt), "origin/main")
+    (wt / "small.py").write_text("x = 2\ny = 3\nz = 4\n", encoding="utf-8")
+    _git_run(wt, "add", "small.py")
+    _git_run(wt, "commit", "-qm", "small feature")
+
+    # Another PR merges a 700-line business file (> max_lines_M = 600) onto origin/main
+    big_content = "".join(f"LINE_{i} = {i}\n" for i in range(700))
+    (mirror / "big_main_feature.py").write_text(big_content, encoding="utf-8")
+    _git_run(mirror, "add", "big_main_feature.py")
+    _git_run(mirror, "commit", "-qm", "big main feature 700 lines")
+    _git_run(mirror, "push", "-qu", "origin", "main")
+    _git_run(mirror, "fetch", "origin", "main")
+    new_main_sha = _git_run(mirror, "rev-parse", "origin/main")
+
+    # Task branch merges origin/main
+    _git_run(wt, "merge", "--no-edit", "origin/main")
+    # Make one tiny uncommitted tweak so commit_worktree_changes commits and computes 3-dot diff
+    (wt / "small.py").write_text("x = 2\ny = 3\nz = 5\n", encoding="utf-8")
+
+    cfg = _cfg_with_tiering(tmp_path / "cfg_3dot", triage=True)
+    proj = cfg.projects["rayctl"]
+
+    # 1. commit_worktree_changes returns net diff ONLY for small.py (not big_main_feature.py)
+    head_sha, diff_text, diff_hash = commit_worktree_changes(
+        cfg, wt, base_sha_1, "small tweak", default_branch="main"
+    )
+    assert diff_hash
+    assert "small.py" in diff_text
+    assert "big_main_feature.py" not in diff_text
+
+    # 2. resolve_merge_base & get_diff_numstat (both explicit default_branch and auto-probe) return only small.py
+    mb = resolve_merge_base(cfg, wt, base_sha_1, head_sha, default_branch="main")
+    assert mb == new_main_sha
+    stats_explicit = get_diff_numstat(cfg, wt, base_sha_1, head_sha, default_branch="main")
+    stats_auto = get_diff_numstat(cfg, wt, base_sha_1, head_sha)
+    assert stats_explicit.files == ("small.py",)
+    assert stats_auto.files == ("small.py",)
+    assert stats_explicit.total_lines < 20
+    assert stats_auto.total_lines < 20
+
+    # 3. _maybe_escalate_after_dev does NOT falsely escalate M -> L
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=_RecordingRunner([]), registry=ProcessRegistry())
+    t = store.create_task(chat_id="c", root_message_id="m-3dot", thread_id=None, project_id="rayctl", request_text="small", preset=None)
+    t = store.update_task(t.id, tier="M", base_sha=base_sha_1, head_sha=head_sha, worktree_path=str(wt), branch_name="feat/small")
+    t_after, _ = orch._maybe_escalate_after_dev(t, proj, wt, base_sha_1, head_sha, diff_text, 1)
+    assert t_after.tier == "M"
+
+    # 4. Pipeline DEVELOPING step updates tasks.base_sha to the advanced merge-base
+    t2 = store.create_task(chat_id="c", root_message_id="m-3dot-pipe", thread_id=None, project_id="rayctl", request_text="small", preset=None)
+    store.update_task(
+        t2.id,
+        status="DEVELOPING",
+        tier="M",
+        worktree_path=str(wt),
+        branch_name="feat/small",
+        base_sha=base_sha_1,
+        plan_json=json.dumps({"title": "small", "summary": "s", "files_to_change": ["small.py"]}),
+    )
+
+    class _DoneRunner:
+        def run_structured(self, *, stage, role_cfg, **kwargs):
+            if stage.startswith("dev-"):
+                return RunResult({"status": "ok", "summary": "ok", "changed_files": ["small.py"], "tests_run": "ok", "notes_for_reviewer": "", "question": ""}, "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("audit-"):
+                return RunResult({"status": "approved", "summary": "LGTM", "blocking_issues": [], "non_blocking_notes": [], "question": ""}, "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            return RunResult({"status": "ok", "release_note": "ok", "risk_check": "ok", "question": ""}, "{}", 0.05, role_cfg.cli, role_cfg.model, role_cfg.effort)
+
+    orch2 = Orchestrator(cfg, store, FakeNotifier(cfg.feishu), runner=_DoneRunner(), registry=ProcessRegistry())
+    with (
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(5, "https://example/5")),
+        patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, head_sha, new_main_sha)),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged-3dot"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        final_t2 = orch2.run_delivery_stages(t2.id)
+    assert final_t2.status == "DONE"
+    assert final_t2.tier == "M"
+    assert final_t2.base_sha == new_main_sha

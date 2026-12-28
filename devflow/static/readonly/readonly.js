@@ -490,9 +490,17 @@
       ? '<a class="ro-pr-link mono" href="' + esc(task.pr_url) + '" target="_blank" rel="noopener noreferrer">' +
         esc(task.pr_number != null ? "PR #" + task.pr_number : "查看 PR") + "</a>"
       : (task.pr_number != null ? '<span class="mono">PR #' + esc(task.pr_number) + "</span>" : "");
-    const reworkHtml = Number(task.rework_count || 0) > 0
-      ? '<span class="ro-rework">返工 ' + esc(task.rework_count) + " 次</span>"
+    const reworkParts = [];
+    if (Number(task.rework_count || 0) > 0) reworkParts.push("返工 " + esc(task.rework_count) + " 次");
+    if (Number(task.conflict_rework_count || 0) > 0) reworkParts.push("冲突返工 " + esc(task.conflict_rework_count) + " 次");
+    const reworkHtml = reworkParts.length
+      ? '<span class="ro-rework">' + reworkParts.join(" · ") + "</span>"
       : "";
+    const isDevQueued = status === "QUEUED" && (
+      task.queue_kind === "dev"
+      || String(task.paused_stage || "").toUpperCase() === "DEVELOPING"
+      || Boolean(task.plan)
+    );
     const tokenHtml = renderTokenPill(task.token_summary);
     const releaseHtml = renderReleaseInfo(task, true);
     const tierSrcLabel = tierSourceLabel(task.tier_source);
@@ -512,7 +520,7 @@
           "</div>" +
           statusBadge(task.status) +
         "</div>" +
-        (title ? '<div class="ro-card-title">' + esc(title) + "</div>" : (status === "QUEUED" ? '<div class="ro-card-title">排队等待规划并发槽位</div>' : "")) +
+        (title ? '<div class="ro-card-title">' + esc(title) + "</div>" : (status === "QUEUED" ? '<div class="ro-card-title">' + (isDevQueued ? "排队等待项目开发并发槽位" : "排队等待规划并发槽位") + "</div>" : "")) +
         (req ? '<p class="ro-card-req">' + esc(req) + "</p>" : "") +
         releaseHtml +
         (showQuestion
@@ -650,7 +658,8 @@
         (task.plan.title ? "<h4>" + esc(task.plan.title) + "</h4>" : "") +
         (task.plan.summary ? "<p>" + esc(task.plan.summary) + "</p>" : "");
     } else if (String(task.status || "").toUpperCase() === "QUEUED") {
-      planBodyHtml = '<div class="ro-empty">任务正在排队等待规划并发槽位，获取槽位后将自动开始规划</div>';
+      const isDevQ = task.queue_kind === "dev" || String(task.paused_stage || "").toUpperCase() === "DEVELOPING" || Boolean(task.plan);
+      planBodyHtml = '<div class="ro-empty">' + (isDevQ ? "方案已确认，任务正在排队等待项目开发并发槽位，前序任务合入主干后将自动拉起开发" : "任务正在排队等待规划并发槽位，获取槽位后将自动开始规划") + "</div>";
     } else {
       planBodyHtml = '<div class="ro-empty">暂无方案文档</div>';
     }
@@ -711,7 +720,7 @@
         '<div class="ro-kv-grid">' +
           '<div class="ro-kv"><div class="ro-kv-k">创建时间</div><div class="ro-kv-v mono">' + esc(formatBeijingFull(task.created_at)) + "</div></div>" +
           '<div class="ro-kv"><div class="ro-kv-k">更新时间</div><div class="ro-kv-v mono">' + esc(formatBeijingFull(task.updated_at)) + "</div></div>" +
-          '<div class="ro-kv"><div class="ro-kv-k">开发轮次 / 返工</div><div class="ro-kv-v mono">R' + esc(task.dev_round || 0) + " / 返工 " + esc(task.rework_count || 0) + "</div></div>" +
+          '<div class="ro-kv"><div class="ro-kv-k">开发轮次 / 返工</div><div class="ro-kv-v mono">R' + esc(task.dev_round || 0) + " / 返工 " + esc(task.rework_count || 0) + (Number(task.conflict_rework_count || 0) > 0 ? " / 冲突返工 " + esc(task.conflict_rework_count) : "") + "</div></div>" +
           '<div class="ro-kv"><div class="ro-kv-k">Pull Request</div><div class="ro-kv-v">' + prHtml + "</div></div>" +
           (task.issue_number != null || isExternalHttpUrl(task.issue_url)
             ? '<div class="ro-kv"><div class="ro-kv-k">关联 Issue</div><div class="ro-kv-v">' + issueHtml + "</div></div>"

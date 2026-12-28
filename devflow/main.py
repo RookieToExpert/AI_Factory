@@ -135,7 +135,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "请先核实远端是否已触发发布，再决定是否回复 `release` 重试。"
             )
         else:
-            text = f"⏸ 服务刚重启，`{t.id}` 在 `{t.paused_stage}` 阶段中断，已暂停。回复 `retry` 继续或 `cancel` 终止。"
+            proj = cfg.projects.get(t.project_id or "") if t.project_id else None
+            holds_slot = (
+                t.status == "NEEDS_USER"
+                and str(t.paused_stage or "").upper() in {"DEVELOPING", "AUDITING", "RELEASING"}
+                and not (t.merged_sha and str(t.merged_sha).strip())
+                and proj is not None
+                and int(getattr(proj, "max_dev_concurrency", 0) or 0) > 0
+            )
+            slot_suffix = "（暂停中仍占用项目开发并发槽位，回复 `retry` 继续或 `cancel` 释放槽位）" if holds_slot else ""
+            text = f"⏸ 服务刚重启，`{t.id}` 在 `{t.paused_stage}` 阶段中断，已暂停。回复 `retry` 继续或 `cancel` 终止。{slot_suffix}"
         notifier.post(
             role="supervisor",
             parent_message_id=t.root_message_id,
@@ -145,6 +154,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         )
 
     orch = Orchestrator(cfg=cfg, store=store, notifier=notifier)
+    # Drain persisted dev-queued tasks AFTER recover_interrupted_on_boot so paused in-flight tasks hold their slots.
+    orch.recover_queued_dev_tasks()
     scheduler = ScheduleRunner(orch).start()
     issue_syncer = IssueSyncRunner(orch).start()
     if cfg.web.enabled:
@@ -163,6 +174,7 @@ def cmd_web(args: argparse.Namespace) -> int:
     _setup_logging(cfg.logs_dir)
     store = TaskStore(cfg.db_path)
     orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False))
+    orch.recover_queued_dev_tasks()
     scheduler = ScheduleRunner(orch).start()
     issue_syncer = IssueSyncRunner(orch).start()
     handle = start_web_server(orch, scheduler, issue_syncer=issue_syncer)

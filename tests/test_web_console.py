@@ -1972,6 +1972,94 @@ def test_pool_cooldown_web_api_auth_csrf_and_clear(tmp_path: Path):
         handle.stop()
 
 
+def test_web_project_max_dev_concurrency_crud_hot_reload_and_task_queue_fields(tmp_path: Path):
+    """AC4 Web API: /api/projects CRUD + hot reload for max_dev_concurrency, save_project_release preservation,
+    and /api/board + /api/tasks fields for dev_queued, holds_dev_slot, and conflict_rework_count."""
+    from devflow.project_admin import save_project_release
+
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=True)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    token = _token(cfg)
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    base = handle.url
+    auth_headers = {"Authorization": f"Bearer {token}", "Origin": base}
+    try:
+        # 1. GET /api/projects returns default max_dev_concurrency=0
+        code, projects, _ = _http_json(f"{base}/api/projects", headers=auth_headers)
+        assert code == 200
+        demo = next(p for p in projects if p["id"] == "rayctl")
+        assert demo["max_dev_concurrency"] == 0
+
+        # 2. PUT /api/projects/rayctl updates max_dev_concurrency=1 and hot-reloads orch.cfg
+        upd_payload = {
+            "label": demo["label"],
+            "repository": demo["repository"],
+            "default_branch": demo["default_branch"],
+            "aliases": demo["aliases"],
+            "stack": demo["stack"],
+            "description": demo["description"],
+            "test_commands": demo["test_commands"],
+            "default_workflow": demo["default_workflow"],
+            "deploy": demo["deploy"],
+            "max_dev_concurrency": 1,
+        }
+        code, saved, _ = _http_json(f"{base}/api/projects/rayctl", method="PUT", body=upd_payload, headers=auth_headers)
+        assert code == 200
+        assert saved["max_dev_concurrency"] == 1
+        assert orch.cfg.projects["rayctl"].max_dev_concurrency == 1
+
+        # Invalid negative max_dev_concurrency -> 400
+        code, _, _ = _http_json(
+            f"{base}/api/projects/rayctl",
+            method="PUT",
+            body={**upd_payload, "max_dev_concurrency": -1},
+            headers=auth_headers,
+        )
+        assert code == 400
+
+        # save_project_release preserves max_dev_concurrency
+        rel_saved = save_project_release(
+            cfg.config_path,
+            "rayctl",
+            {"default": "merge_only", "recipes": {"merge_only": {"type": "none", "description": "only merge"}}},
+        )
+        assert rel_saved["max_dev_concurrency"] == 1
+
+        # 3. Verify /api/board & /api/tasks distinguish plan-queued, dev-queued, holds_dev_slot, conflict_rework_count
+        t_plan_q = store.create_task(chat_id="c", root_message_id="wq-1", thread_id="wq-1", project_id="rayctl", request_text="plan q", preset=None)
+        store.update_task(t_plan_q.id, status="QUEUED", paused_stage=None)
+
+        t_dev_q = store.create_task(chat_id="c", root_message_id="wq-2", thread_id="wq-2", project_id="rayctl", request_text="dev q", preset=None)
+        store.update_task(t_dev_q.id, status="QUEUED", paused_stage="DEVELOPING", plan_json='{"title":"Dev Queued"}')
+
+        t_hold = store.create_task(chat_id="c", root_message_id="wq-3", thread_id="wq-3", project_id="rayctl", request_text="hold slot", preset=None)
+        store.update_task(
+            t_hold.id,
+            status="NEEDS_USER",
+            paused_stage="DEVELOPING",
+            conflict_rework_count=2,
+            last_question="429 rate limit",
+        )
+
+        code, board, _ = _http_json(f"{base}/api/board", headers=auth_headers)
+        assert code == 200
+        by_id = {item["id"]: item for item in board["active_items"]}
+        assert by_id[t_plan_q.id]["queue_kind"] == "plan"
+        assert by_id[t_plan_q.id]["current_stage"] == "queued"
+        assert "规划" in by_id[t_plan_q.id]["current_activity"]
+
+        assert by_id[t_dev_q.id]["queue_kind"] == "dev"
+        assert by_id[t_dev_q.id]["current_stage"] == "dev_queued"
+        assert "开发" in by_id[t_dev_q.id]["current_activity"]
+
+        assert by_id[t_hold.id]["holds_dev_slot"] is True
+        assert by_id[t_hold.id]["conflict_rework_count"] == 2
+        assert "占用项目开发槽位" in by_id[t_hold.id]["current_activity"]
+    finally:
+        handle.stop()
+
+
 def _init_local_git_repo(repo_dir: Path) -> str:
     import subprocess
 

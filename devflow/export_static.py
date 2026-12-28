@@ -89,6 +89,7 @@ _TASK_COLUMNS: tuple[str, ...] = (
     "id",
     "project_id",
     "status",
+    "paused_stage",
     "title",
     "request_text",
     "preset",
@@ -102,6 +103,7 @@ _TASK_COLUMNS: tuple[str, ...] = (
     "pr_number",
     "pr_url",
     "rework_count",
+    "conflict_rework_count",
     "dev_round",
     "last_question",
     "error_message",
@@ -313,6 +315,8 @@ class _ReadOnlyStoreAdapter:
                 item = {col: row[col] for col in selected}
                 item.setdefault("dev_round", 0)
                 item.setdefault("rework_count", 0)
+                item.setdefault("conflict_rework_count", 0)
+                item.setdefault("paused_stage", None)
                 result.append(item)
             return result
         finally:
@@ -636,10 +640,20 @@ def build_snapshot(
         issue_number = int(raw_issue_num) if raw_issue_num is not None else None
         issue_url = _safe_http_url(row.get("issue_url"))
 
+        raw_status = str(row.get("status") or "")
+        paused_stage = str(row["paused_stage"]) if row.get("paused_stage") is not None else None
+        is_dev_q = raw_status.upper() == "QUEUED" and (
+            str(paused_stage or "").strip().upper() == "DEVELOPING"
+            or bool(plan_obj)
+        )
+        queue_kind = "dev" if is_dev_q else ("plan" if raw_status.upper() == "QUEUED" else None)
+
         item: dict[str, Any] = {
             "id": task_id,
             "project_id": row.get("project_id"),
-            "status": str(row.get("status") or ""),
+            "status": raw_status,
+            "paused_stage": paused_stage,
+            "queue_kind": queue_kind,
             "title": title,
             "request_text": str(row.get("request_text") or ""),
             "preset": row.get("preset"),
@@ -653,6 +667,7 @@ def build_snapshot(
             "pr_number": int(row["pr_number"]) if row.get("pr_number") is not None else None,
             "pr_url": str(row["pr_url"]) if row.get("pr_url") is not None else None,
             "rework_count": int(row.get("rework_count") or 0),
+            "conflict_rework_count": int(row.get("conflict_rework_count") or 0),
             "dev_round": int(row.get("dev_round") or 0),
             "last_question": str(row["last_question"]) if row.get("last_question") is not None else None,
             "error_message": sanitized_err,

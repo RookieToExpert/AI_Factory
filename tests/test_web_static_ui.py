@@ -2779,6 +2779,97 @@ function $$(sel) {
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
 
 
+def test_project_modal_max_dev_concurrency_and_dev_queue_ui_in_node():
+    """Verify openProjectModal renders/submits max_dev_concurrency and overview renders dev queue & slot-hold badges."""
+    js_path = STATIC / "app.js"
+    script = r'''
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+eval(source.slice(source.indexOf("function esc("), source.indexOf("function renderInlineMarkdown")));
+eval(source.slice(source.indexOf("const STAGE_LABELS ="), source.indexOf("function fmtTokens(")));
+assert.equal(stageLabel("queued"), "排队待规划");
+assert.equal(stageLabel("dev_queued"), "排队待开发");
+
+const apiCalls = [];
+const toasts = [];
+let modalHtml = "";
+let modalMount = null;
+const toast = (msg, tone) => toasts.push({ msg, tone });
+const closeModal = () => {};
+const render = () => {};
+const withBusy = (_btn, fn) => fn();
+const confirmDialog = async () => true;
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+  return { ok: true };
+}
+function openModal(_title, html, onMount) {
+  modalHtml = html;
+  modalMount = onMount;
+}
+
+eval(source.slice(source.indexOf("function formatArgvLines("), source.indexOf("/* ==================== TAB 3: MEMORY")));
+
+(async () => {
+  const proj = {
+    id: "demo",
+    label: "Demo",
+    repository: "owner/demo",
+    max_dev_concurrency: 1,
+    deploy: { type: "none" },
+  };
+  openProjectModal(proj);
+  assert.ok(modalHtml.includes('name="max_dev_concurrency"'));
+  assert.ok(modalHtml.includes('value="1"'));
+
+  const form = {
+    id: { value: "demo" },
+    label: { value: "Demo" },
+    repository: { value: "owner/demo" },
+    default_branch: { value: "main" },
+    default_workflow: { value: "standard_delivery" },
+    aliases: { value: "demo" },
+    stack: { value: "Python" },
+    description: { value: "" },
+    test_commands: { value: "pytest" },
+    setup_commands: { value: "" },
+    shared_links: { value: "[]" },
+    sensitive_paths: { value: "" },
+    max_dev_concurrency: { value: "2" },
+    release: { value: "", oninput: null },
+    deploy: { value: '{"type":"none"}' },
+    gi_enabled: { checked: false },
+    gi_labels: { value: "devflow" },
+    gi_title_prefix: { value: "[devflow]" },
+    gi_ignore_labels: { value: "" },
+    gi_allowed_authors: { value: "" },
+    gi_poll_interval_sec: { value: "300" },
+    gi_require_approval: { checked: true },
+    gi_auto_close: { checked: true },
+    gi_comment_on_issue: { checked: true },
+    querySelector: () => ({ disabled: false }),
+  };
+  modalMount({
+    querySelector: (sel) => {
+      if (sel === "#proj-form") return form;
+      if (sel === "#proj-cancel") return { onclick: null };
+      if (sel === "#btn-probe") return { onclick: null };
+      return null;
+    },
+  });
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].body.max_dev_concurrency, 2);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
 def test_structured_cards_diff_header_models_policy_schedules_and_sync_all_in_node():
     """Verify structured review/test cards, full-lifecycle diff header, models health/policy, schedules modal, and sync-all in Node."""
     js_path = STATIC / "app.js"
