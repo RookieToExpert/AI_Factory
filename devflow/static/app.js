@@ -2594,6 +2594,57 @@ async function renderDrawerBody(task) {
         )
       : "";
     const testRunsCard = renderTestRunsCard(task.test_runs);
+    const renderPlainProgressCard = () => {
+      const badges = [];
+      const runs = Array.isArray(task.test_runs) ? task.test_runs.filter((r) => r && typeof r === "object") : [];
+      if (runs.length) {
+        const latestRun = runs[runs.length - 1];
+        badges.push(
+          latestRun.passed
+            ? `<span class="badge" data-tone="ok">自动测试已通过</span>`
+            : `<span class="badge" data-tone="danger">自动测试未通过</span>`,
+        );
+      }
+      if (task.audit_review && typeof task.audit_review === "object") {
+        const av = String(task.audit_review.final_verdict || task.audit_review.status || "").trim();
+        if (av === "approved") badges.push(`<span class="badge" data-tone="ok">代码审查已通过</span>`);
+        else if (av === "changes_requested") badges.push(`<span class="badge" data-tone="danger">代码审查待修改</span>`);
+        else if (av === "needs_user") badges.push(`<span class="badge" data-tone="signal">代码审查待确认</span>`);
+        else if (av === "blocked") badges.push(`<span class="badge" data-tone="danger">代码审查已阻塞</span>`);
+      }
+      if (isPendingMergeQueueReview) {
+        badges.push(`<span class="badge" data-tone="danger">合并前校验待处理</span>`);
+      }
+      if (task.release_review && typeof task.release_review === "object") {
+        const rv = String(task.release_review.final_verdict || task.release_review.status || "").trim();
+        if (rv === "ok" || rv === "approved") badges.push(`<span class="badge" data-tone="ok">上线验收已通过</span>`);
+        else if (rv === "changes_requested") badges.push(`<span class="badge" data-tone="danger">上线验收未通过</span>`);
+        else if (rv === "needs_user") badges.push(`<span class="badge" data-tone="signal">上线验收待确认</span>`);
+        else if (rv === "blocked") badges.push(`<span class="badge" data-tone="danger">上线验收已阻塞</span>`);
+      }
+      const relSt = String(task.release_status || "").trim().toLowerCase();
+      if (relSt === "succeeded") {
+        badges.push(`<span class="badge" data-tone="ok">已自动发布上线</span>`);
+      } else if (relSt === "awaiting" || task.status === "AWAITING_RELEASE") {
+        badges.push(`<span class="badge" data-tone="signal">代码已合并，等待确认发布</span>`);
+      } else if (relSt === "running" || relSt === "legacy_running") {
+        badges.push(`<span class="badge" data-tone="run">正在发布上线</span>`);
+      } else if (relSt === "failed" || task.status === "RELEASE_FAILED") {
+        badges.push(`<span class="badge" data-tone="danger">发布失败</span>`);
+      } else if (relSt === "skipped") {
+        badges.push(`<span class="badge" data-tone="idle">代码已合并，跳过发布</span>`);
+      } else if (task.merged_sha) {
+        badges.push(`<span class="badge" data-tone="ok">代码已合并</span>`);
+      }
+      const releaseNote = String(task.release_review?.release_note || "").trim();
+      if (!badges.length && !releaseNote) return "";
+      return `<div class="plain-progress-card">
+        <div class="plain-progress-head"><strong>交付进展</strong></div>
+        ${badges.length ? `<div class="plain-progress-badges">${badges.join("")}</div>` : ""}
+        ${releaseNote ? `<div class="plain-progress-note small">${esc(releaseNote)}</div>` : ""}
+      </div>`;
+    };
+    const plainProgressHtml = renderPlainProgressCard();
     const userBrief = String(task.plan?.user_brief || "").trim();
     const userBriefHtml = userBrief
       ? `<div class="field user-brief-field"><label>方案说明</label><div class="user-brief-card">${renderMarkdown(userBrief)}</div></div>`
@@ -2611,17 +2662,55 @@ async function renderDrawerBody(task) {
         </details>`
       : `${planReviewCard}
       <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>`;
+    const execInnerHtml = [
+      stageStrip,
+      releaseCard,
+      mergeQueueCard,
+      auditCard,
+      releaseReviewCard,
+      legacyReviewCard,
+      testRunsCard,
+    ].filter(Boolean).join("");
+    const runsForAlert = Array.isArray(task.test_runs) ? task.test_runs.filter((r) => r && typeof r === "object") : [];
+    const latestTestFailed = runsForAlert.length > 0 && runsForAlert[runsForAlert.length - 1]?.passed === false;
+    const auditFailed = Boolean(
+      task.audit_review
+      && typeof task.audit_review === "object"
+      && String(task.audit_review.final_verdict || task.audit_review.status || "").trim() !== "approved",
+    );
+    const releaseReviewFailed = Boolean(
+      task.release_review
+      && typeof task.release_review === "object"
+      && !["ok", "approved"].includes(String(task.release_review.final_verdict || task.release_review.status || "").trim()),
+    );
+    const legacyReviewFailed = Boolean(
+      legacyReviewCard
+      && task.last_review
+      && !["ok", "approved"].includes(String(task.last_review.final_verdict || task.last_review.status || "").trim()),
+    );
+    const releaseFailed = String(task.release_status || "").trim().toLowerCase() === "failed" || task.status === "RELEASE_FAILED";
+    const shouldExpandExecDetails = task.status !== "DONE" && (
+      isPendingMergeQueueReview
+      || releaseFailed
+      || auditFailed
+      || releaseReviewFailed
+      || legacyReviewFailed
+      || latestTestFailed
+    );
+    const techExecHtml = execInnerHtml
+      ? `<details class="tech-exec-details"${shouldExpandExecDetails ? " open" : ""}>
+          <summary>查看工程审查、测试与发布技术详情（供开发/审计参考）</summary>
+          <div class="tech-exec-body">
+            ${execInnerHtml}
+          </div>
+        </details>`
+      : "";
     body.innerHTML = `
-      ${stageStrip}
-      ${releaseCard}
-      ${auditCard}
-      ${mergeQueueCard}
-      ${releaseReviewCard}
-      ${legacyReviewCard}
-      ${testRunsCard}
-      <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
       ${userBriefHtml}
+      ${plainProgressHtml}
+      <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
       ${techPlanHtml}
+      ${techExecHtml}
     `;
     const openTokBtn = $("#btn-open-tokens-tab");
     if (openTokBtn) {

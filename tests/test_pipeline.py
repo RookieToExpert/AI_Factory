@@ -1681,3 +1681,60 @@ def test_user_brief_schema_prompts_isolation_and_notifications(tmp_path: Path):
     assert "新增健康检查开关，打开后能直接看到状态。" in issue_comments[0]
 
 
+def test_plan_review_and_release_prompt_plain_language_and_user_brief_fallback(tmp_path: Path):
+    from devflow.pipeline import _ensure_plan_user_brief
+    from devflow.prompts import build_plan_review_prompt, build_release_prompt
+
+    cfg = _make_cfg(tmp_path)
+    proj = cfg.projects["rayctl"]
+
+    # 1. build_plan_review_prompt enforces major severity for empty or code-leaking user_brief
+    review_prompt = build_plan_review_prompt(cfg, proj, "优化方案页展示", [], _ok_plan())
+    assert "user_brief" in review_prompt
+    assert "为空" in review_prompt
+    assert "文件路径" in review_prompt
+    assert "Schema" in review_prompt
+    assert "major" in review_prompt
+
+    # 2. build_release_prompt enforces plain-language release_note
+    release_prompt = build_release_prompt(
+        proj, _ok_plan(), {"status": "approved", "summary": "ok"}, "abc1234", "https://example/pr/1", True
+    )
+    assert "release_note" in release_prompt
+    assert "大白话" in release_prompt
+    assert "acceptance_checks" in release_prompt
+
+    # 3. _ensure_plan_user_brief fills clean plain fallback when status == "ok" and user_brief is blank
+    blank_plan = {
+        **_ok_plan(),
+        "title": "优化 `devflow/static/app.js` 方案展示",
+        "summary": "调整 devflow/pipeline.py 与 `pytest -v` 展示逻辑，让方案更易懂。",
+        "user_brief": "   ",
+    }
+    ensured = _ensure_plan_user_brief(blank_plan)
+    assert ensured["user_brief"].strip() != ""
+    assert "devflow/static/app.js" not in ensured["user_brief"]
+    assert "devflow/pipeline.py" not in ensured["user_brief"]
+    assert "pytest -v" not in ensured["user_brief"]
+    assert "让方案更易懂" in ensured["user_brief"]
+
+    # Preserves non-empty model user_brief verbatim
+    custom_plan = {**_ok_plan(), "user_brief": "自定义大白话说明"}
+    assert _ensure_plan_user_brief(custom_plan)["user_brief"] == "自定义大白话说明"
+
+    # Non-ok plan keeps empty user_brief untouched
+    needs_user_plan = {**_ok_plan(), "status": "needs_user", "user_brief": ""}
+    assert _ensure_plan_user_brief(needs_user_plan)["user_brief"] == ""
+
+    # 4. run_plan_stage persists non-empty fallback user_brief when model leaves it empty
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = ScriptedRunner([{**_ok_plan(), "user_brief": ""}])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch.handle_incoming(_msg("fb-ub-1", "rayctl simplify display"))
+    task = store.find_by_thread_or_root(thread_id=None, root_id="fb-ub-1", parent_id=None)
+    assert task is not None and task.plan is not None
+    assert str(task.plan.get("user_brief") or "").strip() != ""
+
+

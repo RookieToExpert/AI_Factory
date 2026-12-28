@@ -538,7 +538,7 @@ def build_plan_review_prompt(
    - **改动点真实性**：`files_to_change`、`architecture_notes`、`implementation_steps` 中提及的文件路径、函数/类/配置键、现有行为是否与代码镜像一致；
    - **风险与验证**：兼容性/回滚风险、`acceptance_criteria` 和离线单测是否到位且在当前宿主机可执行；
    - **克制设计**：是否存在明显过度设计、与需求无关的冗余改动或越界步骤（如写入部署/推送/合并操作）；
-   - **通俗说明一致性（`user_brief`）**：当 `status == "ok"` 时，顺带核对 `user_brief` 描述的实际效果是否与技术方案一致、是否漏掉核心诉求或误入底层代码细节；仅当与技术方案实际效果存在矛盾或遗漏核心诉求时记为 `major`，不要因措辞风格吹毛求疵打回。
+   - **通俗说明质量与一致性（`user_brief`）**：当 `status == "ok"` 时，必须严格核对 `user_brief`：若 `user_brief` 为空，或混入文件路径（如 `a/b.py`）、函数/类名、Schema 字段名、CLI 测试命令，或与技术方案实际效果存在矛盾/遗漏核心诉求，**一律记为 `major`**（返回 `revise`）强制改写为面向用户/老板的纯大白话；仅纯措辞风格偏好差异不要吹毛求疵打回。
 3. **只提有证据的问题**：每条 `issues` 必须写明 `severity`（`blocker` / `major` / `minor`）、`point`（问题点）、`evidence`（具体文件路径/代码行或需求依据）、`suggestion`（明确修改建议）。不要空泛挑刺或凭猜测提意见。
 4. **判定口径**：
    - 仅当存在至少一条 `blocker` 或 `major` 问题时，返回 `status: "revise"`；
@@ -862,7 +862,7 @@ def build_release_prompt(
 - **零侵入生产**：绝不读写宿主机运行中的正式 `state.db`、`config.yaml`、线上端口或 LaunchAgent/systemd 服务。
 
 ## 结论路由与严格 JSON 输出（中文）
-- **`status: "ok"`**：所有可执行的实测验收均通过，`blocking_issues` 必须为空 `[]`；`acceptance_checks` **必须非空**，逐条写明实际执行的命令/页面检查和观察到的真实结果；`release_note` 给不超过 120 字的简短中文发布说明。
+- **`status: "ok"`**：所有可执行的实测验收均通过，`blocking_issues` 必须为空 `[]`；`acceptance_checks` **必须非空**，逐条写明实际执行的命令/页面检查和观察到的真实结果；`release_note` 给不超过 120 字的简短中文发布说明，必须使用面向用户/老板的通俗大白话描述上线后的实际效果，严禁出现文件路径、函数/类名、命令行或退出码（底层验证命令细节仅写进 `acceptance_checks`）。
 - **`status: "changes_requested"`**：实测发现真实功能失效、页面元素不可见/布局塌陷、控制台报错、接口错误、未满足 Plan 验收项或破坏原有功能；在 `blocking_issues` 中写清具体复现步骤与观测到的真实错误/输出（编排器将自动退回开发 Bot 修复）。
 - **`status: "needs_user"` / `"blocked"`**：仅当需要负责人做业务/安全拍板或遇不可恢复的外部阻断时使用，并在 `question` 说明原因（其他情况 `question` 为 `""`）。
 """

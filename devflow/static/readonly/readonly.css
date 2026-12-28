@@ -960,6 +960,13 @@ pre {
   color: var(--text-2);
 }
 
+.ro-release-details .ro-section {
+  margin-top: 10px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
 .ro-model-table-wrap {
   margin-top: 10px;
   overflow-x: auto;

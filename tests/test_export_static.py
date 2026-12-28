@@ -1505,6 +1505,67 @@ const legacyDetail = ro.renderTaskDetail({
 assert.ok(legacyDetail.includes("执行方案"));
 assert.ok(legacyDetail.includes("旧技术方案内容"));
 assert.ok(!legacyDetail.includes('class="ro-user-brief"'));
+
+// releaseStatusLabel maps English statuses to plain Chinese and falls back for unknown values
+assert.equal(ro.releaseStatusLabel("succeeded"), "已发布");
+assert.equal(ro.releaseStatusLabel("awaiting"), "待确认发布");
+assert.equal(ro.releaseStatusLabel("running"), "发布中");
+assert.equal(ro.releaseStatusLabel("legacy_running"), "发布中");
+assert.equal(ro.releaseStatusLabel("failed"), "发布失败");
+assert.equal(ro.releaseStatusLabel("skipped"), "已跳过发布");
+assert.equal(ro.releaseStatusLabel("custom_state"), "custom_state");
+
+// Readonly detail orders 方案说明 before 原始需求 and 底层发布摘要, and collapses release info on DONE with user_brief
+const doneBriefDetail = ro.renderTaskDetail({
+  id: "DF-RO-DONE-BRIEF",
+  project_id: "p1",
+  status: "DONE",
+  title: "已完成通俗任务",
+  request_text: "原始需求正文",
+  release_status: "succeeded",
+  release_recipe: "legacy",
+  release_summary: "deployed commit abc123",
+  plan_md: "## 技术细节",
+  plan: {
+    title: "已完成通俗任务",
+    summary: "技术摘要",
+    user_brief: "现在用户可以直接在页面顶部看到大白话说明。",
+  },
+  created_at: "2026-12-25T03:00:00Z",
+  updated_at: "2026-12-25T03:00:00Z",
+  events: [],
+}, { p1: "Proj 1" });
+const roBriefIdx = doneBriefDetail.indexOf("ro-user-brief");
+const roReqIdx = doneBriefDetail.indexOf("原始需求");
+const roRelDetailsIdx = doneBriefDetail.indexOf('<details class="ro-details ro-release-details">');
+assert.ok(roBriefIdx > 0 && roBriefIdx < roReqIdx && roReqIdx < roRelDetailsIdx);
+assert.ok(doneBriefDetail.includes("已发布"));
+assert.ok(!doneBriefDetail.includes("发布 succeeded"));
+assert.ok(!doneBriefDetail.includes('<details class="ro-details ro-release-details" open'));
+
+// RELEASE_FAILED and AWAITING_RELEASE keep release summary visible (not collapsed)
+for (const [st, relSt, expectedLbl] of [
+  ["RELEASE_FAILED", "failed", "发布失败"],
+  ["AWAITING_RELEASE", "awaiting", "待确认发布"],
+]) {
+  const uncollapsedDetail = ro.renderTaskDetail({
+    id: "DF-RO-" + st,
+    project_id: "p1",
+    status: st,
+    title: "发布关注任务",
+    request_text: "原始需求",
+    release_status: relSt,
+    release_recipe: "prod",
+    release_summary: "release detail msg",
+    plan: { title: "t", summary: "s", user_brief: "通俗说明" },
+    created_at: "2026-12-25T03:00:00Z",
+    updated_at: "2026-12-25T03:00:00Z",
+    events: [],
+  }, { p1: "Proj 1" });
+  assert.ok(uncollapsedDetail.includes(expectedLbl));
+  assert.ok(!uncollapsedDetail.includes("ro-release-details"));
+  assert.ok(uncollapsedDetail.indexOf("ro-user-brief") < uncollapsedDetail.indexOf("发布摘要"));
+}
 """
     subprocess.run(["node", "-e", node_test, str(READONLY_STATIC / "readonly.js")], check=True)
 
