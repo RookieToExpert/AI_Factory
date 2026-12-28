@@ -3158,6 +3158,49 @@ eval(source.slice(source.indexOf("async function renderModels"), source.indexOf(
   assert.ok(body.innerHTML.includes("未提供实测验收执行证据（acceptance_checks 为空），编排器护栏已拦截"));
   assert.ok(body.innerHTML.includes("Rebase 后测试拦截"));
 
+  // Plain-language user_brief shown prominently with XSS escaping; technical plan & cross-review collapsed in <details>
+  await renderDrawerBody({
+    id: "DF-UB-1",
+    status: "AWAITING_GO",
+    request_text: "原始需求文本",
+    plan_md: "## 技术方案\n改动 `devflow/pipeline.py`",
+    plan: {
+      title: "通俗方案标题",
+      summary: "技术摘要",
+      user_brief: "我们会在页面顶部新增一个开关，方便随时查看状态。<script>alert(1)</script>",
+      _review: {
+        status: "approve",
+        model: "claude-opus-5-5-high",
+        summary: "技术复核通过",
+        issues: [{ severity: "minor", point: "devflow/pipeline.py 小建议" }],
+      },
+    },
+  });
+  assert.ok(body.innerHTML.includes("方案说明"));
+  assert.ok(body.innerHTML.includes("我们会在页面顶部新增一个开关"));
+  assert.ok(!body.innerHTML.includes("<script>alert(1)</script>"));
+  assert.ok(body.innerHTML.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(body.innerHTML.includes('<details class="tech-plan-details">'));
+  assert.ok(!body.innerHTML.includes('<details class="tech-plan-details" open'));
+  const detailsIdx = body.innerHTML.indexOf('<details class="tech-plan-details">');
+  const briefIdx = body.innerHTML.indexOf("我们会在页面顶部新增一个开关");
+  const techIdx = body.innerHTML.indexOf("devflow/pipeline.py");
+  const revIdx = body.innerHTML.indexOf("技术复核通过");
+  assert.ok(briefIdx > 0 && briefIdx < detailsIdx);
+  assert.ok(techIdx > detailsIdx && revIdx > detailsIdx);
+
+  // Legacy task without user_brief falls back without collapsing into tech-plan-details
+  await renderDrawerBody({
+    id: "DF-UB-LEGACY",
+    status: "AWAITING_GO",
+    request_text: "旧任务需求",
+    plan_md: "## 旧方案正文",
+    plan: { title: "旧标题", summary: "旧摘要" },
+  });
+  assert.ok(!body.innerHTML.includes('class="user-brief-card"'));
+  assert.ok(!body.innerHTML.includes('<details class="tech-plan-details">'));
+  assert.ok(body.innerHTML.includes("旧方案正文"));
+
   // Pool cooldown badge uses data-tone="signal" instead of undefined data-tone="warn"
   overviewResp = {
     feishu_enabled: true,

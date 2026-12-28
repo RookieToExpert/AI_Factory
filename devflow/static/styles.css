@@ -352,3 +352,11 @@ a{color:var(--signal)}
 .policy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:12px;margin-bottom:16px}
 .policy-item{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}
 .sched-summary-cell{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+
+.user-brief-card{padding:14px 16px;border:1px solid color-mix(in srgb,var(--signal) 35%,var(--line));border-radius:var(--r-panel);background:var(--surface-1);line-height:1.6;color:var(--text)}
+.user-brief-card .md-panel,.user-brief-card .md-view{border:0;padding:0;background:transparent;color:var(--text)}
+.tech-plan-details{margin-top:14px;border:1px solid var(--line);border-radius:var(--r-panel);background:var(--surface-1)}
+.tech-plan-details>summary{padding:10px 14px;cursor:pointer;font-size:var(--fs-13);font-weight:600;color:var(--text-2);user-select:none}
+.tech-plan-details>summary:hover{color:var(--text)}
+.tech-plan-details[open]>summary{border-bottom:1px solid var(--line);color:var(--text)}
+.tech-plan-body{padding:12px 14px}

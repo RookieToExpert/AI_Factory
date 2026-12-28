@@ -24,6 +24,7 @@ EXIT_CHANGED = 0
 EXIT_UNCHANGED = 3
 
 MAX_ERROR_CHARS = 2000
+MAX_USER_BRIEF_CHARS = 2000
 MAX_RELEASE_RECIPE_CHARS = 80
 MAX_RELEASE_SUMMARY_CHARS = 240
 MAX_PLAN_MD_BYTES = 60 * 1024
@@ -452,7 +453,7 @@ def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _extract_plan_summary(plan_json: str | None) -> dict[str, Any] | None:
+def _extract_plan_summary(plan_json: str | None, *, home_dir: str | None = None) -> dict[str, Any] | None:
     parsed = _parse_json_dict(plan_json)
     if parsed is None:
         return None
@@ -460,6 +461,10 @@ def _extract_plan_summary(plan_json: str | None) -> dict[str, Any] | None:
         "title": str(parsed["title"]) if parsed.get("title") is not None else "",
         "summary": str(parsed["summary"]) if parsed.get("summary") is not None else "",
     }
+    raw_user_brief = parsed.get("user_brief")
+    if isinstance(raw_user_brief, str) and raw_user_brief.strip():
+        cleaned_brief = _redact_local_paths(sanitize_text(raw_user_brief.strip(), home_dir=home_dir))
+        out["user_brief"] = truncate_chars(cleaned_brief, MAX_USER_BRIEF_CHARS) or ""
     review = _extract_review(parsed.get("_review"))
     if review is not None:
         out["_review"] = review
@@ -629,7 +634,7 @@ def build_snapshot(
             else None
         )
         parsed_plan = _parse_json_dict(row.get("plan_json"))
-        plan_obj = _extract_plan_summary(row.get("plan_json"))
+        plan_obj = _extract_plan_summary(row.get("plan_json"), home_dir=home_dir)
         release_fields = _extract_release_fields(row, parsed_plan, home_dir=home_dir)
         plan_md = _read_plan_md(cfg.logs_dir, task_id, home_dir=home_dir)
         events = store.list_task_events(task_id, limit=MAX_EVENTS_PER_TASK)

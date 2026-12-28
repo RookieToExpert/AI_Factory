@@ -3124,13 +3124,14 @@ class Orchestrator:
                         prompt = (
                             f"请结合用户最新补充/修订意见，直接基于前面已查到的代码与线上事实更新方案并输出严格 JSON：\n"
                             f"用户补充：{latest_note}\n"
-                            f"（不要重复之前已经做过的探查，除非绝对必要。若用户修改了发布方式，如「这次不发了」/「只合并」，请同步更新 `release_plan`。）"
+                            f"（不要重复之前已经做过的探查，除非绝对必要。更新技术方案时请同步更新面向用户/老板的通俗大白话 `user_brief`，严禁出现文件路径、函数/类名、Schema 字段名与测试命令。若用户修改了发布方式，如「这次不发了」/「只合并」，请同步更新 `release_plan`。）"
                             f"{lock_hint_block}{release_hint_block}"
                         )
                     else:
                         prompt = (
                             "刚才会话因上限暂停。请直接基于前面已经查到的所有代码和线上探查事实，"
-                            "不要重复之前的探查，直接收敛并输出最终严格 JSON Plan。"
+                            "不要重复之前的探查，直接收敛并输出最终严格 JSON Plan"
+                            "（包含面向用户/老板的通俗大白话 `user_brief`，严禁出现文件路径、函数/类名、Schema 字段名与测试命令）。"
                             f"{lock_hint_block}{release_hint_block}"
                         )
                 else:
@@ -3474,7 +3475,7 @@ class Orchestrator:
                 self.notify_issue_lifecycle(
                     task,
                     "awaiting_go",
-                    detail=str(stored_plan.get("summary") or stored_plan.get("title") or ""),
+                    detail=str(stored_plan.get("user_brief") or stored_plan.get("summary") or stored_plan.get("title") or ""),
                     dedup_key=f"awaiting_go-{task_id}",
                 )
             elif task.status == "QUEUED":
@@ -5103,24 +5104,22 @@ class Orchestrator:
             meta = f"{meta}, {dur:.1f}s"
 
         if brief:
-            lines = [f"\n🔍 **交叉复核**（{meta}）：{verdict}（{len(issues)} 条意见）"]
-            if summary:
-                lines.append(f"  - 结论：{summary[:160]}")
-            for item in issues[:3]:
-                sev = str(item.get("severity") or "major")
-                point = str(item.get("point") or "").strip()
-                lines.append(f"  - [{sev}] {point[:120]}")
-            if len(issues) > 3:
-                lines.append(f"  - … 其余 {len(issues) - 3} 条详见完整方案")
+            if status == "approve":
+                return "\n🔍 **交叉复核**：已通过独立复核"
             if revised:
-                if responses:
-                    for resp in responses[:3]:
-                        lines.append(f"  - 处理：{resp[:120]}")
-                else:
-                    lines.append("  - 处理：总指挥已按复核意见完成 1 轮修订")
+                adopted = 0
+                rejected = 0
+                for resp in responses:
+                    if "[不采纳]" in resp or "不采纳" in resp or "未采纳" in resp:
+                        rejected += 1
+                    elif "[采纳]" in resp or "采纳" in resp:
+                        adopted += 1
+                if adopted or rejected:
+                    return f"\n🔍 **交叉复核**：已按独立复核意见完成修订（采纳 {adopted} 条 / 未采纳 {rejected} 条）"
+                return "\n🔍 **交叉复核**：已按独立复核意见完成修订"
             if revise_error:
-                lines.append(f"  - ⚠️ 修订失败（未复核修订）：{revise_error[:120]}")
-            return "\n".join(lines)
+                return "\n🔍 **交叉复核**：独立复核建议修订，自动修订未完成（已保留初版方案供确认）"
+            return "\n🔍 **交叉复核**：独立复核建议进一步确认"
 
         lines = [f"\n\n🔍 **交叉复核**（{meta}）：{verdict}"]
         if summary:
@@ -5198,10 +5197,13 @@ class Orchestrator:
             else ""
         )
         tier_line = self._format_tier_line(task)
+        user_brief = str(plan.get("user_brief") or "").strip()
+        user_brief_block = f"\n💡 **方案说明（通俗版）**：\n{user_brief}\n" if user_brief else ""
         return (
             f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration}s）\n"
             f"{tier_line}"
             f"**标题**：{plan.get('title', '')}\n"
+            f"{user_brief_block}"
             f"**摘要**：{plan.get('summary', '')}\n\n"
             f"🏗 **架构说明**：{plan.get('architecture_notes', '')}\n\n"
             f"📁 **预计改动文件**：\n{files}\n\n"
@@ -5221,6 +5223,8 @@ class Orchestrator:
     ) -> str:
         """Safe Feishu overview with a Web Console deep link."""
         title = str(plan.get("title", "")).strip()
+        user_brief = str(plan.get("user_brief") or "").strip()
+        summary = str(plan.get("summary") or "").strip()
         n_files = len(plan.get("files_to_change") or [])
         n_steps = len(plan.get("implementation_steps") or [])
         n_criteria = len(plan.get("acceptance_criteria") or [])
@@ -5239,16 +5243,38 @@ class Orchestrator:
             if need_approval
             else ""
         )
-        return (
+        header = (
             f"📋 **方案已就绪** `{task.id}` · 项目：`{task.project_id}`（`{model}` / `{effort}`, {duration:.1f}s）\n"
             f"{tier_line}"
             f"**标题**：{title}\n"
-            f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准"
+        )
+        tail = (
             f"{release_block}{review_block}{ro_block}\n"
             f"🔗 **查看完整方案**：[点击在 Web 控制台查看完整 Plan]({plan_url})\n"
             f"本地文件：`logs/{task.id}/plan.md`\n\n"
             f"{footer}"
         )
+        budget = max(120, min(1200, 1900 - len(header) - len(tail)))
+        if user_brief:
+            brief_body = (
+                user_brief[: budget - 1].rstrip() + "…"
+                if len(user_brief) > budget
+                else user_brief
+            )
+            content_block = f"💡 **方案说明**：\n{brief_body}"
+        else:
+            overview = f"**概览**：预计改动 {n_files} 个文件、{n_steps} 个实施步骤、{n_criteria} 项验收标准"
+            if summary:
+                summary_budget = max(60, budget - len(overview) - 12)
+                summary_text = (
+                    summary[: summary_budget - 1].rstrip() + "…"
+                    if len(summary) > summary_budget
+                    else summary
+                )
+                content_block = f"**摘要**：{summary_text}\n{overview}"
+            else:
+                content_block = overview
+        return f"{header}{content_block}{tail}"
 
     def _format_task_brief(self, t: Task) -> str:
         tier_part = f" [档位：{t.tier}]" if t.tier else ""
