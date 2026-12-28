@@ -755,8 +755,25 @@ def test_issue_lifecycle_comments_sanitization_and_non_blocking_failures(tmp_pat
     assert store.get_task(task.id).status == "NEEDS_USER"
     orch.fail_task(task.id, reason="Failed with token=abc123")
     assert store.get_task(task.id).status == "FAILED"
-    orch.cancel_task(task.id, reason="Cancelled manually")
-    assert store.get_task(task.id).status == "CANCELLED"
+    # Cancelling an already-terminal FAILED task is a safe no-op
+    assert orch.cancel_task(task.id, reason="Cancelled manually") is None
+    assert store.get_task(task.id).status == "FAILED"
+    # Cancelling a non-terminal issue task still succeeds even when issue_commenter raises
+    task2 = store.create_issue_task(
+        chat_id="oc_test",
+        root_message_id="gh-rayctl-880-abc",
+        thread_id="gh-rayctl-880-abc",
+        project_id="rayctl",
+        request_text="Fix #880",
+        preset=None,
+        issue_number=880,
+        issue_url="https://github.com/RookieToExpert/rayctl/issues/880",
+        title="Fix #880",
+    )
+    assert task2 is not None
+    cancelled = orch.cancel_task(task2.id, reason="Cancelled manually")
+    assert cancelled is not None and cancelled.status == "CANCELLED"
+    assert store.get_task(task2.id).status == "CANCELLED"
 
     # 4. comment_on_issue=False disables commenting completely
     proj_quiet = replace(proj, github_issues=replace(proj.github_issues, comment_on_issue=False))

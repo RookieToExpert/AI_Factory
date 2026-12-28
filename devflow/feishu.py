@@ -289,6 +289,8 @@ class IncomingMessage:
     mentioned_bot: bool
     mentioned_roles: tuple[str, ...] = ()
     attachments: tuple[str, ...] = ()
+    project_id: str | None = None
+    project_locked: bool = False
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")
