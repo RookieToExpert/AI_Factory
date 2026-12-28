@@ -1780,9 +1780,19 @@ class CLIRunner:
                     if is_rate_limit:
                         rate_limit_msg_box.append((scan_text or line).strip()[:600])
                         rate_limit_event.set()
+                        if on_line is not None:
+                            try:
+                                on_line(tag, line)
+                            except Exception:
+                                pass
                     elif is_cap:
                         capacity_msg_box.append((scan_text or line).strip()[:600])
                         capacity_event.set()
+                        if on_line is not None:
+                            try:
+                                on_line(tag, line)
+                            except Exception:
+                                pass
                     else:
                         made_progress = False
                         # Clear transient flags if the CLI recovered and produced a real turn/tool event
@@ -2048,7 +2058,25 @@ class CLIRunner:
                 raise ModelCapacityError(f"agy 容量不足（{role_cfg.model}）：{err_tail}")
             raise RuntimeError(f"agy 退出码 {rc}（日志 `{live_log}`）: {err_tail}")
 
-        envelope = final_result_box[-1] if final_result_box else _extract_json_object(stdout)
+        envelope: dict[str, Any] | None = final_result_box[-1] if final_result_box else None
+        if envelope is None:
+            for raw_line in reversed(stdout.splitlines()):
+                s = raw_line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(ev, dict):
+                    if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                        envelope = ev["result"]
+                        break
+                    if "status" in ev or "structured_output" in ev or "response" in ev:
+                        envelope = ev
+                        break
+        if envelope is None:
+            envelope = _extract_json_object(stdout)
         if isinstance(envelope, dict) and envelope.get("event") == "result" and isinstance(envelope.get("result"), dict):
             envelope = envelope["result"]
         if envelope.get("status") == "ERROR":

@@ -262,6 +262,108 @@ def test_agy_status_error_capacity_remains_capacity_error(tmp_path: Path):
         )
 
 
+def test_agy_multiline_ndjson_429_rc0_triggers_cooldown_and_failover(tmp_path: Path):
+    """Real `agy --output-format stream-json` emits init + step_update + result NDJSON lines and exits 0."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(tmp_path / "state.db")
+    tracker = PoolCooldownTracker(store=store)
+    runner = CLIRunner(cfg, ProcessRegistry(), cooldowns=tracker)
+    fake_agy = tmp_path / "agy"
+    err_payload = (
+        "RESOURCE_EXHAUSTED (code 429): " + ("upstream detail " * 18)
+        + "You have exhausted your quota for this model. Resets in 4h0m23s."
+    )
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "model = ''\n"
+        "for i, a in enumerate(sys.argv):\n"
+        "    if a == '--model' and i + 1 < len(sys.argv):\n"
+        "        model = sys.argv[i + 1]\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-ndjson-1'}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-ndjson-1', 'step_index': 1, 'step_type': 'planner', 'state': 'running'}}), flush=True)\n"
+        "if 'gemini' in model.lower() or 'carbon' in model.lower():\n"
+        f"    print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'conv-ndjson-1', 'status': 'ERROR', 'error': {err_payload!r}}}}}), flush=True)\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-ndjson-2', 'status': 'OK', 'structured_output': {'ok': True, 'via': model}}}), flush=True)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    backup = RoleConfig("supervisor", "agy", "claude-4.5-sonnet", "high", 30, 15, 30)
+    primary = RoleConfig(
+        "supervisor", "agy", "gemini-4-carbon-high", "high", 30, 15, 30,
+        fallback=(backup,),
+    )
+
+    # 1. Direct _run_once must raise ModelRateLimitError (never JSONDecodeError) and preserve reset hint
+    captured_sids: list[str] = []
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        runner._run_once(
+            task_id="T-AGY-NDJSON-429",
+            stage="plan",
+            role_cfg=primary,
+            prompt="hello",
+            schema={"type": "object"},
+            cwd=tmp_path,
+            on_session_id=captured_sids.append,
+        )
+    assert "Resets in 4h0m23s" in str(exc_info.value)
+    assert captured_sids == ["conv-ndjson-1"]
+
+    # 2. run_structured must write agy:gemini cooldown and fail over to agy:claude_gpt
+    failovers: list[tuple[str, str, str]] = []
+    res = runner.run_structured(
+        task_id="T-AGY-NDJSON-FAILOVER",
+        stage="plan",
+        role_cfg=primary,
+        prompt="hello",
+        schema={"type": "object"},
+        cwd=tmp_path,
+        on_failover=lambda prev, nxt, reason: failovers.append((prev.model, nxt.model, reason)),
+    )
+    assert res.data["ok"] is True
+    assert res.model == "claude-4.5-sonnet"
+    assert len(failovers) == 1
+    assert failovers[0][0] == "gemini-4-carbon-high"
+    assert failovers[0][1] == "claude-4.5-sonnet"
+    active = {item["pool_key"]: item for item in runner.cooldowns.list_active()}
+    assert "agy:gemini" in active
+    assert active["agy:gemini"]["remaining_sec"] > 4 * 3600
+
+
+def test_agy_multiline_ndjson_capacity_rc0_classified_as_capacity_not_cooldown(tmp_path: Path):
+    """Real multi-line NDJSON capacity error with rc=0 must raise ModelCapacityError and NOT write pool cooldown."""
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(tmp_path / "state.db")
+    tracker = PoolCooldownTracker(store=store)
+    runner = CLIRunner(cfg, ProcessRegistry(), cooldowns=tracker)
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-cap-1'}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-cap-1', 'step_index': 1, 'step_type': 'planner', 'state': 'running'}}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-cap-1', 'status': 'ERROR', 'error': 'Selected model is at capacity, please retry'}}), flush=True)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    role = RoleConfig("supervisor", "agy", "gemini-4-carbon-high", "high", 30, 15, 30)
+    with pytest.raises(ModelCapacityError):
+        runner._run_once(
+            task_id="T-AGY-NDJSON-CAP",
+            stage="plan",
+            role_cfg=role,
+            prompt="hello",
+            schema={"type": "object"},
+            cwd=tmp_path,
+        )
+    assert runner.cooldowns.list_active() == []
+
+
 def test_classify_app_server_error_preserves_tail_reset_time(tmp_path: Path):
     long_prefix = "x" * 320
     err = classify_app_server_error(
