@@ -2594,17 +2594,34 @@ async function renderDrawerBody(task) {
         )
       : "";
     const testRunsCard = renderTestRunsCard(task.test_runs);
+    const userBrief = String(task.plan?.user_brief || "").trim();
+    const userBriefHtml = userBrief
+      ? `<div class="field user-brief-field"><label>方案说明</label><div class="user-brief-card">${renderMarkdown(userBrief)}</div></div>`
+      : "";
+    const techPlanSummary = planReviewCard
+      ? "查看底层技术方案与交叉复核（供开发/审计参考）"
+      : "查看底层技术方案（供开发/审计参考）";
+    const techPlanHtml = userBrief
+      ? `<details class="tech-plan-details">
+          <summary>${techPlanSummary}</summary>
+          <div class="tech-plan-body">
+            ${planReviewCard}
+            <div class="field"><label>底层技术方案 (plan.md)</label>${renderMarkdown(planText)}</div>
+          </div>
+        </details>`
+      : `${planReviewCard}
+      <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>`;
     body.innerHTML = `
       ${stageStrip}
       ${releaseCard}
-      ${planReviewCard}
       ${auditCard}
       ${mergeQueueCard}
       ${releaseReviewCard}
       ${legacyReviewCard}
       ${testRunsCard}
       <div class="field"><label>原始需求</label><div class="plan-box">${esc(task.request_text)}</div></div>
-      <div class="field"><label>完整方案 (plan.md)</label>${renderMarkdown(planText)}</div>
+      ${userBriefHtml}
+      ${techPlanHtml}
     `;
     const openTokBtn = $("#btn-open-tokens-tab");
     if (openTokBtn) {

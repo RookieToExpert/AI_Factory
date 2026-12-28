@@ -59,6 +59,7 @@ PLAN_SCHEMA: dict[str, Any] = {
         "status": {"type": "string", "enum": ["ok", "needs_user", "blocked"]},
         "project_id": {"type": "string"},
         "title": {"type": "string"},
+        "user_brief": {"type": "string"},
         "summary": {"type": "string"},
         "architecture_notes": {"type": "string"},
         "files_to_change": {"type": "array", "items": {"type": "string"}},
@@ -95,6 +96,7 @@ PLAN_SCHEMA: dict[str, Any] = {
         "status",
         "project_id",
         "title",
+        "user_brief",
         "summary",
         "architecture_notes",
         "files_to_change",
@@ -231,6 +233,13 @@ RELEASE_DESIGN_SCHEMA: dict[str, Any] = {
     },
     "required": ["release", "questions", "confidence"],
 }
+
+
+def extract_engineering_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of the plan with user-facing brief and internal review metadata stripped."""
+    if not isinstance(plan, dict):
+        return {}
+    return {k: v for k, v in plan.items() if k not in ("user_brief", "_review")}
 
 
 def format_audit_diff(diff_text: str, max_chars: int = 80_000) -> str:
@@ -461,8 +470,11 @@ def build_plan_prompt(
    - 若用户说明或补充意见要求「只合并」/「这次不发了」/「跳过发布」，设置 `trigger: "none"`、`params: []`；
    - 若用户发布说明含糊、缺必填参数或存在歧义，将 `confidence` 设为 `"low"`（编排器会自动追问用户，绝不瞎猜）；若现有 recipes 无法覆盖用户发布诉求，如实填写未知方案名或设 `confidence: "low"`。
 6. **效率与 Token 控制**：你是总指挥，只做定位根因和架构设计。若确实需要只读查线上/开发机 API 真实返回字段以确认 bug，请尽量合并为 **1~2 次**命令查完，拿到核心证据后立刻收敛并输出 Plan，避免反复零碎探查导致超时或浪费 tokens。
-7. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`；`review_responses` 仅在根据交叉复核意见修订方案时填写逐条处理说明，初次规划填 `[]`。
-8. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
+7. **双视图同源规范（`user_brief` vs 技术方案字段）**：
+   - `user_brief`（面向不懂代码的**用户/老板**）：当 `status == "ok"` 时，必须用通俗易懂的日常大白话（建议 3~6 条简短要点或 2~3 小段 Markdown，约 120~400 字）讲清「打算加什么/怎么改」「改完后用起来有什么变化或注意事项」；**严禁出现**代码文件路径、函数名、类名、Schema/数据库字段名、CLI 或测试命令等底层技术细节。当 `status` 为 `needs_user` / `blocked` 时，`user_brief` 填空字符串 `""`，且 `question` 也尽量用业务大白话向用户提问。
+   - `summary`、`architecture_notes`、`files_to_change`、`implementation_steps`、`acceptance_criteria`、`risks`（面向开发与审计工程师）：保持原有专业工程深度与可执行性不变。
+8. 所有自然语言字段使用简洁专业的中文。`question` 在 `status == "ok"` 时填空字符串 `""`；`review_responses` 仅在根据交叉复核意见修订方案时填写逐条处理说明，初次规划填 `[]`。
+9. **宿主机可验证验收原则**：`acceptance_criteria` 必须区分本机可自动化执行的必过项与外部/跨平台手工验证项；严禁把宿主机未安装工具（如无 `docker`、非目标 OS 构建工具）列为自动化流水线的必过阻断门槛。
 """
 
 
@@ -525,7 +537,8 @@ def build_plan_review_prompt(
    - **需求覆盖**：方案范围是否完整覆盖用户原始需求与全部补充意见，有无遗漏关键路径或边界条件；
    - **改动点真实性**：`files_to_change`、`architecture_notes`、`implementation_steps` 中提及的文件路径、函数/类/配置键、现有行为是否与代码镜像一致；
    - **风险与验证**：兼容性/回滚风险、`acceptance_criteria` 和离线单测是否到位且在当前宿主机可执行；
-   - **克制设计**：是否存在明显过度设计、与需求无关的冗余改动或越界步骤（如写入部署/推送/合并操作）。
+   - **克制设计**：是否存在明显过度设计、与需求无关的冗余改动或越界步骤（如写入部署/推送/合并操作）；
+   - **通俗说明一致性（`user_brief`）**：当 `status == "ok"` 时，顺带核对 `user_brief` 描述的实际效果是否与技术方案一致、是否漏掉核心诉求或误入底层代码细节；仅当与技术方案实际效果存在矛盾或遗漏核心诉求时记为 `major`，不要因措辞风格吹毛求疵打回。
 3. **只提有证据的问题**：每条 `issues` 必须写明 `severity`（`blocker` / `major` / `minor`）、`point`（问题点）、`evidence`（具体文件路径/代码行或需求依据）、`suggestion`（明确修改建议）。不要空泛挑刺或凭猜测提意见。
 4. **判定口径**：
    - 仅当存在至少一条 `blocker` 或 `major` 问题时，返回 `status: "revise"`；
@@ -556,7 +569,7 @@ def build_plan_revision_prompt(
         )
     issues_block = "\n".join(issue_lines) if issue_lines else "- （复核者未列出具体条目，请参考复核摘要审视方案）"
     lock_line = (
-        f"\n4. 目标项目已由用户锁定为 `{locked_project_id}`，`project_id` 必须为 `{locked_project_id}`。"
+        f"\n5. 目标项目已由用户锁定为 `{locked_project_id}`，`project_id` 必须为 `{locked_project_id}`。"
         if locked_project_id
         else ""
     )
@@ -569,7 +582,8 @@ def build_plan_revision_prompt(
 ## 修订要求（仅此一轮，请一次性收敛）
 1. 针对上述每一条问题逐条核实并处理：**采纳则直接修改方案对应字段，不采纳则说明具体代码/需求依据**。
 2. 在输出 JSON 的 `review_responses` 数组中按条给出简洁中文处理说明（例如 `"[采纳] #1 ..."` 或 `"[不采纳] #2 ..."`）。
-3. 严格保持 `PLAN_SCHEMA` 全部必填字段完整合法，只读分析、严禁修改任何代码文件。{lock_line}"""
+3. 修订技术方案时必须**同步更新**面向用户/老板的通俗大白话 `user_brief`，确保与最新方案效果一致，且**严禁出现**文件路径、函数/类名、Schema 字段名与测试命令。
+4. 严格保持 `PLAN_SCHEMA` 全部必填字段完整合法，只读分析、严禁修改任何代码文件。{lock_line}"""
 
     if base_plan_prompt:
         prev_block = ""
@@ -654,6 +668,7 @@ Blocking Issues：
 {last_test_output[-4000:]}
 ```
 """
+    engineering_plan = extract_engineering_plan(plan)
     if merge_conflict_note:
         sync_cmd = (
             f"git rebase origin/{project.default_branch}"
@@ -671,7 +686,7 @@ Blocking Issues：
 
 ## 原任务架构方案（仅作保留本任务意图的参考）
 ```json
-{json.dumps(plan, ensure_ascii=False, indent=2)}
+{json.dumps(engineering_plan, ensure_ascii=False, indent=2)}
 ```
 {notes_block}{rework_block}{test_feedback}{memory_block}
 
@@ -688,7 +703,7 @@ Blocking Issues：
 
 ## 已批准的架构方案（Plan）
 ```json
-{json.dumps(plan, ensure_ascii=False, indent=2)}
+{json.dumps(engineering_plan, ensure_ascii=False, indent=2)}
 ```
 {notes_block}{attach_block}{rework_block}{test_feedback}{memory_block}
 
@@ -744,12 +759,13 @@ def build_audit_prompt(
             f"{extra_review_notes.strip()}"
         )
 
+    engineering_plan = extract_engineering_plan(plan)
     return f"""你是独立代码审计工程师（{bot_name or 'audit'}），正在对 `{project.id}` ({project.stack}) 的第 {attempt} 轮候选提交做独立审查。
 {custom_system_prompt}
 
 ## 已批准的方案（Plan）
 ```json
-{json.dumps(plan, ensure_ascii=False, indent=2)}
+{json.dumps(engineering_plan, ensure_ascii=False, indent=2)}
 ```
 
 ## 开发自述（仅供参考，以真实 Diff 和实测输出为准）
