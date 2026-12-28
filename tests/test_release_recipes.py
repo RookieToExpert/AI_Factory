@@ -992,13 +992,7 @@ def test_web_api_release_recipes_board_history_actions_and_token_analytics(tmp_p
             method="POST",
         )
         with urlopen(req, timeout=5) as resp:
-            assert resp.status == 202
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            cur = store.get_task(t_await.id)
-            if cur and cur.status == "DONE":
-                break
-            time.sleep(0.05)
+            assert resp.status == 200
         assert store.get_task(t_await.id).status == "DONE"
         assert store.get_task(t_await.id).release_status == "skipped"
     finally:
