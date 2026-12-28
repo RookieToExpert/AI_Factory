@@ -637,17 +637,298 @@ def test_concise_mode_full_lifecycle_suppresses_noise_and_preserves_observabilit
     task = store.find_by_thread_or_root(thread_id=None, root_id="concise-1", parent_id=None)
     assert task is not None and task.status == "DONE"
 
-    # In concise mode, ONLY the plan-ready card and final release-done card are sent to Feishu
+    # In concise mode, ONLY the 7 expected lifecycle notifications are sent:
+    # ack -> plan -> go -> dev-start -> audit-start -> release-stage-start -> release-done
+    # (internal rework loops, triage, plan-review, failovers, heartbeats, test-failed, merge-conflict are silenced)
+    from devflow.feishu import build_feishu_card
+
     keys = [p["dedup_key"] for p in notifier.posts]
-    assert len(keys) == 2, f"unexpected Feishu notifications in concise mode: {keys}"
-    assert keys[0].startswith("plan-")
-    assert keys[1].startswith("release-done-")
+    assert len(keys) == 7, f"unexpected Feishu notifications in concise mode: {keys}"
+    expected_prefixes = [
+        f"ack-{task.id}",
+        "plan-",
+        "go-",
+        "dev-start-",
+        "audit-start-",
+        "release-stage-start-",
+        "release-done-",
+    ]
+    for key, prefix in zip(keys, expected_prefixes):
+        assert key.startswith(prefix), f"expected {key!r} to start with {prefix!r}; all keys={keys}"
+    assert len(keys) == len(set(keys))
+
+    roles = [p["role"] for p in notifier.posts]
+    assert roles == ["supervisor", "supervisor", "supervisor", "dev", "audit", "release", "release"]
+    assert set(roles) == {"supervisor", "dev", "audit", "release"}
+
+    # Verify release-stage-start renders blue (in-progress), not green (completed)
+    rel_start_post = notifier.posts[5]
+    assert build_feishu_card(rel_start_post["text"])["header"]["template"] == "blue"
+    assert build_feishu_card(notifier.posts[6]["text"])["header"]["template"] == "green"
 
     # Full observability preserved in SQLite events and PoolCooldownTracker
     event_kinds = {e["kind"] for e in store.list_events(task.id, limit=200)}
     for expected_kind in ("triaged", "plan_review", "model_failover", "test_failed", "dev_done", "changes_requested", "merge_conflict", "merged_default", "done"):
         assert expected_kind in event_kinds
     assert any(c["pool_key"] == "codex" for c in tracker.list_active())
+
+
+def test_concise_mode_user_command_acks_queue_and_stage_transitions(tmp_path: Path):
+    """Verify concise mode emits immediate acks for revise/dev-queued/reopen/resume/manual-release/plan-queue/reldesign."""
+    from dataclasses import replace as dc_replace
+    from devflow.runners import RunResult
+
+    # 1. revise-*, resume-*, and reopen-* (verify reopen-* fires BEFORE _cleanup_residual_worktree)
+    cfg = _cfg_with_tiering(tmp_path / "cmd", triage=False, plan_review=False)
+    assert cfg.feishu.notify_mode == "concise"
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+
+    class ResumeReopenRunner:
+        def __init__(self) -> None:
+            self.dev_calls = 0
+
+        def run_structured(self, *, stage, role_cfg, **kwargs):
+            if stage == "plan":
+                return RunResult(_ok_plan(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("dev-"):
+                self.dev_calls += 1
+                if self.dev_calls == 1:
+                    return RunResult(
+                        {"status": "needs_user", "summary": "need choice", "changed_files": [], "tests_run": "", "notes_for_reviewer": "", "question": "选 A 还是 B？"},
+                        "{}",
+                        0.1,
+                        role_cfg.cli,
+                        role_cfg.model,
+                        role_cfg.effort,
+                    )
+                return RunResult(_ok_dev(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            if stage.startswith("audit-"):
+                return RunResult(_ok_audit(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+            return RunResult(_ok_release(), "{}", 0.1, role_cfg.cli, role_cfg.model, role_cfg.effort)
+
+    orch = Orchestrator(cfg, store, notifier, runner=ResumeReopenRunner(), registry=ProcessRegistry())
+    wt = tmp_path / "cmd" / "wt-1"
+    wt.mkdir(parents=True)
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "cmd/repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/cmd1", "base1")),
+        patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(101, "https://github.com/x/y/pull/101")),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged101"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("cmd-1", "rayctl add feature"))
+        orch.handle_incoming(_msg("cmd-rev", "请补充边界测试", root_id="cmd-1", mentioned=False))
+        orch.handle_incoming(_msg("cmd-go", "go", root_id="cmd-1", mentioned=False))
+
+        task = store.find_by_thread_or_root(thread_id=None, root_id="cmd-1", parent_id=None)
+        assert task is not None and task.status == "NEEDS_USER"
+        keys_before_resume = [p["dedup_key"] for p in notifier.posts]
+        assert any(k == f"ack-{task.id}" for k in keys_before_resume)
+        assert any(k == "revise-cmd-rev" for k in keys_before_resume)
+        assert any(k == "go-cmd-go" for k in keys_before_resume)
+        assert any(k.startswith("dev-start-") for k in keys_before_resume)
+        assert any(k.startswith("pause-DEVELOPING-") for k in keys_before_resume)
+
+        # Resume from NEEDS_USER -> emits resume-* and announces new delivery cycle stages
+        post_count_before_resume = len(notifier.posts)
+        orch.handle_incoming(_msg("cmd-resume", "选 A", root_id="cmd-1", mentioned=False))
+        task = store.get_task(task.id)
+        assert task is not None and task.status == "DONE"
+        resumed_keys = [p["dedup_key"] for p in notifier.posts[post_count_before_resume:]]
+        assert resumed_keys[0] == "resume-cmd-resume"
+        assert any(k.startswith("dev-start-") for k in resumed_keys)
+        assert any(k.startswith("audit-start-") for k in resumed_keys)
+        assert any(k.startswith("release-stage-start-") for k in resumed_keys)
+        assert any(k.startswith("release-done-") for k in resumed_keys)
+
+        # Reopen from terminal DONE via Feishu thread reply -> reopen-* MUST fire BEFORE _cleanup_residual_worktree
+        order_log: list[str] = []
+        orig_post = notifier.post
+
+        def _tracking_post(*args, **kwargs):
+            res = orig_post(*args, **kwargs)
+            dk = kwargs.get("dedup_key", "")
+            if dk.startswith("reopen-"):
+                order_log.append(f"post:{dk}")
+            return res
+
+        def _tracking_cleanup(t, prev_wt):
+            order_log.append("cleanup")
+
+        with (
+            patch.object(notifier, "post", side_effect=_tracking_post),
+            patch.object(orch, "_cleanup_residual_worktree", side_effect=_tracking_cleanup),
+        ):
+            orch.handle_incoming(_msg("cmd-reopen", "再加一个参数校验", root_id="cmd-1", mentioned=False))
+        assert order_log == ["post:reopen-cmd-reopen", "cleanup"]
+
+        # Reopen via Web prepare_control_action("reopen") -> reopen-* ALSO fires BEFORE _cleanup_residual_worktree
+        store.update_task(task.id, status="DONE")
+        order_log.clear()
+        with (
+            patch.object(notifier, "post", side_effect=_tracking_post),
+            patch.object(orch, "_cleanup_residual_worktree", side_effect=_tracking_cleanup),
+        ):
+            res = orch.prepare_control_action(task.id, "reopen", text="Web 端补充要求", trigger_id="web-1")
+            assert res.ok and res.background is not None
+            res.background()
+        assert order_log == ["post:reopen-web-1", "cleanup"]
+
+    # 2. dev-queued-* is sent in concise mode, while background dev-queue-start-* stays silent
+    cfg_q = _cfg_with_tiering(tmp_path / "devq", triage=False, plan_review=False)
+    proj_q = cfg_q.projects["rayctl"]
+    cfg_q.projects["rayctl"] = dc_replace(proj_q, max_dev_concurrency=1)
+    store_q = TaskStore(cfg_q.db_path)
+    notifier_q = FakeNotifier(cfg_q.feishu)
+    orch_q = Orchestrator(cfg_q, store_q, notifier_q, runner=_RecordingRunner([_ok_plan(), _ok_plan()]), registry=ProcessRegistry())
+
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "devq/repos/rayctl"):
+        orch_q.handle_incoming(_msg("dq-1", "rayctl task one"))
+        orch_q.handle_incoming(_msg("dq-2", "rayctl task two"))
+
+    t1 = store_q.find_by_thread_or_root(thread_id=None, root_id="dq-1", parent_id=None)
+    t2 = store_q.find_by_thread_or_root(thread_id=None, root_id="dq-2", parent_id=None)
+    assert t1 is not None and t2 is not None
+    # Hold the single dev slot with t1
+    store_q.update_task(t1.id, status="DEVELOPING")
+    # Approving t2 queues it -> emits dev-queued-* in concise mode
+    orch_q.handle_incoming(_msg("dq-2-go", "go", root_id="dq-2", mentioned=False))
+    t2 = store_q.get_task(t2.id)
+    assert t2 is not None and t2.status == "QUEUED"
+    assert any(p["dedup_key"].startswith("dev-queued-dq-2-go-") for p in notifier_q.posts)
+
+    # Background dequeue (_run_dequeued_dev_task) keeps dev-queue-start-* silent in concise mode
+    store_q.update_task(t1.id, status="DONE")
+    with patch.object(orch_q, "run_delivery_stages", return_value=t2):
+        orch_q.drain_dev_queue("rayctl")
+        orch_q.wait_for_dev_queue(timeout=5.0)
+    assert not any(p["dedup_key"].startswith("dev-queue-start-") for p in notifier_q.posts)
+
+    # 3. from_queue=True in run_plan_stage emits plan-start-<task_id> in concise mode
+    q_task = store_q.create_task(
+        chat_id="c",
+        root_message_id="issue-root-1",
+        thread_id=None,
+        project_id="rayctl",
+        request_text="queued issue task",
+        preset=None,
+    )
+    store_q.update_task(q_task.id, status="QUEUED")
+    orch_q_plan = Orchestrator(cfg_q, store_q, notifier_q, runner=_RecordingRunner([_ok_plan()]), registry=ProcessRegistry())
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "devq/repos/rayctl"):
+        orch_q_plan.run_plan_stage(q_task.id, from_queue=True)
+    assert any(p["dedup_key"] == f"plan-start-{q_task.id}" for p in notifier_q.posts)
+
+    # 4. Manual release (AWAITING_RELEASE / RELEASE_FAILED) emits release-start-* in concise mode
+    rel_task = store_q.create_task(
+        chat_id="c",
+        root_message_id="rel-root-1",
+        thread_id=None,
+        project_id="rayctl",
+        request_text="manual release task",
+        preset=None,
+    )
+    store_q.update_task(
+        rel_task.id,
+        status="AWAITING_RELEASE",
+        merged_sha="abcdef1234567890",
+        head_sha="abcdef1234567890",
+        pr_number=55,
+        pr_url="https://github.com/x/y/pull/55",
+        plan_json=json.dumps({**_ok_plan(), "release_plan": {"recipe": "legacy", "trigger": "manual", "params": {}}}, ensure_ascii=False),
+    )
+    rel_before = len(notifier_q.posts)
+    with patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed ok"):
+        orch_q.handle_incoming(_msg("rel-go-1", "release", root_id="rel-root-1", mentioned=False))
+    rel_keys = [p["dedup_key"] for p in notifier_q.posts[rel_before:]]
+    assert rel_keys[0] == "release-start-rel-go-1"
+    assert not any(k.startswith("release-stage-start-") for k in rel_keys)
+    assert any(k.startswith("release-done-") for k in rel_keys)
+
+    # 5. Release-design command & follow-up emit reldesign-ack-* / reldesign-redraft-ack-* before drafting
+    rd_before = len(notifier_q.posts)
+    fake_draft_result = {
+        "base_hash": "hash1",
+        "draft": {"default": "merge_only", "recipes": {"merge_only": {"type": "none"}}},
+        "findings": [],
+        "questions": [],
+        "diff": {"added": [], "modified": [], "removed": []},
+        "summary": "draft ok",
+    }
+    with patch.object(orch_q, "draft_project_release", return_value=fake_draft_result):
+        orch_q.handle_incoming(_msg("rd-1", "发布方案：rayctl 新增一个发布方案"))
+        # Trivial ack inside draft thread must NOT trigger redraft-ack
+        orch_q.handle_incoming(_msg("rd-trivial", "好的", root_id="rd-1", mentioned=False))
+        # Substantive follow-up MUST trigger reldesign-redraft-ack-* before reldesign-redraft-*
+        orch_q.handle_incoming(_msg("rd-2", "改成手动触发", root_id="rd-1", mentioned=False))
+    rd_keys = [p["dedup_key"] for p in notifier_q.posts[rd_before:]]
+    assert rd_keys == [
+        "reldesign-ack-rd-1",
+        "reldesign-draft-rd-1",
+        "reldesign-redraft-ack-rd-2",
+        "reldesign-redraft-rd-2",
+    ]
+
+
+def test_verbose_mode_multi_round_rework_dedup_keys_are_unique(tmp_path: Path):
+    """In verbose mode, repeated DEVELOPING / AUDITING / RELEASING entries all notify with unique dedup_keys."""
+    cfg = _cfg_with_tiering(tmp_path, triage=False, plan_review=False, notify_mode="verbose")
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    runner = _RecordingRunner([
+        _ok_plan(),
+        # r1: audit rejects -> rework
+        _ok_dev("r1"),
+        {"status": "changes_requested", "summary": "fix bug", "blocking_issues": ["bug"], "non_blocking_notes": [], "question": ""},
+        # r2: audit approves -> release hits merge conflict -> bounce back
+        _ok_dev("r2"),
+        _ok_audit(),
+        # r3: audit approves -> release passes
+        _ok_dev("r3"),
+        _ok_audit(),
+        _ok_release(),
+    ])
+    orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+    wt = tmp_path / "wt-verbose"
+    wt.mkdir()
+    with (
+        patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"),
+        patch("devflow.pipeline.create_worktree", return_value=(wt, "devflow/verb", "base1")),
+        patch(
+            "devflow.pipeline.commit_worktree_changes",
+            side_effect=[
+                ("head1", "diff1", "hash1"),
+                ("head2", "diff2", "hash2"),
+                ("head3", "diff3", "hash3"),
+            ],
+        ),
+        patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "PASS", "ok")),
+        patch("devflow.pipeline.push_and_upsert_pr", return_value=(77, "https://github.com/x/y/pull/77")),
+        patch(
+            "devflow.pipeline.rebase_worktree_onto_default",
+            side_effect=[RuntimeError("CONFLICT a.go"), (True, "head4", "base2")],
+        ),
+        patch("devflow.pipeline.push_worktree_branch"),
+        patch("devflow.pipeline.verify_release_checkout"),
+        patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+        patch("devflow.pipeline.merge_pr_locked", return_value="merged77"),
+        patch("devflow.pipeline.run_post_merge_deploy", return_value="ok"),
+        patch("devflow.pipeline.remove_worktree"),
+    ):
+        orch.handle_incoming(_msg("verb-1", "rayctl fix multi"))
+        orch.handle_incoming(_msg("verb-go", "go", root_id="verb-1", mentioned=False))
+
+    keys = [p["dedup_key"] for p in notifier.posts]
+    assert len(keys) == len(set(keys)), f"duplicate dedup_keys found: {keys}"
+    assert sum(1 for k in keys if k.startswith("dev-start-")) == 3
+    assert sum(1 for k in keys if k.startswith("audit-start-")) == 3
+    assert sum(1 for k in keys if k.startswith("release-stage-start-")) == 2
 
 
 def test_concise_mode_preserves_blockers_readonly_warnings_and_direct_user_replies(tmp_path: Path):
