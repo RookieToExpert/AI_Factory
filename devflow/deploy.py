@@ -766,7 +766,7 @@ def schedule_idle_reload(
         "    try:\n"
         "        summary = run_post_deploy_checks(cfg, proj, cfg.repos_dir / pid, sha, deploy_cfg=target_cfg)\n"
         "        if summary:\n"
-        "            notifier.post(role='release', parent_message_id=root_mid, text=f'✅ `{task_id}` 重载完成，{summary}', dedup_key=f'reload-ok-{sha[:8]}')\n"
+        "            notifier.post(role='release', parent_message_id=root_mid, text=f'✅ `{task_id}` 重载完成，{summary}', dedup_key=f'reload-ok-{sha[:8]}', verbose_only=True)\n"
         "    except Exception as exc:\n"
         "        notifier.post(role='release', parent_message_id=root_mid, text=f'❌ `{task_id}` 重载后上线验收失败：{exc}', dedup_key=f'verify-fail-{sha[:8]}', mention_owner=True)\n"
         "        raise SystemExit(1)\n"

@@ -103,8 +103,9 @@ def _cfg_with_tiering(
     tiers: dict[str, TierOverrideConfig] | None = None,
     escalation: EscalationConfig | None = None,
     sensitive_paths: tuple[str, ...] = (),
+    notify_mode: str = "concise",
 ) -> AppConfig:
-    base = _make_cfg(tmp_path)
+    base = _make_cfg(tmp_path, notify_mode=notify_mode)
     roles = dict(base.roles)
     roles["supervisor"] = RoleConfig("supervisor", "agy", "gemini-4-carbon-high", "high", 60)
     roles["dev"] = RoleConfig("dev", "codex", "gpt-6.2-astra", "high", 60)
@@ -449,6 +450,7 @@ def test_diff_threshold_escalation_to_L_runs_supplemental_review_and_full_audit(
         triage=True,
         plan_review=False,
         escalation=EscalationConfig(max_files_S=2, max_lines_S=20, max_files_M=4, max_lines_M=50),
+        notify_mode="verbose",
     )
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
@@ -526,6 +528,7 @@ def test_diff_threshold_S_to_M_escalates_without_plan_review_and_switches_audit_
         triage=True,
         plan_review=False,
         escalation=EscalationConfig(max_files_S=2, max_lines_S=50, max_files_M=10, max_lines_M=600),
+        notify_mode="verbose",
     )
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)

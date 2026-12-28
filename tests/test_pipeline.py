@@ -137,7 +137,7 @@ class CapacityScriptedRunner:
         )
 
 
-def _make_cfg(tmp_path: Path) -> AppConfig:
+def _make_cfg(tmp_path: Path, *, notify_mode: str = "concise") -> AppConfig:
     bots = {
         r: BotConfig(role=r, name=r, env_file=tmp_path / f"{r}.env")
         for r in ("supervisor", "dev", "audit", "release")
@@ -146,7 +146,7 @@ def _make_cfg(tmp_path: Path) -> AppConfig:
         data_dir=tmp_path,
         env_path="/usr/bin:/bin",
         proxy=ProxyConfig(),
-        feishu=FeishuConfig(chat_id="chat-1", owner_open_id="owner-1", require_mention=True, bots=bots),
+        feishu=FeishuConfig(chat_id="chat-1", owner_open_id="owner-1", require_mention=True, bots=bots, notify_mode=notify_mode),
         roles={
             "supervisor": RoleConfig("supervisor", "agy", "gemini-4-neon-high", "high", 60),
             "dev": RoleConfig("dev", "codex", "gpt-6.2-astra", "medium", 60),
@@ -220,7 +220,7 @@ def test_parse_post_rich_text_message():
 
 
 def test_happy_path_plan_go_dev_audit_release(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     runner = ScriptedRunner([
@@ -397,7 +397,7 @@ def test_failed_tests_block_audit_approval(tmp_path: Path):
 
 
 def test_failover_notification_posts_to_feishu(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     orch = Orchestrator(cfg, store, notifier, runner=ScriptedRunner([]))
@@ -676,7 +676,7 @@ def _delivery_patches(tmp_path: Path, *, commits: list[tuple[str, str, str]]):
 
 
 def test_capacity_pauses_keep_round_one_and_retry_full_plan(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     runner = CapacityScriptedRunner(

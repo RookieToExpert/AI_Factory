@@ -77,7 +77,7 @@ def test_detect_host_capabilities_reports_headless_browsers(tmp_path: Path, monk
 
 
 def test_release_acceptance_runs_in_worktree_and_bounces_changes_requested_back_to_dev(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     runner = _RecordingRunner([

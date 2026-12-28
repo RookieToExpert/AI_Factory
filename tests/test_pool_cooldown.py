@@ -40,12 +40,12 @@ from devflow.store import TaskStore
 TZ_PLUS8 = timezone(timedelta(hours=8))
 
 
-def _make_cfg(tmp_path: Path, **pipeline_kwargs) -> AppConfig:
+def _make_cfg(tmp_path: Path, *, notify_mode: str = "concise", **pipeline_kwargs) -> AppConfig:
     return AppConfig(
         data_dir=tmp_path,
         env_path=f"{tmp_path}:/usr/bin:/bin",
         proxy=ProxyConfig(),
-        feishu=FeishuConfig(chat_id="oc_test", owner_open_id="ou_owner", require_mention=True, bots={}),
+        feishu=FeishuConfig(chat_id="oc_test", owner_open_id="ou_owner", require_mention=True, bots={}, notify_mode=notify_mode),
         roles={
             "supervisor": RoleConfig("supervisor", "codex", "gpt-5.4", "high", 60, 30, 30),
             "dev": RoleConfig("dev", "codex", "gpt-5.4", "high", 60, 30, 30),
@@ -409,7 +409,7 @@ def test_capacity_error_does_not_write_cross_task_cooldown(tmp_path: Path):
 
 
 def test_cross_task_skip_and_feishu_single_notification_anti_spam(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     clock = _FakeClock(datetime(2026, 4, 15, 14, 0, 0, tzinfo=TZ_PLUS8))
     tracker = PoolCooldownTracker(store=store, clock=clock)

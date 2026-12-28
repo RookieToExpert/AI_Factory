@@ -619,6 +619,7 @@ class Orchestrator:
             ),
             dedup_key=f"dev-queued-{trigger_id or task.id}-{task.updated_at}",
             fallback_url=task_web_url(self.cfg, task.id, "plan"),
+            verbose_only=True,
         )
         self.notify_issue_lifecycle(
             task,
@@ -669,6 +670,7 @@ class Orchestrator:
                 ),
                 dedup_key=f"dev-queue-start-{task.id}-{task.updated_at}",
                 fallback_url=task_web_url(self.cfg, task.id, "logs"),
+                verbose_only=True,
             )
             self.run_delivery_stages(task_id)
         except Exception as exc:
@@ -703,7 +705,9 @@ class Orchestrator:
                     return False
                 t.join(timeout=rem)
 
-    def _post_notification(self, **kwargs: Any) -> None:
+    def _post_notification(self, *, verbose_only: bool = False, **kwargs: Any) -> None:
+        if verbose_only and getattr(self.cfg.feishu, "notify_mode", "concise") != "verbose":
+            return
         try:
             self.notifier.post(**kwargs)
         except TypeError as exc:
@@ -926,7 +930,7 @@ class Orchestrator:
             if is_locked
             else (f"（候选项目：`{project_hint}`）" if project_hint else "")
         )
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=task.root_message_id,
             text=(
@@ -936,6 +940,7 @@ class Orchestrator:
                 + "，总指挥正在读取项目架构并生成方案（Plan）..."
             ),
             dedup_key=f"ack-{task.id}",
+            verbose_only=True,
         )
         self.run_plan_stage(task.id, manual_tier=manual_tier)
 
@@ -1156,7 +1161,7 @@ class Orchestrator:
         msg: IncomingMessage,
     ) -> None:
         if not design_text:
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=msg.message_id,
                 text=(
@@ -1170,7 +1175,7 @@ class Orchestrator:
             result = self.draft_project_release(project_id, design_text)
         except Exception as exc:
             log.exception("Failed to draft release config for %s", project_id)
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=msg.message_id,
                 text=f"❌ 为项目 `{project_id}` 起草发布方案失败：{exc}",
@@ -1190,7 +1195,7 @@ class Orchestrator:
             questions=result.get("questions") or [],
             status="DRAFT",
         )
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=msg.message_id,
             text=format_release_draft_markdown(project_id, result),
@@ -1218,7 +1223,7 @@ class Orchestrator:
         if session.status in {"APPLIED", "CANCELLED"}:
             if normalized in _TRIVIAL_ACK_WORDS:
                 return
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=session.root_message_id,
                 text=(
@@ -1231,7 +1236,7 @@ class Orchestrator:
 
         if normalized in _CANCEL_RELEASE_DRAFT_WORDS:
             self.store.update_release_draft_session(session.root_message_id, status="CANCELLED")
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=session.root_message_id,
                 text=f"已取消项目 `{session.project_id}` 的发布方案草案，未改动任何配置。",
@@ -1242,7 +1247,7 @@ class Orchestrator:
         if normalized in _APPLY_RELEASE_DRAFT_WORDS:
             draft = session.draft
             if not isinstance(draft, dict):
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=session.root_message_id,
                     text="⚠️ 当前会话没有可应用的发布方案草案，请先回复补充说明生成草案。",
@@ -1252,7 +1257,7 @@ class Orchestrator:
 
             project = self.cfg.projects.get(session.project_id)
             if project is None:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=session.root_message_id,
                     text=f"❌ 项目 `{session.project_id}` 已不存在于配置中，无法应用草案。",
@@ -1262,7 +1267,7 @@ class Orchestrator:
 
             current_hash = compute_release_base_hash(project.release)
             if session.base_hash and current_hash != session.base_hash:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=session.root_message_id,
                     text=(
@@ -1288,7 +1293,7 @@ class Orchestrator:
                 all_blockers = stored_blockers
             if all_blockers:
                 blocker_lines = "\n".join(f"- [阻断] {b.get('message', '')}" for b in all_blockers)
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=session.root_message_id,
                     text=(
@@ -1305,7 +1310,7 @@ class Orchestrator:
                 reload_config_into(self, cfg_path)
             except Exception as exc:
                 log.exception("Failed to save release config for %s", project.id)
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=session.root_message_id,
                     text=f"❌ 保存项目 `{project.id}` 发布方案失败：{exc}",
@@ -1319,7 +1324,7 @@ class Orchestrator:
                 base_hash=compute_release_base_hash(val_res.draft),
                 status="APPLIED",
             )
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=session.root_message_id,
                 text=(
@@ -1345,7 +1350,7 @@ class Orchestrator:
             )
         except Exception as exc:
             log.exception("Failed to redraft release config for %s", session.project_id)
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=session.root_message_id,
                 text=f"❌ 重新起草项目 `{session.project_id}` 发布方案失败：{exc}",
@@ -1362,7 +1367,7 @@ class Orchestrator:
             questions=result.get("questions") or [],
             status="DRAFT",
         )
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=session.root_message_id,
             text=format_release_draft_markdown(session.project_id, result),
@@ -1375,7 +1380,7 @@ class Orchestrator:
         # Hard circuit breaker #5: instant cancel at any non-terminal state
         if normalized in _CANCEL_WORDS:
             if task.status in TERMINAL_STATES:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=f"`{task.id}` 当前已是终态 `{task.status}`。",
@@ -1386,7 +1391,7 @@ class Orchestrator:
             return
 
         if normalized in _STATUS_WORDS:
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=self._format_task_brief(task),
@@ -1402,7 +1407,7 @@ class Orchestrator:
             if normalized in _SKIP_RELEASE_WORDS:
                 self.skip_post_merge_release(task.id, reason="用户回复跳过发布")
                 return
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=(
@@ -1422,7 +1427,7 @@ class Orchestrator:
                 return
             if not msg.text.strip() or normalized in _TRIVIAL_ACK_WORDS:
                 return
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=(
@@ -1440,7 +1445,7 @@ class Orchestrator:
             if not feedback or normalized in _TRIVIAL_ACK_WORDS:
                 return
             if normalized in REOPEN_CONTROL_WORDS:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=(
@@ -1466,6 +1471,7 @@ class Orchestrator:
                 ),
                 dedup_key=f"reopen-{msg.message_id}",
                 fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
+                verbose_only=True,
             )
             self.run_plan_stage(reopened_task.id)
             return
@@ -1481,7 +1487,7 @@ class Orchestrator:
                 )
             else:
                 queued_text = f"⏳ `{task.id}` 正在排队等待规划并发槽位，前序任务释放槽位后将自动开始规划；如需取消请回复 `cancel`。"
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=queued_text,
@@ -1491,14 +1497,14 @@ class Orchestrator:
 
         if task.status in ACTIVE_STATES:
             if task.status == "RELEASING" and normalized in _RELEASE_WORDS:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=f"`{task.id}` 发布正在执行中，请勿重复触发。",
                     dedup_key=f"busy-rel-{msg.message_id}",
                 )
                 return
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=task.root_message_id,
                 text=f"`{task.id}` 正在执行 `{task.status}` 阶段，请稍候；如需强停请回复 `stop`。",
@@ -1511,7 +1517,7 @@ class Orchestrator:
                 limit = self._project_dev_concurrency(task.project_id)
                 claimed = self.store.claim_awaiting_go(task.id, max_dev_concurrency=limit)
                 if claimed is None:
-                    self.notifier.post(
+                    self._post_notification(
                         role="supervisor",
                         parent_message_id=task.root_message_id,
                         text=f"`{task.id}` 状态已变化，已忽略重复确认。",
@@ -1529,14 +1535,14 @@ class Orchestrator:
                         task, cmd_tier, allow_downgrade=True
                     )
                     if not rest_text:
-                        self.notifier.post(
+                        self._post_notification(
                             role="supervisor",
                             parent_message_id=task.root_message_id,
                             text=f"{notice} 回复 `go` 开始执行，或继续提出修改意见。",
                             dedup_key=f"tier-cmd-{msg.message_id}",
                         )
                         return
-                    self.notifier.post(
+                    self._post_notification(
                         role="supervisor",
                         parent_message_id=task.root_message_id,
                         text=notice,
@@ -1546,11 +1552,12 @@ class Orchestrator:
                 else:
                     feedback_text = msg.text.strip()
                 self.store.append_user_note(task.id, "PLAN_REVISION", feedback_text)
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=f"`{task.id}` 已收到你的修改意见，总指挥正在修订 Plan...",
                     dedup_key=f"revise-{msg.message_id}",
+                    verbose_only=True,
                 )
                 self.run_plan_stage(task.id)
             return
@@ -1562,7 +1569,7 @@ class Orchestrator:
                 requested_stage = str(msg.resume_stage).strip().upper()
                 allowed_stages = allowed_resume_stages_for_task(task, self.cfg.projects)
                 if requested_stage not in allowed_stages:
-                    self.notifier.post(
+                    self._post_notification(
                         role="supervisor",
                         parent_message_id=task.root_message_id,
                         text=(
@@ -1588,7 +1595,7 @@ class Orchestrator:
                     resume_stage=explicit_resume_stage,
                 )
                 if not ok:
-                    self.notifier.post(
+                    self._post_notification(
                         role="supervisor",
                         parent_message_id=task.root_message_id,
                         text=f"`{task.id}` 状态已变化，已忽略重复操作。",
@@ -1602,14 +1609,14 @@ class Orchestrator:
                     task, cmd_tier, allow_downgrade=allow_down
                 )
                 if not rest_text:
-                    self.notifier.post(
+                    self._post_notification(
                         role="supervisor",
                         parent_message_id=task.root_message_id,
                         text=f"{notice} 回复 `retry` 或直接给出指示从 `{stage}` 继续执行。",
                         dedup_key=f"tier-cmd-{msg.message_id}",
                     )
                     return
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=notice,
@@ -1629,7 +1636,7 @@ class Orchestrator:
                 resume_stage=explicit_resume_stage,
             )
             if not ok:
-                self.notifier.post(
+                self._post_notification(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
                     text=f"`{task.id}` 状态已变化，已忽略重复恢复请求。",
@@ -1639,11 +1646,12 @@ class Orchestrator:
     def _start_approved_delivery(self, task_id: str, trigger_id: str = "") -> Task:
         task = self.store.get_task(task_id)
         assert task is not None
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=task.root_message_id,
             text=f"`{task.id}` 方案已确认，开始自动执行：开发 → 审核 → 合并发布。",
             dedup_key=f"go-{trigger_id or task.id}",
+            verbose_only=True,
         )
         return self.run_delivery_stages(task.id)
 
@@ -1716,11 +1724,12 @@ class Orchestrator:
                 if was_conflict_resume
                 else f"`{task.id}` 已收到你的指示，从 `{stage}` 阶段继续执行..."
             )
-            self.notifier.post(
+            self._post_notification(
                 role="supervisor",
                 parent_message_id=claimed.root_message_id,
                 text=resume_text,
                 dedup_key=f"resume-{trigger_id or claimed.updated_at}",
+                verbose_only=True,
             )
             if stage == "PLANNING":
                 return self.run_plan_stage(task.id)
@@ -1981,6 +1990,7 @@ class Orchestrator:
                     ),
                     dedup_key=f"reopen-{trig}",
                     fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
+                    verbose_only=True,
                 )
                 self.run_plan_stage(reopened_task.id)
 
@@ -2448,6 +2458,7 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=triage_text,
             dedup_key=f"triage-{task.id}",
+            verbose_only=True,
         )
         return updated
 
@@ -2490,6 +2501,7 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=start_text,
             dedup_key=f"{key_prefix}-start-{task.id}-{dedup_suffix}",
+            verbose_only=True,
         )
         host_caps = format_host_capabilities(detect_host_capabilities(self.cfg))
         review_prompt = build_plan_review_prompt(
@@ -2532,6 +2544,7 @@ class Orchestrator:
                 parent_message_id=task.root_message_id,
                 text=f"⏭ {skip_label}：{reason[:200]}",
                 dedup_key=f"{key_prefix}-skip-{task.id}-{dedup_suffix}",
+                verbose_only=True,
             )
             return None, {"status": "skipped", "reason": reason}
 
@@ -2595,6 +2608,7 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=done_text,
             dedup_key=f"{key_prefix}-done-{task.id}-{dedup_suffix}",
+            verbose_only=True,
         )
         return review_data, review_record
 
@@ -2705,6 +2719,7 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=f"⬆️ `{task.id}` 档位已自动从 `{cur}` 升档至 `{target}`（{reason}）。",
             dedup_key=f"tier-escalated-{cur}-{target}-{round_num}-{(head_sha or '')[:8]}",
+            verbose_only=True,
         )
 
         extra_audit_notes = ""
@@ -2721,6 +2736,7 @@ class Orchestrator:
                     parent_message_id=task.root_message_id,
                     text="⏭ 跳过升档补充复核：未配置 plan_reviewer 角色",
                     dedup_key=f"escalation-review-skip-{task.id}-r{round_num}",
+                    verbose_only=True,
                 )
             else:
                 attach_paths = self._extract_attachment_paths(task)
@@ -2861,7 +2877,7 @@ class Orchestrator:
                     else cd.get("cooldown_until") or "-"
                 )
                 reason_line = cd.get("reason") or "上游触发 429 / 配额耗尽"
-                self.notifier.post(
+                self._post_notification(
                     role=role,
                     parent_message_id=task.root_message_id,
                     text=(
@@ -2871,6 +2887,7 @@ class Orchestrator:
                         f"- 已自动切换至 `{next_cfg.cli}/{next_cfg.model}` (`{next_cfg.effort}`) 继续执行；冷却期内后续任务将自动跳过该额度池。"
                     ),
                     dedup_key=f"pool-cooldown-{cd['pool_key']}-{cd['cooldown_until']}",
+                    verbose_only=True,
                 )
                 return
             self.store.log_event(
@@ -2879,7 +2896,7 @@ class Orchestrator:
                 "model_failover",
                 summary,
             )
-            self.notifier.post(
+            self._post_notification(
                 role=role,
                 parent_message_id=task.root_message_id,
                 text=(
@@ -2887,13 +2904,14 @@ class Orchestrator:
                     f"已自动切换至 `{next_cfg.cli}/{next_cfg.model}` (`{next_cfg.effort}`) 继续执行..."
                 ),
                 dedup_key=f"failover-{stage_tag}-{prev_cfg.model}-{next_cfg.model}-{int(time.time())}",
+                verbose_only=True,
             )
         return _notify
 
     def _make_heartbeat_notifier(self, task: Task, role: str, stage_label: str):
         def _beat(elapsed_sec: int, last_action: str) -> None:
             mins, secs = divmod(elapsed_sec, 60)
-            self.notifier.post(
+            self._post_notification(
                 role=role,
                 parent_message_id=task.root_message_id,
                 text=(
@@ -2901,6 +2919,7 @@ class Orchestrator:
                     f"（已运行 {mins}m{secs:02d}s，最近动作：{last_action}）。可随时回复 `stop` 中止。"
                 ),
                 dedup_key=f"hb-{stage_label}-{elapsed_sec // 60}-{task.updated_at}",
+                verbose_only=True,
             )
         return _beat
 
@@ -3224,6 +3243,7 @@ class Orchestrator:
                         parent_message_id=task.root_message_id,
                         text="⏭ 跳过交叉复核：#fast 预设跳过复核",
                         dedup_key=f"plan-review-skip-{task_id}-r{plan_round}",
+                        verbose_only=True,
                     )
                 elif "plan_reviewer" not in self.cfg.roles:
                     log.warning(
@@ -3237,6 +3257,7 @@ class Orchestrator:
                         parent_message_id=task.root_message_id,
                         text="⏭ 跳过交叉复核：未配置 plan_reviewer 角色",
                         dedup_key=f"plan-review-skip-{task_id}-r{plan_round}",
+                        verbose_only=True,
                     )
                 else:
                     try:
@@ -3367,6 +3388,7 @@ class Orchestrator:
                                 parent_message_id=task.root_message_id,
                                 text=f"📝 方案已按复核意见修订（采纳 {adopted} 条 / 未采纳 {rejected} 条）",
                                 dedup_key=f"plan-revise-done-{task_id}-r{plan_round}",
+                                verbose_only=True,
                             )
             elif tier_active:
                 review_record = {"status": "skipped", "reason": f"{task.effective_tier} 档不需要复核"}
@@ -3603,11 +3625,12 @@ class Orchestrator:
                         f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
                     )
                 )
-                self.notifier.post(
+                self._post_notification(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=start_text,
                     dedup_key=f"dev-start-{round_num}-{dev_start_attempt}-{task.updated_at}",
+                    verbose_only=True,
                 )
                 original_dev_session = (
                     task.dev_session_id,
@@ -3824,7 +3847,7 @@ class Orchestrator:
                     new_rework = task.rework_count + 1
                     self.store.update_task(task_id, rework_count=new_rework)
                     last_failed_test_output = test_report.output or test_report.summary
-                    self.notifier.post(
+                    self._post_notification(
                         role="dev",
                         parent_message_id=task.root_message_id,
                         text=(
@@ -3833,6 +3856,7 @@ class Orchestrator:
                             f"- {test_report.summary}"
                         ),
                         dedup_key=f"test-failed-{round_num}-{head_sha[:8]}",
+                        verbose_only=True,
                     )
                     stage = "DEVELOPING"
                     continue
@@ -3894,7 +3918,7 @@ class Orchestrator:
                     else f"✅ 第 {round_num} 轮开发完成（`{dev_res.model}` / `{dev_res.effort}`, 耗时 {dev_res.duration_sec}s）"
                 )
                 done_tail = "移交审计 Bot 复核冲突解决结果。" if is_conflict_round else "移交审计 Bot 独立审查。"
-                self.notifier.post(
+                self._post_notification(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=(
@@ -3906,6 +3930,7 @@ class Orchestrator:
                         f"{done_tail}"
                     ),
                     dedup_key=f"dev-done-{round_num}-{head_sha[:8]}",
+                    verbose_only=True,
                 )
                 try:
                     task, escalated_notes = self._maybe_escalate_after_dev(
@@ -4035,7 +4060,7 @@ class Orchestrator:
                 if verdict == "approved":
                     notes = audit_data.get("non_blocking_notes") or []
                     note_str = ("\n- 建议（非阻塞）：" + "；".join(notes[:3])) if notes else ""
-                    self.notifier.post(
+                    self._post_notification(
                         role="audit",
                         parent_message_id=task.root_message_id,
                         text=(
@@ -4044,6 +4069,7 @@ class Orchestrator:
                             "移交发布 Bot 合并并部署。"
                         ),
                         dedup_key=f"audit-pass-{round_num}-{(task.head_sha or '')[:8]}",
+                        verbose_only=not bool(audit_ro_warnings),
                     )
                     stage = "RELEASING"
                     continue
@@ -4064,7 +4090,7 @@ class Orchestrator:
 
                 new_rework = task.rework_count + 1
                 self.store.update_task(task_id, rework_count=new_rework)
-                self.notifier.post(
+                self._post_notification(
                     role="audit",
                     parent_message_id=task.root_message_id,
                     text=(
@@ -4074,6 +4100,7 @@ class Orchestrator:
                             "退回开发 Bot 修复。"
                     ),
                     dedup_key=f"audit-reject-{round_num}-{(task.head_sha or '')[:8]}",
+                    verbose_only=not bool(audit_ro_warnings),
                 )
                 stage = "DEVELOPING"
 
@@ -4087,6 +4114,7 @@ class Orchestrator:
                         parent_message_id=task.root_message_id,
                         text=f"⏳ `{project.id}` 正在合并/部署另一个任务，已进入合并队列等待自动完成...",
                         dedup_key=f"merge-queued-{task_id}",
+                        verbose_only=True,
                     )
                     merge_lock.acquire()
                 bounce_to_dev = False
@@ -4167,6 +4195,7 @@ class Orchestrator:
                                     f"已自动退回开发 Bot 解决冲突并复测（第 {new_conflict_rework}/{max_conflict} 次冲突返工）。"
                                 ),
                                 dedup_key=f"merge-conflict-bounce-{new_conflict_rework}-{(task.head_sha or '')[:8]}",
+                                verbose_only=True,
                             )
                             stage = "DEVELOPING"
                             bounce_to_dev = True
@@ -4299,6 +4328,7 @@ class Orchestrator:
                                     f"并复测通过：{rebased_test.summary}"
                                 ),
                                 dedup_key=f"synced-default-{new_sha[:8]}",
+                                verbose_only=True,
                             )
 
                     rel_role, _, _ = self._resolve_role_for_tier(task, "release", project)
@@ -4473,6 +4503,7 @@ class Orchestrator:
                                 "退回开发 Bot 修复。"
                             ),
                             dedup_key=f"release-reject-{new_rework}-{(task.head_sha or '')[:8]}",
+                            verbose_only=True,
                         )
                         stage = "DEVELOPING"
                         bounce_to_dev = True
@@ -4585,7 +4616,7 @@ class Orchestrator:
             event_payload["release_result"] = rel_result
             self.store.log_event(task_id, "RELEASING", "done", deploy_summary, event_payload)
             self._log_tier_outcome(task_id, "DONE")
-            self.notifier.post(
+            self._post_notification(
                 role="release",
                 parent_message_id=task.root_message_id,
                 text=(
@@ -4595,6 +4626,7 @@ class Orchestrator:
                     f"- 结果：{deploy_summary}"
                 ),
                 dedup_key=f"release-done-{merged_sha[:8]}",
+                fallback_url=task_web_url(self.cfg, task_id, "events"),
             )
             self.notify_issue_lifecycle(
                 task,
@@ -4710,11 +4742,12 @@ class Orchestrator:
 
         release_plan = resolve_effective_release_plan(project, claimed.plan)
         recipe_name = str(release_plan.get("recipe") or "")
-        self.notifier.post(
+        self._post_notification(
             role="release",
             parent_message_id=claimed.root_message_id,
             text=f"🚀 `{task_id}` 开始执行发布（方案：`{recipe_name}` · Commit `{merged_sha[:8]}`）...",
             dedup_key=f"release-start-{trigger_id or claimed.updated_at}",
+            verbose_only=True,
         )
         try:
             return self._execute_post_merge_release(
@@ -4745,7 +4778,7 @@ class Orchestrator:
             allow_legacy_needs_user=allow_legacy_needs_user,
         )
         if claimed is None:
-            self.notifier.post(
+            self._post_notification(
                 role="release",
                 parent_message_id=task.root_message_id,
                 text=f"`{task_id}` 发布正在执行中或当前状态不可触发发布，已忽略重复请求。",
@@ -4776,7 +4809,7 @@ class Orchestrator:
             return None
         self.store.log_event(task_id, "RELEASING", "release_skipped", rel_result["summary"], {"release_result": rel_result})
         self._log_tier_outcome(task_id, "DONE")
-        self.notifier.post(
+        self._post_notification(
             role="release",
             parent_message_id=updated.root_message_id,
             text=f"✅ `{task_id}` 已跳过发布并归档为完成（代码保留已合并状态 `{merged_sha[:8]}`）。",
@@ -4989,7 +5022,7 @@ class Orchestrator:
             release_payload["release_result"] = rel_result
             self.store.log_event(task_id, "RELEASING", "done", deploy_summary, release_payload)
             self._log_tier_outcome(task_id, "DONE")
-            self.notifier.post(
+            self._post_notification(
                 role="release",
                 parent_message_id=task.root_message_id,
                 text=(
@@ -4999,6 +5032,7 @@ class Orchestrator:
                     f"- 结果：{deploy_summary}"
                 ),
                 dedup_key=f"release-done-{merged_sha[:8]}",
+                fallback_url=task_web_url(self.cfg, task_id, "events"),
             )
             self.notify_issue_lifecycle(
                 task,
@@ -5229,7 +5263,7 @@ class Orchestrator:
     def _reply_status(self, parent_message_id: str) -> None:
         tasks = self.store.list_tasks(limit=8)
         body = "\n".join(self._format_task_brief(t) for t in tasks) if tasks else "暂无历史任务。"
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=parent_message_id,
             text=f"📊 **DevFlow 最近任务**\n{body}",
@@ -5237,7 +5271,7 @@ class Orchestrator:
         )
 
     def _reply_help(self, parent_message_id: str) -> None:
-        self.notifier.post(
+        self._post_notification(
             role="supervisor",
             parent_message_id=parent_message_id,
             text=(

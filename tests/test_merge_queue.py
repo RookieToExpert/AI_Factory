@@ -212,7 +212,7 @@ def test_rebased_failing_tests_block_merge(tmp_path: Path):
 
 
 def test_rebase_conflict_automatically_bounces_back_to_dev_and_merges(tmp_path: Path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     seen_dev_prompts: list[str] = []
@@ -426,7 +426,7 @@ def test_rebase_conflict_persists_across_429_pause_and_resume_cold_and_warm(tmp_
     for use_warm_session in (False, True):
         sub_dir = tmp_path / ("warm" if use_warm_session else "cold")
         sub_dir.mkdir()
-        cfg = _make_cfg(sub_dir)
+        cfg = _make_cfg(sub_dir, notify_mode="verbose")
         store = TaskStore(cfg.db_path)
         notifier = FakeNotifier(cfg.feishu)
         seen_dev_prompts: list[str] = []
@@ -522,7 +522,7 @@ def test_rebase_conflict_persists_across_429_pause_and_resume_cold_and_warm(tmp_
 
 def test_rebase_conflict_restores_after_boot_recovery(tmp_path: Path):
     """rebase_conflict -> boot recovery overwrites last_question -> resume still restores conflict mode."""
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, notify_mode="verbose")
     store = TaskStore(cfg.db_path)
     notifier = FakeNotifier(cfg.feishu)
     seen_dev_prompts: list[str] = []
