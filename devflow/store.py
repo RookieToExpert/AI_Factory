@@ -1328,6 +1328,11 @@ class TaskStore:
                 (key, value),
             )
 
+    def delete_meta(self, key: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM kv_meta WHERE key = ?", (key,))
+            return cur.rowcount > 0
+
     def record_token_usage(
         self,
         *,

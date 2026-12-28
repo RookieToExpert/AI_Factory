@@ -49,6 +49,9 @@ _RATE_LIMIT_TEXT_MARKERS = (
     "exceeded retry limit",
     "too many requests",
     "rate_limit_exceeded",
+    "usagelimitexceeded",
+    "hit your usage limit",
+    "individual quota reached",
 )
 
 _CAPACITY_TEXT_MARKERS = (
@@ -90,7 +93,7 @@ def classify_app_server_error(
         or any(m in lower for m in _RATE_LIMIT_TEXT_MARKERS)
     ):
         return ModelRateLimitError(
-            f"codex app-server 触发上游 429 频率/配额限流（{info_code or '429'}: {detail[:240]}）。日志：`{live_log}`",
+            f"codex app-server 触发上游 429 频率/配额限流（{info_code or '429'}: {detail[:600]}）。日志：`{live_log}`",
             session_id=session_id,
             had_progress=had_progress,
         )
@@ -100,7 +103,7 @@ def classify_app_server_error(
         or any(m in lower for m in _CAPACITY_TEXT_MARKERS)
     ):
         return ModelCapacityError(
-            f"codex app-server 模型满载（{info_code or 'capacity'}: {detail[:240]}）。日志：`{live_log}`",
+            f"codex app-server 模型满载（{info_code or 'capacity'}: {detail[:600]}）。日志：`{live_log}`",
             session_id=session_id,
             had_progress=had_progress,
         )

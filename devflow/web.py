@@ -15,7 +15,7 @@ import subprocess
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 from .feishu import IncomingMessage
@@ -28,6 +28,7 @@ from .git_ops import verify_project_baseline
 from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_POOL_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _SCHEDULE_PRESET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _STATIC_TEXT = {
     "index.html": "text/html; charset=utf-8",
@@ -839,7 +840,11 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/overview":
                 counts = orch.store.count_tasks_by_status()
                 usage = shutil.disk_usage(cfg.data_dir)
-                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"queued_tasks":counts.get("QUEUED",0),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200,{"counts":counts,"active_tasks":sum(counts.get(x,0) for x in ("PLANNING","DEVELOPING","AUDITING","RELEASING")),"queued_tasks":counts.get("QUEUED",0),"project_count":len(orch.cfg.projects),"schedule_count":len(orch.store.list_schedules()),"lan_urls":_lan_urls(cfg.web.host,self.server.server_address[1]),"feishu_enabled":orch.notifier.enabled,"model_health":_model_metrics(orch, cfg),"pool_cooldowns":cooldowns,"proxy_configured":bool(cfg.proxy.http_proxy or cfg.proxy.https_proxy or cfg.proxy.all_proxy),"disk":{"total":usage.total,"used":usage.used,"free":usage.free},"worktree_count":orch.store.count_tasks_with_worktree()})
+            if path == "/api/system/pool-cooldowns":
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"pool_cooldowns": cooldowns})
             if path == "/api/tasks":
                 try:
                     limit = int(qs.get("limit", [50])[0])
@@ -1266,6 +1271,19 @@ def make_handler(orch, scheduler, issue_syncer=None):
                     return self._send(400, {"error": str(e)})
             if path == "/api/system/cleanup-worktrees":
                 return self._send(200, {"cleaned_task_ids": _cleanup_terminal_worktrees(orch)})
+            if path == "/api/system/pool-cooldowns/clear":
+                if body.get("all") is True:
+                    cleared = orch.clear_all_pool_cooldowns() if hasattr(orch, "clear_all_pool_cooldowns") else 0
+                    cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                    return self._send(200, {"ok": True, "cleared": cleared, "pool_cooldowns": cooldowns})
+                pool_key = str(body.get("pool_key") or "").strip()
+                if not pool_key:
+                    return self._send(400, {"error": "pool_key or all=true required"})
+                if not _POOL_KEY_RE.fullmatch(pool_key):
+                    return self._send(400, {"error": "invalid pool key"})
+                cleared = orch.clear_pool_cooldown(pool_key) if hasattr(orch, "clear_pool_cooldown") else False
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"ok": True, "cleared": bool(cleared), "pool_key": pool_key, "pool_cooldowns": cooldowns})
             return self._send(404,{"error":"not found"})
         def do_PUT(self):
             cfg = orch.cfg
@@ -1275,6 +1293,18 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if path == "/api/memory":
                 try: orch.memory.write(body.get("scope"),body.get("key"),body.get("content", "")); return self._send(200,{"ok":True})
                 except Exception as e:return self._send(400,{"error":str(e)})
+            if path == "/api/system/pool-cooldowns":
+                cleared = orch.clear_all_pool_cooldowns() if hasattr(orch, "clear_all_pool_cooldowns") else 0
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"ok": True, "cleared": cleared, "pool_cooldowns": cooldowns})
+            m = re.fullmatch(r"/api/system/pool-cooldowns/([^/]+)", path)
+            if m:
+                pool_key = unquote(m.group(1))
+                if not _POOL_KEY_RE.fullmatch(pool_key):
+                    return self._send(400, {"error": "invalid pool key"})
+                deleted = orch.clear_pool_cooldown(pool_key) if hasattr(orch, "clear_pool_cooldown") else False
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"ok": True, "deleted": bool(deleted), "pool_key": pool_key, "pool_cooldowns": cooldowns})
             m=re.fullmatch(r"/api/projects/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):
@@ -1325,6 +1355,18 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if not self._check_write_request(require_json_body=False): return
             if not self._guard(): return
             path=urlparse(self.path).path
+            if path == "/api/system/pool-cooldowns":
+                cleared = orch.clear_all_pool_cooldowns() if hasattr(orch, "clear_all_pool_cooldowns") else 0
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"ok": True, "cleared": cleared, "pool_cooldowns": cooldowns})
+            m = re.fullmatch(r"/api/system/pool-cooldowns/([^/]+)", path)
+            if m:
+                pool_key = unquote(m.group(1))
+                if not _POOL_KEY_RE.fullmatch(pool_key):
+                    return self._send(400, {"error": "invalid pool key"})
+                deleted = orch.clear_pool_cooldown(pool_key) if hasattr(orch, "clear_pool_cooldown") else False
+                cooldowns = orch.list_pool_cooldowns() if hasattr(orch, "list_pool_cooldowns") else []
+                return self._send(200, {"ok": True, "deleted": bool(deleted), "pool_key": pool_key, "pool_cooldowns": cooldowns})
             m=re.fullmatch(r"/api/projects/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):

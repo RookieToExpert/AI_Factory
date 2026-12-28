@@ -292,6 +292,11 @@ a{color:var(--signal)}
 .role-summary-primary{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .role-summary-timeouts{line-height:1.4}
 .role-summary-fb{display:flex;flex-wrap:wrap;gap:6px}
+.cooldown-section{margin:0 0 18px;display:flex;flex-direction:column;gap:10px}
+.cooldown-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.cooldown-head h3{margin:0}
+.cooldown-healthy-bar{padding:10px 14px;border:1px solid var(--line);border-radius:var(--r-panel);background:var(--surface-1)}
+.cooldown-reason{max-width:460px;overflow-wrap:anywhere;line-height:1.45}
 @media(max-width:720px){
   .bot-timeout-grid,.fb-adv-grid{grid-template-columns:1fr}
   .fb-row-main{grid-template-columns:1fr}

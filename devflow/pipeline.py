@@ -88,9 +88,12 @@ from .runners import (
     CancelledError,
     ModelCapacityError,
     ModelRateLimitError,
+    PoolCooldownTracker,
     ProcessRegistry,
+    _parse_iso_utc,
     detect_host_capabilities,
     format_host_capabilities,
+    parse_pool_cooldown_reason,
 )
 from .store import (
     ACTIVE_STATES,
@@ -339,11 +342,25 @@ class Orchestrator:
         self._issue_comment_lock = threading.Lock()
         self._issue_comment_sent: set[str] = set()
         if runner is None:
-            self.runner = CLIRunner(cfg, self.registry, usage_recorder=self._record_token_usage)
+            self.cooldowns = PoolCooldownTracker(store=self.store)
+            self.runner = CLIRunner(
+                cfg,
+                self.registry,
+                usage_recorder=self._record_token_usage,
+                cooldowns=self.cooldowns,
+            )
         else:
             self.runner = runner
             if hasattr(self.runner, "usage_recorder") and getattr(self.runner, "usage_recorder", None) is None:
                 self.runner.usage_recorder = self._record_token_usage
+            existing_cd = getattr(self.runner, "cooldowns", None)
+            if isinstance(existing_cd, PoolCooldownTracker):
+                existing_cd.attach_store(self.store)
+                self.cooldowns = existing_cd
+            else:
+                self.cooldowns = PoolCooldownTracker(store=self.store)
+                if isinstance(self.runner, CLIRunner):
+                    self.runner.cooldowns = self.cooldowns
         self.memory = MemoryStore(cfg.memory_dir, cfg.repos_dir)
         # Per-project merge queue lock (serializes RELEASING rebase + acceptance + PR merge)
         self._project_locks: dict[str, threading.Lock] = {
@@ -412,6 +429,15 @@ class Orchestrator:
             source=source,
             upsert=True,
         )
+
+    def list_pool_cooldowns(self) -> list[dict[str, Any]]:
+        return self.cooldowns.list_active()
+
+    def clear_pool_cooldown(self, pool_key: str) -> bool:
+        return self.cooldowns.clear_pool(pool_key)
+
+    def clear_all_pool_cooldowns(self) -> int:
+        return self.cooldowns.clear_all()
 
     def _task_lock(self, task_id: str) -> threading.Lock:
         with self._task_locks_guard:
@@ -2047,12 +2073,41 @@ class Orchestrator:
         )
 
     def _make_failover_notifier(self, task: Task, role: str, stage_tag: str):
-        def _notify(prev_cfg, next_cfg, _reason: str) -> None:
+        def _notify(prev_cfg, next_cfg, reason: str) -> None:
+            cd = parse_pool_cooldown_reason(reason)
+            summary = f"{prev_cfg.cli}/{prev_cfg.model} -> {next_cfg.cli}/{next_cfg.model} ({next_cfg.effort})"
+            if cd is not None:
+                self.store.log_event(
+                    task.id,
+                    stage_tag,
+                    "model_failover",
+                    summary,
+                    payload=cd,
+                )
+                until_dt = _parse_iso_utc(cd.get("cooldown_until"))
+                until_local = (
+                    until_dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                    if until_dt is not None
+                    else cd.get("cooldown_until") or "-"
+                )
+                reason_line = cd.get("reason") or "上游触发 429 / 配额耗尽"
+                self.notifier.post(
+                    role=role,
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"🧊 额度池 `{cd['pool_key']}` 已触发熔断冷却（触发模型：`{prev_cfg.cli}/{prev_cfg.model}`）\n"
+                        f"- 原因：{reason_line}\n"
+                        f"- 预计恢复时间：{until_local}\n"
+                        f"- 已自动切换至 `{next_cfg.cli}/{next_cfg.model}` (`{next_cfg.effort}`) 继续执行；冷却期内后续任务将自动跳过该额度池。"
+                    ),
+                    dedup_key=f"pool-cooldown-{cd['pool_key']}-{cd['cooldown_until']}",
+                )
+                return
             self.store.log_event(
                 task.id,
                 stage_tag,
                 "model_failover",
-                f"{prev_cfg.cli}/{prev_cfg.model} -> {next_cfg.cli}/{next_cfg.model} ({next_cfg.effort})",
+                summary,
             )
             self.notifier.post(
                 role=role,
