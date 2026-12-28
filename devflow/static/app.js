@@ -25,6 +25,8 @@ const state = {
   rawLogs: false,
   autoScroll: true,
   selectedLogFile: "",
+  logCursor: null,
+  scheduleMeta: null,
   agentsMdRaw: false,
   boardVersion: "",
   boardTimer: null,
@@ -72,39 +74,81 @@ const STATUS_META = {
   DONE: ["已完成", "ok"], FAILED: ["失败", "danger"], RELEASE_FAILED: ["发布失败", "danger"], CANCELLED: ["已取消", "idle"],
   RELEASE_DESIGN: ["发布方案起草", "idle"], SCHEDULE: ["定时巡检", "idle"],
 };
+const TERMINAL_STATES = new Set(["DONE", "FAILED", "RELEASE_FAILED", "CANCELLED"]);
 function statusBadge(status) { const [label, tone] = STATUS_META[status] || [status, "idle"]; return `<span class="badge" data-tone="${tone}" title="${esc(status)}">${esc(label)}</span>`; }
 
 function parseHash(value = window.location.hash) {
-  const parts = String(value || "").replace(/^#\/?/, "").split("/").filter(Boolean).map((part) => {
+  const raw = String(value || "").trim();
+  const stripped = raw.replace(/^#\/?/, "");
+  if (!stripped) return { hasHash: false, tab: null, invalid: false };
+  const parts = stripped.split("/").filter(Boolean).map((part) => {
     try { return decodeURIComponent(part); } catch { return ""; }
   });
-  if (parts[0] === "tasks" && parts[1]) return { tab: "tasks", taskId: parts[1], sub: parts[2] || "plan" };
-  return { tab: parts[0] || "tasks" };
+  if (!parts.length) return { hasHash: false, tab: null, invalid: false };
+  if (parts[0] === "tasks" && parts[1]) {
+    if (SAFE_TASK_ID_RE.test(parts[1])) {
+      const sub = KNOWN_DRAWER_SUBS.has(parts[2]) ? parts[2] : "plan";
+      return { hasHash: true, tab: "tasks", taskId: parts[1], sub, invalid: false };
+    }
+    return { hasHash: true, tab: "tasks", invalid: true };
+  }
+  if (KNOWN_TABS.has(parts[0])) {
+    return { hasHash: true, tab: parts[0], invalid: false };
+  }
+  return { hasHash: true, tab: "tasks", invalid: true };
 }
+const KNOWN_TABS = new Set(["tasks", "history", "projects", "bots", "workflows", "memory", "schedules", "models"]);
+const KNOWN_DRAWER_SUBS = new Set(["plan", "logs", "diff", "events", "tokens"]);
+const SAFE_TASK_ID_RE = /^[A-Za-z0-9_.-]+$/;
 function setHash(route) { window.location.hash = `/${String(route).replace(/^\//, "")}`; }
-function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query, days, dateFrom, dateTo, sort, order } = {}) {
+function localDateBoundsToUtc(dateFrom, dateTo) {
+  const parseLocal = (raw, addDays = 0) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw || "").trim());
+    if (!m) return undefined;
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + addDays, 0, 0, 0, 0);
+    if (Number.isNaN(dt.getTime())) return undefined;
+    return dt.toISOString().replace(/\.\d{3}Z$/, "Z");
+  };
+  return {
+    tsFrom: dateFrom ? parseLocal(dateFrom, 0) : undefined,
+    tsTo: dateTo ? parseLocal(dateTo, 1) : undefined,
+  };
+}
+function buildTaskListUrl({ limit = 20, offset = 0, paged = 1, scope, status, statuses, projectId, q, query, days, dateFrom, dateTo, tsFrom, tsTo, sort, order } = {}) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset), paged: String(paged) });
   if (scope) params.set("scope", scope);
   if (status || statuses) params.set("status", status || statuses);
   if (projectId) params.set("project_id", projectId);
   if (q || query) params.set("q", q || query);
   if (days) params.set("days", String(days));
-  if (dateFrom) params.set("date_from", dateFrom);
-  if (dateTo) params.set("date_to", dateTo);
+  if (tsFrom) params.set("ts_from", tsFrom);
+  else if (dateFrom) params.set("date_from", dateFrom);
+  if (tsTo) params.set("ts_to", tsTo);
+  else if (dateTo) params.set("date_to", dateTo);
   if (sort) params.set("sort", sort);
   if (order) params.set("order", order);
   return `/api/tasks?${params}`;
 }
-const initialHash = parseHash();
-if (initialHash.tab) state.tab = initialHash.tab;
-if (initialHash.taskId && /^[A-Za-z0-9_.-]+$/.test(initialHash.taskId)) { state.drawerTaskId = initialHash.taskId; state.drawerSub = initialHash.sub; }
-const initialQuery = new URLSearchParams(window.location.search);
-const queryTaskId = initialQuery.get("task");
-if (!state.drawerTaskId && queryTaskId && /^[A-Za-z0-9_.-]+$/.test(queryTaskId)) {
-  state.drawerTaskId = queryTaskId;
-  state.drawerSub = initialQuery.get("sub") || "plan";
-  state.tab = "tasks";
+function resolveInitialRoute(hashValue = window.location.hash, searchValue = window.location.search, storedTab = localStorage.getItem("devflow-tab")) {
+  const hashRoute = parseHash(hashValue);
+  if (hashRoute.taskId) {
+    return { tab: "tasks", taskId: hashRoute.taskId, sub: hashRoute.sub, normalizeUrl: false };
+  }
+  const query = new URLSearchParams(searchValue || "");
+  const qTask = query.get("task");
+  if (qTask && SAFE_TASK_ID_RE.test(qTask)) {
+    const qSub = query.get("sub");
+    return { tab: "tasks", taskId: qTask, sub: KNOWN_DRAWER_SUBS.has(qSub) ? qSub : "plan", normalizeUrl: false };
+  }
+  if (hashRoute.hasHash) {
+    return { tab: hashRoute.invalid ? "tasks" : hashRoute.tab, taskId: null, sub: "plan", normalizeUrl: Boolean(hashRoute.invalid) };
+  }
+  if (storedTab && KNOWN_TABS.has(storedTab)) {
+    return { tab: storedTab, taskId: null, sub: "plan", normalizeUrl: false };
+  }
+  return { tab: "tasks", taskId: null, sub: "plan", normalizeUrl: false };
 }
+const initialHash = parseHash();
 
 const TAB_TITLES = {
   tasks: "工作台",
@@ -338,8 +382,7 @@ async function api(path, opts = {}) {
     ...opts,
   });
   if (res.status === 401) {
-    state.auth.authenticated = false;
-    stopBoardPoll();
+    resetSessionState({ preserveUrl: true });
     showLogin();
     throw new Error("需要输入局域网访问令牌登录");
   }
@@ -504,6 +547,49 @@ function closeDrawer({ syncUrl = true } = {}) {
   }
 }
 
+function resetSessionState({ preserveUrl = false } = {}) {
+  stopSSE();
+  if (typeof stopBoardPoll === "function") stopBoardPoll();
+  if (typeof stopLiveTicker === "function") stopLiveTicker();
+  state.auth.authenticated = false;
+  state.drawerTaskId = null;
+  state.drawerSub = "plan";
+  state.selectedLogFile = "";
+  state.logCursor = null;
+  state.lastBoard = null;
+  state.boardVersion = "";
+  state.boardScopeKey = "";
+  state.activeTaskCount = 0;
+  state.queuedTaskCount = 0;
+  state.projects = [];
+  state.bots = [];
+  state.workflows = [];
+  state.scheduleMeta = null;
+  if (state.drawerDrafts && typeof state.drawerDrafts.clear === "function") state.drawerDrafts.clear();
+  state.drawerSignature = "";
+  state.drawerEventId = 0;
+  const modalBackdrop = $("#modal-backdrop");
+  if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) closeModal();
+  const confirmBackdrop = $("#confirm-backdrop");
+  if (confirmBackdrop && !confirmBackdrop.classList.contains("hidden")) closeOverlay(confirmBackdrop);
+  const drawer = $("#drawer");
+  if (drawer && !drawer.classList.contains("hidden")) {
+    closeDrawer({ syncUrl: !preserveUrl });
+  } else if (!preserveUrl) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("task");
+    url.searchParams.delete("sub");
+    window.history.replaceState({}, "", url);
+  }
+  const content = $("#content");
+  if (content) content.innerHTML = "";
+  if ($("#drawer-title")) $("#drawer-title").textContent = "";
+  if ($("#drawer-meta")) $("#drawer-meta").textContent = "";
+  if ($("#drawer-actions")) $("#drawer-actions").innerHTML = "";
+  if ($("#drawer-body")) $("#drawer-body").innerHTML = "";
+  if ($("#modal-body")) $("#modal-body").innerHTML = "";
+}
+
 async function loadAuthAndChrome() {
   try {
     const auth = await api("/api/auth/status");
@@ -520,10 +606,6 @@ async function loadAuthAndChrome() {
       return false;
     }
     hideLogin();
-    if (new URLSearchParams(window.location.search).get("task")) {
-      state.tab = "tasks";
-      localStorage.setItem("devflow-tab", "tasks");
-    }
     $("#health-badge").textContent = "服务在线";
     $("#health-badge").className = "badge badge-ok";
     return true;
@@ -536,6 +618,7 @@ async function loadAuthAndChrome() {
 
 let renderLoadingTimer = null;
 async function render() {
+  if (typeof KNOWN_TABS !== "undefined" && !KNOWN_TABS.has(state.tab)) state.tab = "tasks";
   $$("#nav button").forEach((b) => { const active = b.dataset.tab === state.tab; b.classList.toggle("active", active); b.setAttribute("aria-current", active ? "page" : "false"); });
   $("#page-title").textContent = TAB_TITLES[state.tab] || "DevFlow";
   const content = $("#content");
@@ -550,7 +633,8 @@ async function render() {
     else if (state.tab === "workflows") await renderWorkflows(content);
     else if (state.tab === "memory") await renderMemory(content);
     else if (state.tab === "schedules") await renderSchedules(content);
-    else await renderModels(content);
+    else if (state.tab === "models") await renderModels(content);
+    else { state.tab = "tasks"; await renderTasks(content); }
   } catch (err) {
     content.innerHTML = `<div class="card"><div class="error-text">加载失败：${esc(err.message)}</div></div>`;
   } finally {
@@ -596,7 +680,7 @@ function scheduleBoardPoll() {
   stopBoardPoll();
   if (state.tab !== "tasks" || document.visibilityState !== "visible" || !state.auth.authenticated) return;
   const drawerTask = (state.lastBoard?.tasks || []).find((task) => task.id === state.drawerTaskId);
-  const drawerOpen = state.drawerTaskId && !document.querySelector('#drawer.hidden') && (!drawerTask || !["DONE", "FAILED", "CANCELLED"].includes(drawerTask.status));
+  const drawerOpen = state.drawerTaskId && !document.querySelector('#drawer.hidden') && (!drawerTask || !TERMINAL_STATES.has(drawerTask.status));
   const active = state.activeTaskCount > 0 || state.queuedTaskCount > 0 || drawerOpen;
   state.boardTimer = setTimeout(() => refreshTasksBoard(true), active ? 2000 : 5000);
 }
@@ -960,16 +1044,37 @@ function openWorkflowModal() {
 }
 
 /* ==================== TAB 1: WORKBENCH (TASKS) ==================== */
+function navigateToTab(nextTab) {
+  const targetTab = (typeof KNOWN_TABS !== "undefined" && KNOWN_TABS.has(nextTab)) ? nextTab : "tasks";
+  localStorage.setItem("devflow-tab", targetTab);
+  const targetHash = `#/${targetTab}`;
+  if (window.location.hash !== targetHash) {
+    if (state.tab !== targetTab) {
+      if (typeof stopBoardPoll === "function") stopBoardPoll();
+      if (typeof stopLiveTicker === "function") stopLiveTicker();
+    }
+    state.tab = targetTab;
+    setHash(targetTab);
+    return;
+  }
+  state.tab = targetTab;
+  if (state.drawerTaskId || (typeof overlayStack !== "undefined" && overlayStack.some((entry) => entry.el.id === "drawer"))) {
+    closeDrawer({ syncUrl: false });
+  }
+  render();
+}
+
 function navigateToHistory({ status = "terminal", projectId = state.projectFilter } = {}) {
-  stopBoardPoll();
-  stopLiveTicker();
-  state.tab = "history";
+  if (typeof stopBoardPoll === "function") stopBoardPoll();
+  if (typeof stopLiveTicker === "function") stopLiveTicker();
   state.historyStatus = status;
   state.historyProject = projectId || "";
+  state.historyQuery = "";
+  state.historyDays = "";
+  state.historyDateFrom = "";
+  state.historyDateTo = "";
   state.historyPage = 1;
-  localStorage.setItem("devflow-tab", "history");
-  setHash("history");
-  render();
+  navigateToTab("history");
 }
 
 async function renderTasks(container) {
@@ -980,13 +1085,6 @@ async function renderTasks(container) {
   mountTasksShell(container);
   await applyBoardSnapshot(board);
   if (state.drawerTaskId && !$("#drawer").classList.contains("hidden")) await refreshDrawer({ silent: true });
-
-  const params = new URLSearchParams(window.location.search);
-  const deepTask = params.get("task");
-  if (deepTask && !state.drawerTaskId) {
-    const allowed = ["plan", "logs", "diff", "events", "tokens"];
-    await openTaskDrawer(deepTask, allowed.includes(params.get("sub")) ? params.get("sub") : "plan");
-  }
 }
 
 function boardStatsHtml(data) {
@@ -995,11 +1093,14 @@ function boardStatsHtml(data) {
   const queuedCount = Number(data.queued_tasks ?? counts.QUEUED ?? 0);
   const queuedPrefix = queuedCount > 0 ? `排队 ${queuedCount} · ` : "";
   const awaitingGo = Number(counts.AWAITING_GO || 0);
+  const awaitingRelease = Number(counts.AWAITING_RELEASE || 0);
   const needsUser = Number(counts.NEEDS_USER || 0);
-  const attention = Number(data.attention_tasks ?? (awaitingGo + needsUser));
+  const attention = Number(data.attention_tasks ?? (awaitingGo + awaitingRelease + needsUser));
   const doneCount = Number(counts.DONE || 0);
+  const releaseFailedCount = Number(counts.RELEASE_FAILED || 0);
   const failedCount = Number(counts.FAILED || 0);
   const cancelledCount = Number(counts.CANCELLED || 0);
+  const terminalTotal = Number(data.terminal_total ?? (doneCount + releaseFailedCount + failedCount + cancelledCount));
   return `<div class="overview-strip" aria-label="工作台概览">
     <div class="ov-card" data-tone="${activeCount > 0 ? "run" : "idle"}">
       <div class="ov-card-head"><span class="stat-label">运行中任务</span><span class="wb-dot" data-tone="${activeCount > 0 ? "run" : "idle"}"></span></div>
@@ -1009,12 +1110,12 @@ function boardStatsHtml(data) {
     <div class="ov-card" data-tone="${attention > 0 ? "signal" : "idle"}">
       <div class="ov-card-head"><span class="stat-label">待人工处理</span><span class="wb-dot" data-tone="${attention > 0 ? "signal" : "idle"}"></span></div>
       <div class="ov-value">${attention}</div>
-      <div class="ov-sub">待确认方案 ${awaitingGo} · 阻塞待介入 ${needsUser}</div>
+      <div class="ov-sub">待确认方案 ${awaitingGo} · 待发布 ${awaitingRelease} · 阻塞待介入 ${needsUser}</div>
     </div>
     <button type="button" class="ov-card stat-card-action" id="stat-done" data-tone="ok">
-      <div class="ov-card-head"><span class="stat-label">累计完成</span><span class="badge" data-tone="ok">历史</span></div>
-      <div class="ov-value">${doneCount}</div>
-      <div class="ov-sub">失败 ${failedCount} · 已取消 ${cancelledCount}</div>
+      <div class="ov-card-head"><span class="stat-label">累计结束</span><span class="badge" data-tone="ok">历史</span></div>
+      <div class="ov-value">${terminalTotal}</div>
+      <div class="ov-sub">已完成 ${doneCount} · 发布失败 ${releaseFailedCount} · 失败 ${failedCount} · 已取消 ${cancelledCount}</div>
     </button>
     <div class="ov-card">
       <div class="ov-card-head"><span class="stat-label">托管项目</span></div>
@@ -1217,16 +1318,16 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
       ${runningItems.length ? `<div class="agent-grid">${runningItems.map((t) => renderAgentCard(t, false)).join("")}</div>` : `<div class="section-empty"><span>当前无正在运行的 Agent 任务</span><span class="muted small">点击上方「+ 新建任务」发起研发流程</span></div>`}
     </section>
 
-    <section class="wb-section" id="section-recent" aria-label="最近完成">
+    <section class="wb-section" id="section-recent" aria-label="最近结束">
       <div class="wb-section-head">
         <div class="wb-section-title">
           <span class="wb-dot" data-tone="ok"></span>
-          <span>最近完成</span>
+          <span>最近结束</span>
           <span class="badge">${recentItems.length} / ${totalTerm}</span>
         </div>
         <button type="button" class="btn btn-sm btn-ghost" id="btn-view-all-history">查看全部历史</button>
       </div>
-      ${recentItems.length ? `<div class="recent-list">${recentItems.map(renderRecentRow).join("")}</div>` : `<div class="section-empty"><span>暂无最近完成的任务</span><span class="muted small">终态任务将自动归档至任务历史</span></div>`}
+      ${recentItems.length ? `<div class="recent-list">${recentItems.map(renderRecentRow).join("")}</div>` : `<div class="section-empty"><span>暂无最近结束的任务</span><span class="muted small">终态任务将自动归档至任务历史</span></div>`}
     </section>
   </div>`;
 }
@@ -1314,7 +1415,7 @@ async function applyBoardSnapshot(data) {
   stats.innerHTML = boardStatsHtml(data);
   body.innerHTML = boardTasksHtml(activeItems, recentTerminal, terminalTotal);
   const statDone = $("#stat-done");
-  if (statDone) statDone.onclick = () => navigateToHistory({ status: "DONE", projectId: state.projectFilter });
+  if (statDone) statDone.onclick = () => navigateToHistory({ status: "terminal", projectId: state.projectFilter });
   const viewAllBtn = $("#btn-view-all-history");
   if (viewAllBtn) viewAllBtn.onclick = () => navigateToHistory({ status: "terminal", projectId: state.projectFilter });
   updateBoardProjectOptions(data.projects || []);
@@ -1335,6 +1436,9 @@ async function renderHistory(container) {
       // Keep existing project list if /api/projects is unavailable
     }
   }
+  const dateBounds = typeof localDateBoundsToUtc === "function"
+    ? localDateBoundsToUtc(state.historyDateFrom, state.historyDateTo)
+    : { tsFrom: undefined, tsTo: undefined };
   const fetchHistoryPage = (pageNum) => api(buildTaskListUrl({
     limit: state.historyPageSize,
     offset: (pageNum - 1) * state.historyPageSize,
@@ -1344,8 +1448,8 @@ async function renderHistory(container) {
     projectId: state.historyProject || undefined,
     q: state.historyQuery || undefined,
     days: state.historyDays || undefined,
-    dateFrom: state.historyDateFrom || undefined,
-    dateTo: state.historyDateTo || undefined,
+    tsFrom: dateBounds.tsFrom,
+    tsTo: dateBounds.tsTo,
     sort: "finished_at",
     order: state.historyOrder || "desc",
   }));
@@ -1661,7 +1765,10 @@ function openNewTaskModal() {
 
 async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
   if (!/^[A-Za-z0-9_.-]+$/.test(taskId)) return;
-  const nextSub = ["plan", "logs", "diff", "events", "tokens"].includes(sub) ? sub : "plan";
+  const subAllowed = typeof KNOWN_DRAWER_SUBS !== "undefined"
+    ? KNOWN_DRAWER_SUBS.has(sub)
+    : ["plan", "logs", "diff", "events", "tokens"].includes(sub);
+  const nextSub = subAllowed ? sub : "plan";
   const alreadyOpen = state.drawerTaskId === taskId
     && state.drawerSub === nextSub
     && !$("#drawer").classList.contains("hidden");
@@ -1750,7 +1857,15 @@ async function refreshDrawer({ silent = false } = {}) {
   const latestEventId = Number(task.latest_event_id ?? task.events?.at(-1)?.id ?? 0);
   const changed = $("#drawer-actions").dataset.taskId !== taskId || signature !== state.drawerSignature || latestEventId !== state.drawerEventId;
   // A poll can supersede the initial detail request before the log terminal or its stream is ready.
-  if (state.drawerSub === "logs" && task.status !== "QUEUED" && (!$("#log-terminal") || !state.sse)) silent = false;
+  if (state.drawerSub === "logs" && task.status !== "QUEUED") {
+    const termSet = typeof TERMINAL_STATES !== "undefined"
+      ? TERMINAL_STATES
+      : new Set(["DONE", "FAILED", "RELEASE_FAILED", "CANCELLED"]);
+    const files = Array.isArray(task.log_files) ? task.log_files : [];
+    const latestFile = task.latest_log_file || (files.length ? files[files.length - 1] : "");
+    const staticLogs = termSet.has(task.status) || Boolean(state.selectedLogFile && latestFile && state.selectedLogFile !== latestFile);
+    if (!$("#log-terminal") || (!staticLogs && !state.sse)) silent = false;
+  }
   if (silent && !changed) return;
   state.drawerSignature = signature;
   state.drawerEventId = latestEventId;
@@ -2219,26 +2334,36 @@ async function renderDrawerBody(task) {
         <div class="toolbar">
           <div class="toolbar-group">
             <select id="log-file-sel" style="width:auto">${opts}</select>
+            <button type="button" id="btn-load-older-logs" class="btn btn-sm hidden">加载更早日志</button>
             <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-raw" style="width:auto" ${state.rawLogs ? "checked" : ""}>原始日志</label>
             <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-scroll" style="width:auto" ${state.autoScroll ? "checked" : ""}>自动滚动</label>
           </div>
         </div>
-        <div id="log-terminal" class="terminal">${task.status === "QUEUED" && !files.length ? "任务正在排队等待规划并发槽位，获取槽位开始规划后将自动输出实时日志。" : "连接实时日志流中…"}</div>
+        <div id="log-terminal" class="terminal">${task.status === "QUEUED" && !files.length ? "任务正在排队等待规划并发槽位，获取槽位开始规划后将自动输出实时日志。" : "加载日志中…"}</div>
       </div>
     `;
+    const startLogSource = () => {
+      if (isStaticLogMode(task, state.selectedLogFile)) {
+        loadStaticLogs(task.id);
+      } else {
+        connectLogSSE(task.id);
+      }
+    };
+    const olderBtn = $("#btn-load-older-logs");
+    if (olderBtn) olderBtn.onclick = () => loadOlderLogs(task.id);
     $("#log-file-sel").onchange = (e) => {
       state.selectedLogFile = e.target.value;
-      connectLogSSE(task.id);
+      startLogSource();
     };
     $("#chk-raw").onchange = (e) => {
       state.rawLogs = e.target.checked;
-      connectLogSSE(task.id);
+      startLogSource();
     };
     $("#chk-scroll").onchange = (e) => {
       state.autoScroll = e.target.checked;
     };
     if (task.status !== "QUEUED" || files.length) {
-      connectLogSSE(task.id);
+      startLogSource();
     }
   } else if (state.drawerSub === "diff") {
     body.innerHTML = `<div class="muted">读取 Worktree Diff 中…</div>`;
@@ -2276,27 +2401,149 @@ async function renderDrawerBody(task) {
   }
 }
 
+function isStaticLogMode(task, selectedFile = state.selectedLogFile) {
+  if (!task) return false;
+  const termSet = typeof TERMINAL_STATES !== "undefined"
+    ? TERMINAL_STATES
+    : new Set(["DONE", "FAILED", "RELEASE_FAILED", "CANCELLED"]);
+  if (termSet.has(task.status) || task.status === "QUEUED") return true;
+  const files = Array.isArray(task.log_files) ? task.log_files : [];
+  const latestFile = task.latest_log_file || (files.length ? files[files.length - 1] : "");
+  if (selectedFile && latestFile && selectedFile !== latestFile) return true;
+  return false;
+}
+
+function makeLogLineNode(txt) {
+  const div = document.createElement("div");
+  const line = String(txt ?? "");
+  const low = line.toLowerCase();
+  if (low.includes("at capacity") || low.includes("warning")) div.className = "log-cap";
+  else if (low.includes("error") || low.includes("failed")) div.className = "log-err";
+  else if (low.includes("passed") || low.includes("finished")) div.className = "log-ok";
+  div.textContent = line;
+  return div;
+}
+
+function syncOlderLogsButton() {
+  const btn = $("#btn-load-older-logs");
+  if (!btn || !btn.classList) return;
+  const cursor = state.logCursor;
+  btn.classList.toggle("hidden", !(cursor && cursor.hasMore));
+  btn.disabled = Boolean(cursor && cursor.loading);
+}
+
+async function loadStaticLogs(taskId) {
+  stopSSE();
+  const term = $("#log-terminal");
+  if (!term) return;
+  const reqId = (state.logCursor?.reqId || 0) + 1;
+  state.logCursor = { file: state.selectedLogFile || "", nextBefore: 0, hasMore: false, loading: true, staticMode: true, reqId };
+  syncOlderLogsButton();
+  const params = new URLSearchParams({ limit: "200" });
+  if (state.selectedLogFile) params.set("file", state.selectedLogFile);
+  if (state.rawLogs) params.set("raw", "1");
+  try {
+    const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/logs?${params.toString()}`);
+    if (!state.logCursor || state.logCursor.reqId !== reqId || state.drawerTaskId !== taskId) return;
+    term.textContent = "";
+    const lines = Array.isArray(data.lines) ? data.lines : [];
+    if (!lines.length) {
+      term.textContent = "该日志文件暂无内容。";
+    } else {
+      for (const txt of lines) term.appendChild(makeLogLineNode(txt));
+    }
+    state.logCursor = {
+      file: data.file || state.selectedLogFile || "",
+      nextBefore: Number(data.next_before || 0),
+      hasMore: Boolean(data.has_more),
+      loading: false,
+      staticMode: true,
+      reqId,
+    };
+    syncOlderLogsButton();
+    if (state.autoScroll) term.scrollTop = term.scrollHeight;
+  } catch (err) {
+    if (!state.logCursor || state.logCursor.reqId !== reqId) return;
+    state.logCursor.loading = false;
+    state.logCursor.hasMore = false;
+    syncOlderLogsButton();
+    term.textContent = err && err.status === 404 ? "该任务暂无可读取的日志文件。" : `加载日志失败：${err?.message || "未知错误"}`;
+  }
+}
+
+async function loadOlderLogs(taskId) {
+  const term = $("#log-terminal");
+  const cursor = state.logCursor;
+  if (!term || !cursor || !cursor.hasMore || cursor.loading) return;
+  const reqId = cursor.reqId;
+  cursor.loading = true;
+  syncOlderLogsButton();
+  const params = new URLSearchParams({ limit: "200", before: String(cursor.nextBefore) });
+  const targetFile = cursor.file || state.selectedLogFile;
+  if (targetFile) params.set("file", targetFile);
+  if (state.rawLogs) params.set("raw", "1");
+  try {
+    const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/logs?${params.toString()}`);
+    if (!state.logCursor || state.logCursor.reqId !== reqId || state.drawerTaskId !== taskId) return;
+    const lines = Array.isArray(data.lines) ? data.lines : [];
+    const prevHeight = Number(term.scrollHeight || 0);
+    const prevTop = Number(term.scrollTop || 0);
+    const anchor = term.firstChild || null;
+    for (const txt of lines) {
+      const node = makeLogLineNode(txt);
+      if (typeof term.insertBefore === "function") term.insertBefore(node, anchor);
+      else term.appendChild(node);
+    }
+    const nextHeight = Number(term.scrollHeight || 0);
+    term.scrollTop = prevTop + Math.max(0, nextHeight - prevHeight);
+    state.logCursor.nextBefore = Number(data.next_before || 0);
+    state.logCursor.hasMore = Boolean(data.has_more);
+    state.logCursor.loading = false;
+    syncOlderLogsButton();
+  } catch (err) {
+    if (state.logCursor && state.logCursor.reqId === reqId) {
+      state.logCursor.loading = false;
+      syncOlderLogsButton();
+    }
+    if (typeof toast === "function") toast("加载更早日志失败：" + (err?.message || ""), "error");
+  }
+}
+
 function connectLogSSE(taskId) {
   stopSSE();
   const term = $("#log-terminal");
   if (!term) return;
   term.textContent = "";
+  const reqId = (state.logCursor?.reqId || 0) + 1;
+  state.logCursor = { file: state.selectedLogFile || "", nextBefore: 0, hasMore: false, loading: false, staticMode: false, reqId };
+  syncOlderLogsButton();
   const params = new URLSearchParams();
   if (state.selectedLogFile) params.set("file", state.selectedLogFile);
   if (state.rawLogs) params.set("raw", "1");
   const url = `/api/tasks/${encodeURIComponent(taskId)}/logs/stream?${params.toString()}`;
   const es = new EventSource(url);
   state.sse = es;
+  if (typeof es.addEventListener === "function") {
+    es.addEventListener("meta", (ev) => {
+      if (state.sse !== es) return;
+      let meta = {};
+      try { meta = JSON.parse(ev.data || "{}"); } catch { meta = {}; }
+      if (meta.reset) term.textContent = "";
+      if (state.logCursor && state.logCursor.reqId === reqId) {
+        if (meta.file) state.logCursor.file = meta.file;
+        if (meta.next_before !== undefined) state.logCursor.nextBefore = Number(meta.next_before || 0);
+        if (meta.has_more !== undefined) state.logCursor.hasMore = Boolean(meta.has_more);
+        syncOlderLogsButton();
+      }
+    });
+    es.addEventListener("eof", () => {
+      if (state.sse === es) stopSSE();
+    });
+  }
   es.onmessage = (ev) => {
-    const div = document.createElement("div");
-    const txt = ev.data || "";
-    const low = txt.toLowerCase();
-    if (low.includes("at capacity") || low.includes("warning")) div.className = "log-cap";
-    else if (low.includes("error") || low.includes("failed")) div.className = "log-err";
-    else if (low.includes("passed") || low.includes("finished")) div.className = "log-ok";
-    div.textContent = txt;
-    term.appendChild(div);
-    if (term.childNodes.length > 1500) term.removeChild(term.firstChild);
+    if (state.sse !== es) return;
+    term.appendChild(makeLogLineNode(ev.data || ""));
+    if (term.childNodes && term.childNodes.length > 1500) term.removeChild(term.firstChild);
     if (state.autoScroll) term.scrollTop = term.scrollHeight;
   };
   es.onerror = () => {
@@ -3097,16 +3344,30 @@ async function renderMemory(container) {
 
 /* ==================== TAB 4: SCHEDULES ==================== */
 async function renderSchedules(container) {
-  const [schedules, runs, projects] = await Promise.all([
+  const [schedules, runs, projects, meta] = await Promise.all([
     api("/api/schedules"),
     api("/api/schedules/runs"),
     api("/api/projects"),
+    api("/api/schedules/meta").catch(() => ({})),
   ]);
   state.projects = projects;
+  state.scheduleMeta = meta && typeof meta === "object" ? meta : {};
+  const tzLabel = state.scheduleMeta.timezone_label || state.scheduleMeta.timezone || "宿主机本地时区";
+  const requireApproval = state.scheduleMeta.require_plan_approval !== false;
+  const approvalNote = requireApproval
+    ? "task 模式默认进入 AWAITING_GO 审批闸门"
+    : "task 模式规划完成后将自动进入开发（当前未开启审批闸门）";
+  const runDurationText = (r) => {
+    if (!r || !r.started_at || !r.finished_at) return "—";
+    const startMs = Date.parse(r.started_at);
+    const endMs = Date.parse(r.finished_at);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return "—";
+    return fmtDuration((endMs - startMs) / 1000);
+  };
 
   container.innerHTML = `
     <div class="toolbar">
-      <div class="muted">Cron 按本机时间（北京时间）触发，inspect 模式只读巡检推飞书，task 模式走 AWAITING_GO 审批闸门。</div>
+      <div class="muted" id="schedule-runtime-note">Cron 按宿主机本地时间（${esc(tzLabel)}）触发，inspect 模式只读巡检推飞书，${esc(approvalNote)}。</div>
       <button id="btn-add-sched" class="btn btn-primary">+ 新建定时任务</button>
     </div>
     <div class="grid" style="margin-bottom:20px">
@@ -3132,16 +3393,17 @@ async function renderSchedules(container) {
     </div>
     <h3 style="margin:0 0 10px">最近执行记录</h3>
     <table>
-      <thead><tr><th>时间</th><th>任务 ID</th><th>状态</th><th>摘要</th></tr></thead>
+      <thead><tr><th>开始时间</th><th>耗时</th><th>任务 ID</th><th>状态</th><th>摘要</th></tr></thead>
       <tbody>
         ${runs.length ? runs.map((r) => `
           <tr>
             <td class="muted small">${esc(fmtTime(r.started_at))}</td>
+            <td class="mono small">${esc(runDurationText(r))}</td>
             <td><code>${esc(r.schedule_id)}</code></td>
             <td><span class="badge">${esc(r.status)}</span></td>
             <td>${esc(r.summary)}</td>
           </tr>
-        `).join("") : `<tr><td colspan="4" class="muted">暂无执行历史</td></tr>`}
+        `).join("") : `<tr><td colspan="5" class="muted">暂无执行历史</td></tr>`}
       </tbody>
     </table>
   `;
@@ -3195,6 +3457,11 @@ async function renderSchedules(container) {
 function openScheduleModal(sched) {
   const isEdit = Boolean(sched);
   const s = sched || { name: "", project_id: "", cron_expr: "0 9 * * *", mode: "inspect", prompt: "", preset: "", enabled: true };
+  const meta = (state && state.scheduleMeta && typeof state.scheduleMeta === "object") ? state.scheduleMeta : {};
+  const tzLabel = meta.timezone_label || meta.timezone || "宿主机本地时区";
+  const taskModeLabel = meta.require_plan_approval === false
+    ? "task（发起工程任务，规划后自动开发）"
+    : "task（发起待确认工程任务，AWAITING_GO）";
   const projOpts = [
     `<option value="">不限定项目</option>`,
     ...state.projects.map((p) => `<option value="${esc(p.id)}" ${s.project_id === p.id ? "selected" : ""}>${esc(p.label)}</option>`),
@@ -3216,11 +3483,11 @@ function openScheduleModal(sched) {
       <div class="field"><label>任务名称</label><input name="name" value="${esc(s.name)}" placeholder="例如：每日仓库健康巡检" required></div>
       <div class="field-row">
         <div class="field"><label>目标项目</label><select name="project_id">${projOpts}</select></div>
-        <div class="field"><label>执行模式</label><select name="mode"><option value="inspect" ${s.mode === "inspect" ? "selected" : ""}>inspect（只读巡检推飞书）</option><option value="task" ${s.mode === "task" ? "selected" : ""}>task（发起待确认工程任务）</option></select></div>
+        <div class="field"><label>执行模式</label><select name="mode"><option value="inspect" ${s.mode === "inspect" ? "selected" : ""}>inspect（只读巡检推飞书）</option><option value="task" ${s.mode === "task" ? "selected" : ""}>${esc(taskModeLabel)}</option></select></div>
       </div>
       <div class="field"><label>思考档位（preset）</label><select name="preset">${presetOpts}</select></div>
       <div class="field">
-        <label>Cron 表达式（分 时 日 月 周）</label>
+        <label>Cron 表达式（分 时 日 月 周，${esc(tzLabel)}）</label>
         <input name="cron_expr" value="${esc(s.cron_expr)}" required>
         <div class="toolbar-group" style="margin-top:6px">
           <button type="button" class="btn btn-sm" data-cron="0 9 * * *">每天 09:00</button>
@@ -3524,14 +3791,25 @@ async function renderModels(container) {
 }
 
 /* ==================== BOOTSTRAP ==================== */
+async function applyRouteAndRender() {
+  const route = resolveInitialRoute();
+  state.tab = route.tab;
+  if (typeof localStorage !== "undefined") localStorage.setItem("devflow-tab", state.tab);
+  if (route.normalizeUrl) {
+    const url = new URL(window.location.href);
+    url.hash = "#/tasks";
+    window.history.replaceState({}, "", url);
+  }
+  await render();
+  if (route.taskId) {
+    await openTaskDrawer(route.taskId, route.sub);
+  }
+}
+
 function bindGlobalEvents() {
   $$("#nav button").forEach((btn) => {
     btn.onclick = () => {
-      if (state.tab !== btn.dataset.tab) stopBoardPoll();
-      state.tab = btn.dataset.tab;
-      localStorage.setItem("devflow-tab", state.tab);
-      setHash(state.tab);
-      render();
+      navigateToTab(btn.dataset.tab);
     };
   });
   $("#btn-refresh").onclick = () => withBusy($("#btn-refresh"), () => render());
@@ -3543,8 +3821,7 @@ function bindGlobalEvents() {
   $("#btn-logout").onclick = () => withBusy($("#btn-logout"), async () => {
     try {
       await api("/api/auth/logout", { method: "POST" });
-      state.auth.authenticated = false;
-      stopBoardPoll();
+      resetSessionState({ preserveUrl: false });
       showLogin();
     } catch (err) {
       toast("退出失败：" + err.message, "error");
@@ -3567,8 +3844,8 @@ function bindGlobalEvents() {
       });
       $("#login-token").value = "";
       hideLogin();
-      await loadAuthAndChrome();
-      await render();
+      const ok = await loadAuthAndChrome();
+      if (ok) await applyRouteAndRender();
     } catch (err) {
       errEl.textContent = err.message || "令牌无效";
       errEl.classList.remove("hidden");
@@ -3596,7 +3873,18 @@ window.addEventListener("keydown", (event) => {
 function handleHashChange() {
   const prevTab = state.tab;
   const route = parseHash();
-  state.tab = route.tab || "tasks";
+  if (route.invalid) {
+    const url = new URL(window.location.href);
+    url.hash = "#/tasks";
+    window.history.replaceState({}, "", url);
+  }
+  const nextTab = route.tab || "tasks";
+  if (prevTab !== nextTab) {
+    if (typeof stopBoardPoll === "function") stopBoardPoll();
+    if (typeof stopLiveTicker === "function") stopLiveTicker();
+  }
+  state.tab = nextTab;
+  if (typeof localStorage !== "undefined") localStorage.setItem("devflow-tab", state.tab);
   if (route.taskId && /^[A-Za-z0-9_.-]+$/.test(route.taskId)) {
     if (prevTab !== state.tab) render();
     openTaskDrawer(route.taskId, route.sub, { syncHash: false });
@@ -3611,6 +3899,5 @@ mountIcons();
 bindGlobalEvents();
 loadAuthAndChrome().then(async (ok) => {
   if (!ok) return;
-  await render();
-  if (state.drawerTaskId) await openTaskDrawer(state.drawerTaskId, state.drawerSub);
+  await applyRouteAndRender();
 });

@@ -1048,7 +1048,7 @@ class CLIRunner:
         started = time.monotonic()
         task_log_dir = self.cfg.logs_dir / task_id
         task_log_dir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%H%M%S")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
         live_log = _allocate_live_log(task_log_dir, stamp, stage, role_cfg.cli)
         log.info(
             "Starting %s stage=%s cli=%s model=%s effort=%s idle=%ss max=%ss resume=%s log=%s",

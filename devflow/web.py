@@ -23,11 +23,20 @@ from .github_issues import IssueResyncConflictError, IssueResyncRejectedError, I
 from .project_admin import delete_project, probe_github_repo, reload_config_into, save_project, save_role_config, save_bot_config, delete_bot_config
 from .prompts import compose_task_request_text
 from .workflows import save_workflow, delete_workflow
-from .scheduler import ScheduleRunner, validate_cron
+from .safe_files import (
+    InvalidFileTargetError,
+    PathBoundaryError,
+    is_useful_log_line,
+    list_task_log_files,
+    read_log_page,
+    resolve_safe_file,
+)
+from .scheduler import ScheduleRunner, detect_host_timezone, validate_cron
 from .git_ops import verify_project_baseline
 from .store import ACTIVE_STATES, TERMINAL_STATES, canonical_stage
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 _SCHEDULE_PRESET_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _STATIC_TEXT = {
     "index.html": "text/html; charset=utf-8",
@@ -250,8 +259,17 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     d["release_plan"] = (t.plan or {}).get("release_plan") if isinstance(t.plan, dict) else None
     d["tier_source"] = t.tier_source
     d["display_title"] = t.display_title
-    d["has_plan_md"] = (cfg.logs_dir / t.id / "plan.md").is_file()
-    logs = sorted((cfg.logs_dir / t.id).glob("*.log")) if (cfg.logs_dir / t.id).is_dir() else []
+    task_log_dir = cfg.logs_dir / t.id
+    try:
+        d["has_plan_md"] = resolve_safe_file(
+            task_log_dir, "plan.md", outer_root=cfg.logs_dir, allowed_names=("plan.md",)
+        ) is not None
+    except (PathBoundaryError, InvalidFileTargetError):
+        d["has_plan_md"] = False
+    try:
+        logs = list_task_log_files(task_log_dir, logs_root=cfg.logs_dir, live_only=False)
+    except (PathBoundaryError, InvalidFileTargetError):
+        logs = []
     d["latest_log_file"] = logs[-1].name if logs else None
     summary = dict(_EMPTY_TOKEN_SUMMARY)
     if isinstance(token_totals, dict):
@@ -448,7 +466,7 @@ def _strip_volatile_elapsed(items: list[dict]) -> list[dict]:
 
 def _board_payload(orch, cfg, *, limit=120, project_id=None, since=None):
     _ensure_token_backfill(orch, cfg)
-    counts = orch.store.task_status_counts()
+    counts = orch.store.task_status_counts(project_id=project_id)
     active_statuses = ("PLANNING", "DEVELOPING", "AUDITING", "RELEASING")
     non_terminal_statuses = ("QUEUED", "PLANNING", "AWAITING_GO", "DEVELOPING", "AUDITING", "RELEASING", "AWAITING_RELEASE", "NEEDS_USER")
     terminal_statuses = ("DONE", "FAILED", "CANCELLED", "RELEASE_FAILED")
@@ -644,8 +662,8 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
         for t in ("S", "M", "L")
     }
     events = orch.store.list_recent_events(5000)
-    outcome_events: list[tuple[dict, dict]] = []
-    outcome_task_ids: list[str] = []
+    latest_by_task: dict[str, tuple[int, dict, dict]] = {}
+    anonymous_outcomes: list[tuple[dict, dict]] = []
     for event in events:
         if event.get("kind") != "tier_outcome":
             continue
@@ -655,9 +673,19 @@ def _tier_metrics(orch) -> dict[str, dict[str, int | float]]:
             continue
         if not isinstance(payload, dict):
             continue
-        outcome_events.append((event, payload))
-        if event.get("task_id"):
-            outcome_task_ids.append(str(event["task_id"]))
+        tid = str(event.get("task_id") or "").strip()
+        if tid:
+            ev_id = int(event.get("id") or 0)
+            prev = latest_by_task.get(tid)
+            if prev is None or ev_id > prev[0]:
+                latest_by_task[tid] = (ev_id, event, payload)
+        else:
+            anonymous_outcomes.append((event, payload))
+
+    outcome_events: list[tuple[dict, dict]] = [
+        (ev, pl) for _, ev, pl in latest_by_task.values()
+    ] + anonymous_outcomes
+    outcome_task_ids: list[str] = list(latest_by_task.keys())
 
     tok_map = (
         orch.store.get_tasks_token_totals(outcome_task_ids)
@@ -746,11 +774,44 @@ def make_handler(orch, scheduler, issue_syncer=None):
             self.send_response(code); self.send_header("Content-Type", content_type); self.send_header("Content-Length", str(len(raw)))
             for k,v in (headers or {}).items(): self.send_header(k,v)
             self.end_headers(); self.wfile.write(raw)
-        def _body(self):
+        def _validate_body_limits(self):
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                self.close_connection = True
+                self._send(413, {"error": "payload too large"}, headers={"Connection": "close"})
+                return False, 0
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len:
+                return True, 0
             try:
-                value = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0") or 0)) or b"{}")
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                self._send(400, {"error": "invalid Content-Length"}, headers={"Connection": "close"})
+                return False, 0
+            if length < 0:
+                self.close_connection = True
+                self._send(400, {"error": "invalid Content-Length"}, headers={"Connection": "close"})
+                return False, 0
+            if length > MAX_REQUEST_BODY_BYTES:
+                self.close_connection = True
+                self._send(413, {"error": "payload too large"}, headers={"Connection": "close"})
+                return False, 0
+            return True, length
+        def _body(self):
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len:
+                return {}
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return {}
+            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+                return {}
+            try:
+                value = json.loads(self.rfile.read(length) or b"{}")
                 return value if isinstance(value, dict) else {}
-            except Exception: return {}
+            except Exception:
+                return {}
         def _auth(self):
             cfg = orch.cfg
             local = self.client_address[0] in {"127.0.0.1", "::1"}
@@ -787,6 +848,9 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 if not norm_origin or norm_origin not in _allowed_origins_for_request(self.headers.get("Host"), orch.cfg):
                     self._send(403, {"error": "forbidden origin"})
                     return False
+            ok_len, _ = self._validate_body_limits()
+            if not ok_len:
+                return False
             if require_json_body and self._has_request_body():
                 ctype = (self.headers.get("Content-Type") or "").strip().lower()
                 media_type = ctype.split(";", 1)[0].strip()
@@ -876,6 +940,8 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         return self._send(400, {"error": "invalid days"})
                 date_from = qs.get("date_from", [None])[0] or None
                 date_to = qs.get("date_to", [None])[0] or None
+                ts_from = qs.get("ts_from", [None])[0] or None
+                ts_to = qs.get("ts_to", [None])[0] or None
                 sort_val = qs.get("sort", ["created_at"])[0] or "created_at"
                 order_val = qs.get("order", ["desc"])[0] or "desc"
                 _ensure_token_backfill(orch, cfg)
@@ -887,6 +953,8 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         days=days_val,
                         date_from=date_from,
                         date_to=date_to,
+                        ts_from=ts_from,
+                        ts_to=ts_to,
                         sort=sort_val,
                         order=order_val,
                         limit=limit,
@@ -923,9 +991,16 @@ def make_handler(orch, scheduler, issue_syncer=None):
                 if not t:
                     return self._send(404,{"error":"not found"})
                 task_dir = cfg.logs_dir / t.id
-                logs = sorted(p.name for p in task_dir.glob("*.log")) if task_dir.is_dir() else []
-                plan_file = task_dir / "plan.md"
-                plan_md = plan_file.read_text(encoding="utf-8", errors="replace") if plan_file.is_file() else ""
+                try:
+                    logs = [p.name for p in list_task_log_files(task_dir, logs_root=cfg.logs_dir, live_only=False)]
+                    plan_file = resolve_safe_file(
+                        task_dir, "plan.md", outer_root=cfg.logs_dir, allowed_names=("plan.md",)
+                    )
+                except PathBoundaryError as exc:
+                    return self._send(403, {"error": str(exc)})
+                except InvalidFileTargetError as exc:
+                    return self._send(400, {"error": str(exc)})
+                plan_md = plan_file.read_text(encoding="utf-8", errors="replace") if plan_file is not None else ""
                 events = orch.store.list_events(t.id)
                 latest_event_id = int(events[-1]["id"]) if events else 0
                 token_usage = orch.store.get_task_token_usage(t.id) if hasattr(orch.store, "get_task_token_usage") else {"totals": dict(_EMPTY_TOKEN_SUMMARY), "by_stage": [], "steps": [], "has_estimated": False}
@@ -950,62 +1025,217 @@ def make_handler(orch, scheduler, issue_syncer=None):
                     diff = subprocess.run(["git", "-C", str(root), "diff"], capture_output=True, text=True, timeout=10).stdout
                     return self._send(200, {"status": status, "diff": (status + "\n" + diff)[:100_000]})
                 except Exception as e: return self._send(400, {"error": str(e)})
+            m = re.fullmatch(r"/api/tasks/([^/]+)/logs", path)
+            if m:
+                task_id = m.group(1)
+                if not _SAFE.fullmatch(task_id):
+                    return self._send(400, {"error": "invalid task id"})
+                raw_mode = qs.get("raw", ["0"])[0] == "1"
+                try:
+                    limit = int(qs.get("limit", ["200"])[0])
+                except ValueError:
+                    return self._send(400, {"error": "invalid limit"})
+                if not 1 <= limit <= 1000:
+                    return self._send(400, {"error": "invalid limit"})
+                raw_before = qs.get("before", [None])[0]
+                before_val = None
+                if raw_before is not None and str(raw_before).strip() != "":
+                    try:
+                        before_val = int(raw_before)
+                    except ValueError:
+                        return self._send(400, {"error": "invalid before"})
+                    if before_val < 0:
+                        return self._send(400, {"error": "invalid before"})
+                tdir = cfg.logs_dir / task_id
+                requested = qs.get("file", [None])[0] or None
+                try:
+                    if requested:
+                        file = resolve_safe_file(
+                            tdir, requested, outer_root=cfg.logs_dir, allowed_suffixes=(".log",)
+                        )
+                    else:
+                        live_files = list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=True)
+                        all_files = live_files or list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=False)
+                        file = all_files[-1] if all_files else None
+                except PathBoundaryError as exc:
+                    return self._send(403, {"error": str(exc)})
+                except InvalidFileTargetError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if file is None:
+                    return self._send(404, {"error": "log not found"})
+                page = read_log_page(file, before=before_val, limit=limit, raw_mode=raw_mode)
+                task_obj = orch.store.get_task(task_id)
+                is_terminal = bool(task_obj and task_obj.status in TERMINAL_STATES)
+                return self._send(200, {
+                    "task_id": task_id,
+                    "file": file.name,
+                    "lines": page["lines"],
+                    "next_before": page["next_before"],
+                    "has_more": page["has_more"],
+                    "eof_offset": page["eof_offset"],
+                    "is_terminal": is_terminal,
+                })
             m = re.fullmatch(r"/api/tasks/([^/]+)/logs/stream", path)
             if m:
-                if not _SAFE.fullmatch(m.group(1)):
+                task_id = m.group(1)
+                if not _SAFE.fullmatch(task_id):
                     return self._send(400, {"error": "invalid task id"})
-                tdir = cfg.logs_dir / m.group(1)
-                requested = qs.get("file", [None])[0]
-                if requested and (not _SAFE.fullmatch(requested) or Path(requested).name != requested): return self._send(400, {"error": "invalid log file"})
-                files = sorted(tdir.glob("*.live.log")) if tdir.is_dir() else []
-                file = tdir / requested if requested else (files[-1] if files else None)
-                if not file or not file.is_file(): return self._send(404, {"error": "log not found"})
+                tdir = cfg.logs_dir / task_id
+                requested = qs.get("file", [None])[0] or None
+                try:
+                    if requested:
+                        file = resolve_safe_file(
+                            tdir, requested, outer_root=cfg.logs_dir, allowed_suffixes=(".log",)
+                        )
+                    else:
+                        live_files = list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=True)
+                        all_files = live_files or list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=False)
+                        file = all_files[-1] if all_files else None
+                except PathBoundaryError as exc:
+                    return self._send(403, {"error": str(exc)})
+                except InvalidFileTargetError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if file is None:
+                    return self._send(404, {"error": "log not found"})
                 raw_mode = qs.get("raw", ["0"])[0] == "1"
                 once_mode = qs.get("once", ["0"])[0] == "1"
+                task_obj = orch.store.get_task(task_id)
+                is_terminal = bool(task_obj and task_obj.status in TERMINAL_STATES)
+                close_immediately = once_mode or is_terminal
+
+                resume_file: str | None = None
+                resume_offset: int | None = None
+                last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
+                if last_event_id and ":" in last_event_id:
+                    rf, ro = last_event_id.rsplit(":", 1)
+                    try:
+                        parsed_off = int(ro)
+                        if parsed_off >= 0:
+                            resume_file = rf
+                            resume_offset = parsed_off
+                    except ValueError:
+                        pass
+                elif qs.get("offset", [None])[0] is not None:
+                    try:
+                        parsed_off = int(qs.get("offset", [""])[0])
+                        if parsed_off >= 0:
+                            resume_file = file.name
+                            resume_offset = parsed_off
+                    except ValueError:
+                        return self._send(400, {"error": "invalid offset"})
+
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close" if once_mode else "keep-alive")
+                self.send_header("Connection", "close" if close_immediately else "keep-alive")
                 self.end_headers()
-                if once_mode:
+                if close_immediately:
                     self.close_connection = True
-                def useful(line):
-                    if raw_mode:
-                        return True
-                    low = line.lower()
-                    if "selected model is at capacity" in low or "error.message=" in low:
-                        return True
-                    if "codex_otel.log_only" in line or "codex_otel.trace_safe" in line:
-                        return "tool_call_received" in line
-                    return True
+
+                def _emit_line(fname: str, end_off: int, text: str) -> None:
+                    self.wfile.write(f"id: {fname}:{end_off}\ndata: {text}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                def _emit_event(event_name: str, payload: dict) -> None:
+                    body = json.dumps(payload, ensure_ascii=False)
+                    self.wfile.write(f"event: {event_name}\ndata: {body}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
                 try:
                     current = file
-                    fh = current.open(encoding="utf-8", errors="replace")
+                    file_size = current.stat().st_size
+                    can_resume = (
+                        resume_offset is not None
+                        and resume_file == current.name
+                        and 0 <= resume_offset <= file_size
+                    )
+                    if can_resume:
+                        _emit_event("meta", {
+                            "file": current.name,
+                            "eof_offset": file_size,
+                            "reset": False,
+                            "resumed": True,
+                        })
+                        start_offset = int(resume_offset)
+                    else:
+                        page = read_log_page(current, before=None, limit=200, raw_mode=raw_mode)
+                        _emit_event("meta", {
+                            "file": current.name,
+                            "next_before": page["next_before"],
+                            "has_more": page["has_more"],
+                            "eof_offset": page["eof_offset"],
+                            "reset": True,
+                            "resumed": False,
+                        })
+                        for text, end_off in zip(page["lines"], page["line_end_offsets"]):
+                            _emit_line(current.name, end_off, text)
+                        start_offset = int(page["eof_offset"])
+
+                    fh = current.open("rb")
                     try:
-                        lines = fh.readlines()
-                        for line in lines[-200:]:
-                            if useful(line):
-                                self.wfile.write(("data: " + line.rstrip("\n") + "\n\n").encode())
-                                self.wfile.flush()
-                        if once_mode:
+                        fh.seek(start_offset)
+                        # Drain any bytes written after start_offset (needed when resuming or file grew)
+                        while True:
+                            raw_line = fh.readline()
+                            if not raw_line:
+                                break
+                            if not raw_line.endswith(b"\n") and not close_immediately:
+                                fh.seek(fh.tell() - len(raw_line))
+                                break
+                            text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                            if is_useful_log_line(text, raw_mode=raw_mode):
+                                _emit_line(current.name, fh.tell(), text)
+
+                        if close_immediately:
+                            _emit_event("eof", {
+                                "file": current.name,
+                                "reason": "once" if once_mode else "terminal",
+                                "status": task_obj.status if task_obj else None,
+                            })
                             return
+
                         ticks = 0
                         while ticks < 3600:
                             ticks += 1
                             if not requested:
-                                latest = sorted(tdir.glob("*.live.log"))
+                                try:
+                                    latest = list_task_log_files(tdir, logs_root=cfg.logs_dir, live_only=True)
+                                except (PathBoundaryError, InvalidFileTargetError):
+                                    latest = []
                                 if latest and latest[-1] != current:
                                     current = latest[-1]
                                     fh.close()
-                                    fh = current.open(encoding="utf-8", errors="replace")
-                                    self.wfile.write(f"data: --- 切换至新日志: {current.name} ---\n\n".encode())
+                                    fh = current.open("rb")
+                                    self.wfile.write(f"data: --- 切换至新日志: {current.name} ---\n\n".encode("utf-8"))
                                     self.wfile.flush()
-                            line = fh.readline()
-                            if line:
-                                if useful(line):
-                                    self.wfile.write(("data: " + line.rstrip("\n") + "\n\n").encode())
-                                    self.wfile.flush()
+                            raw_line = fh.readline()
+                            if raw_line:
+                                if not raw_line.endswith(b"\n"):
+                                    t_chk = orch.store.get_task(task_id)
+                                    if not (t_chk and t_chk.status in TERMINAL_STATES):
+                                        fh.seek(fh.tell() - len(raw_line))
+                                        threading.Event().wait(0.2)
+                                        continue
+                                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                                if is_useful_log_line(text, raw_mode=raw_mode):
+                                    _emit_line(current.name, fh.tell(), text)
                                 continue
+                            t_now = orch.store.get_task(task_id)
+                            if t_now is not None and t_now.status in TERMINAL_STATES:
+                                while True:
+                                    rem = fh.readline()
+                                    if not rem:
+                                        break
+                                    text = rem.decode("utf-8", errors="replace").rstrip("\r\n")
+                                    if is_useful_log_line(text, raw_mode=raw_mode):
+                                        _emit_line(current.name, fh.tell(), text)
+                                _emit_event("eof", {
+                                    "file": current.name,
+                                    "reason": "terminal",
+                                    "status": t_now.status,
+                                })
+                                self.close_connection = True
+                                return
                             if ticks % 20 == 0:
                                 self.wfile.write(b": keepalive\n\n")
                                 self.wfile.flush()
@@ -1030,8 +1260,20 @@ def make_handler(orch, scheduler, issue_syncer=None):
                             pass
                     result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
-            if path == "/api/memory": return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
+            if path == "/api/memory":
+                try:
+                    return self._send(200, orch.memory.list_entries(orch.cfg.projects.keys(), orch.cfg.roles.keys()))
+                except PathBoundaryError as exc:
+                    return self._send(403, {"error": str(exc)})
+                except InvalidFileTargetError as exc:
+                    return self._send(400, {"error": str(exc)})
             if path == "/api/schedules": return self._send(200, orch.store.list_schedules())
+            if path == "/api/schedules/meta":
+                tz_info = detect_host_timezone()
+                return self._send(200, {
+                    **tz_info,
+                    "require_plan_approval": bool(orch.cfg.pipeline.require_plan_approval),
+                })
             if path == "/api/schedules/runs": return self._send(200, orch.store.list_schedule_runs(qs.get("schedule_id",[None])[0]))
             if path == "/api/roles":
                 return self._send(
@@ -1273,8 +1515,13 @@ def make_handler(orch, scheduler, issue_syncer=None):
             if not self._guard(): return
             path=urlparse(self.path).path; body=self._body()
             if path == "/api/memory":
-                try: orch.memory.write(body.get("scope"),body.get("key"),body.get("content", "")); return self._send(200,{"ok":True})
-                except Exception as e:return self._send(400,{"error":str(e)})
+                try:
+                    orch.memory.write(body.get("scope"), body.get("key"), body.get("content", ""))
+                    return self._send(200, {"ok": True})
+                except PathBoundaryError as exc:
+                    return self._send(403, {"error": str(exc)})
+                except (InvalidFileTargetError, ValueError) as exc:
+                    return self._send(400, {"error": str(exc)})
             m=re.fullmatch(r"/api/projects/([^/]+)",path)
             if m:
                 if not _SAFE.fullmatch(m.group(1)):

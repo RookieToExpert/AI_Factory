@@ -1112,9 +1112,11 @@ def test_release_isolation_survives_capacity_retries(tmp_path, monkeypatch, back
     attempts = []
 
     def run_attempt(*, artifact_dir, live_log, **kwargs):
+        import re as _re
         assert artifact_dir.is_dir()
         assert str(artifact_dir) in kwargs["prompt"]
-        attempts.append(live_log.name.split("-", 1)[1])
+        assert _re.match(r"^\d{8}-\d{6}-", live_log.name)
+        attempts.append(_re.sub(r"^\d{8}-\d{6}-", "", live_log.name))
         if len(attempts) < 5:
             raise ModelCapacityError("at capacity", session_id="sid", had_progress=False)
         return "{}", {}, "sid"
