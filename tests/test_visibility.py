@@ -1021,3 +1021,49 @@ def test_concise_mode_preserves_blockers_readonly_warnings_and_direct_user_repli
         assert overview["feishu_notify_mode"] == "concise"
     finally:
         server.stop()
+
+
+def test_release_done_acceptance_checks_concise_vs_verbose(tmp_path: Path):
+    checks = [
+        "启动临时端口 18999 并验证 /api/tasks 返回 200",
+        "运行 pytest -v 全部 500 项通过 (rc=0)",
+    ]
+    for mode in ("concise", "verbose"):
+        cfg = _cfg_with_tiering(tmp_path / mode, triage=False, plan_review=False, notify_mode=mode)
+        store = TaskStore(cfg.db_path)
+        notifier = FakeNotifier(cfg.feishu)
+        runner = _RecordingRunner([
+            _ok_plan(),
+            _ok_dev(),
+            _ok_audit(),
+            {**_ok_release(), "acceptance_checks": checks, "release_note": "页面已支持大白话置顶展示"},
+        ])
+        orch = Orchestrator(cfg, store, notifier, runner=runner, registry=ProcessRegistry())
+        wt = tmp_path / f"wt-{mode}"
+        wt.mkdir()
+        with (
+            patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / mode / "repos/rayctl"),
+            patch("devflow.pipeline.create_worktree", return_value=(wt, f"devflow/t-{mode}", "base1")),
+            patch("devflow.pipeline.commit_worktree_changes", return_value=("head1", "diff1", "hash1")),
+            patch("devflow.pipeline.run_project_tests", return_value=TestReport(True, "ok", "ok")),
+            patch("devflow.pipeline.push_and_upsert_pr", return_value=(55, "https://github.com/x/y/pull/55")),
+            patch("devflow.pipeline.rebase_worktree_onto_default", return_value=(False, "head1", "base1")),
+            patch("devflow.pipeline.verify_release_checkout"),
+            patch("devflow.pipeline.verify_and_clean_worktree", return_value=""),
+            patch("devflow.pipeline.merge_pr_locked", return_value="merged55"),
+            patch("devflow.pipeline.run_post_merge_deploy", return_value="deployed"),
+            patch("devflow.pipeline.remove_worktree"),
+        ):
+            orch.handle_incoming(_msg(f"rel-{mode}-1", "rayctl improve page"))
+            orch.handle_incoming(_msg(f"rel-{mode}-2", "go", root_id=f"rel-{mode}-1", mentioned=False))
+
+        done_posts = [p["text"] for p in notifier.posts if p["dedup_key"] == "release-done-merged55"]
+        assert len(done_posts) == 1
+        done_text = done_posts[0]
+        if mode == "concise":
+            assert "实测验收：已通过 2 项独立实测验收" in done_text
+            assert "pytest -v" not in done_text
+            assert "18999" not in done_text
+        else:
+            assert "实测验收：启动临时端口 18999" in done_text
+            assert "pytest -v" in done_text
