@@ -584,9 +584,11 @@ def test_web_token_apis_batch_board_and_days_filtering(tmp_path: Path, monkeypat
         assert tiers["S"]["avg_tokens"] == 33000
         assert tiers["S"]["avg_non_cached_tokens"] == 11000
 
-        # Legacy _model_metrics keys remain untouched for export_static compatibility
+        # Legacy _model_metrics keys remain compatible for export_static (with rate_limit_hits)
         legacy = _model_metrics(orch, cfg)
-        assert set(legacy["gpt-6.2-astra"].keys()) == {"starts", "completions", "capacity_hits", "resumes", "failovers"}
+        assert set(legacy["gpt-6.2-astra"].keys()) == {
+            "starts", "completions", "capacity_hits", "rate_limit_hits", "resumes", "failovers"
+        }
     finally:
         handle.stop()
 
