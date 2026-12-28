@@ -619,7 +619,6 @@ class Orchestrator:
             ),
             dedup_key=f"dev-queued-{trigger_id or task.id}-{task.updated_at}",
             fallback_url=task_web_url(self.cfg, task.id, "plan"),
-            verbose_only=True,
         )
         self.notify_issue_lifecycle(
             task,
@@ -940,7 +939,6 @@ class Orchestrator:
                 + "，总指挥正在读取项目架构并生成方案（Plan）..."
             ),
             dedup_key=f"ack-{task.id}",
-            verbose_only=True,
         )
         self.run_plan_stage(task.id, manual_tier=manual_tier)
 
@@ -1171,6 +1169,12 @@ class Orchestrator:
                 dedup_key=f"reldesign-empty-{msg.message_id}",
             )
             return
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=msg.message_id,
+            text=f"📋 已收到项目 `{project_id}` 的发布方案起草请求，正在分析仓库配置并生成草案...",
+            dedup_key=f"reldesign-ack-{msg.message_id}",
+        )
         try:
             result = self.draft_project_release(project_id, design_text)
         except Exception as exc:
@@ -1338,6 +1342,12 @@ class Orchestrator:
         # Follow-up clarification / refinement inside draft thread
         if normalized in _TRIVIAL_ACK_WORDS:
             return
+        self._post_notification(
+            role="supervisor",
+            parent_message_id=session.root_message_id,
+            text=f"📋 已收到补充说明，正在重新起草项目 `{session.project_id}` 的发布方案草案...",
+            dedup_key=f"reldesign-redraft-ack-{msg.message_id}",
+        )
         history = [*session.request_history, raw_reply]
         combined_text = "\n\n".join(
             f"[第 {idx} 轮需求] {item}" for idx, item in enumerate(history, 1)
@@ -1459,7 +1469,6 @@ class Orchestrator:
             if claimed is None:
                 return
             reopened_task, prev_worktree_path = claimed
-            self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
             self.registry.clear_cancel(reopened_task.id)
             self._post_notification(
                 role="supervisor",
@@ -1471,8 +1480,8 @@ class Orchestrator:
                 ),
                 dedup_key=f"reopen-{msg.message_id}",
                 fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
-                verbose_only=True,
             )
+            self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
             self.run_plan_stage(reopened_task.id)
             return
 
@@ -1557,7 +1566,6 @@ class Orchestrator:
                     parent_message_id=task.root_message_id,
                     text=f"`{task.id}` 已收到你的修改意见，总指挥正在修订 Plan...",
                     dedup_key=f"revise-{msg.message_id}",
-                    verbose_only=True,
                 )
                 self.run_plan_stage(task.id)
             return
@@ -1651,7 +1659,6 @@ class Orchestrator:
             parent_message_id=task.root_message_id,
             text=f"`{task.id}` 方案已确认，开始自动执行：开发 → 审核 → 合并发布。",
             dedup_key=f"go-{trigger_id or task.id}",
-            verbose_only=True,
         )
         return self.run_delivery_stages(task.id)
 
@@ -1729,7 +1736,6 @@ class Orchestrator:
                 parent_message_id=claimed.root_message_id,
                 text=resume_text,
                 dedup_key=f"resume-{trigger_id or claimed.updated_at}",
-                verbose_only=True,
             )
             if stage == "PLANNING":
                 return self.run_plan_stage(task.id)
@@ -1979,7 +1985,6 @@ class Orchestrator:
             trig = trigger_id or f"web-reopen-{uuid.uuid4().hex[:12]}"
 
             def _run_reopen_bg() -> None:
-                self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
                 self._post_notification(
                     role="supervisor",
                     parent_message_id=reopened_task.root_message_id,
@@ -1990,8 +1995,8 @@ class Orchestrator:
                     ),
                     dedup_key=f"reopen-{trig}",
                     fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
-                    verbose_only=True,
                 )
+                self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
                 self.run_plan_stage(reopened_task.id)
 
             return ControlActionResult(
@@ -3038,6 +3043,17 @@ class Orchestrator:
                     self.store.cancel_claimed_plan_if_planning(task_id)
                     latest = self.store.get_task(task_id)
                     return latest or task
+                self._post_notification(
+                    role="supervisor",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"📋 `{task.id}` 开始方案规划"
+                        + (f"（项目：`{task.project_id}`）" if task.project_id else "")
+                        + "，总指挥正在读取项目架构并生成方案（Plan）..."
+                    ),
+                    dedup_key=f"plan-start-{task.id}",
+                    fallback_url=task_web_url(self.cfg, task.id, "plan"),
+                )
             else:
                 task = self.store.get_task(task_id)
                 assert task is not None
@@ -3577,6 +3593,9 @@ class Orchestrator:
         prev_commit_sha: str | None = task.head_sha
         last_incremental_diff = ""
         extra_audit_review_notes = ""
+        announced_stages: set[str] = set()
+        audit_entry_seq = 0
+        release_entry_seq = 0
 
         # -------- Stages 2 -> 3 -> 4 bounded loop (Dev -> Audit -> Merge Queue with auto conflict bounce-back) --------
         while stage in ("DEVELOPING", "AUDITING", "RELEASING"):
@@ -3626,12 +3645,14 @@ class Orchestrator:
                         f"`{dev_role.model}` / `{dev_role.effort}`, 分支 `{branch}`)..."
                     )
                 )
+                first_dev_entry = "DEVELOPING" not in announced_stages
+                announced_stages.add("DEVELOPING")
                 self._post_notification(
                     role="dev",
                     parent_message_id=task.root_message_id,
                     text=start_text,
                     dedup_key=f"dev-start-{round_num}-{dev_start_attempt}-{task.updated_at}",
-                    verbose_only=True,
+                    verbose_only=not first_dev_entry,
                 )
                 original_dev_session = (
                     task.dev_session_id,
@@ -3953,6 +3974,20 @@ class Orchestrator:
                     else "full"
                 )
                 audit_ro_warnings: list[str] = []
+                audit_entry_seq += 1
+                first_audit_entry = "AUDITING" not in announced_stages
+                announced_stages.add("AUDITING")
+                audit_pr_suffix = f", PR #{task.pr_number}" if task.pr_number else ""
+                self._post_notification(
+                    role="audit",
+                    parent_message_id=task.root_message_id,
+                    text=(
+                        f"🔍 `{task_id}` 开始代码审计（第 {round_num} 轮 · `{project.id}` · "
+                        f"`{audit_role.model}` / `{audit_role.effort}`{audit_pr_suffix}）..."
+                    ),
+                    dedup_key=f"audit-start-{round_num}-{audit_entry_seq}-{(task.head_sha or '')[:8]}-{task.updated_at}",
+                    verbose_only=not first_audit_entry,
+                )
 
                 # If resuming directly into AUDITING after restart, reconstruct diff & test report
                 if not last_diff_text and task.head_sha and base_sha:
@@ -4123,6 +4158,21 @@ class Orchestrator:
                 try:
                     task = self.store.update_task(task_id, status="RELEASING", paused_stage=None)
                     assert task.head_sha and task.pr_number and task.pr_url
+                    rel_role, _, _ = self._resolve_role_for_tier(task, "release", project)
+                    release_entry_seq += 1
+                    first_release_entry = "RELEASING" not in announced_stages
+                    announced_stages.add("RELEASING")
+                    rel_pr_suffix = f" · PR #{task.pr_number}" if task.pr_number else ""
+                    self._post_notification(
+                        role="release",
+                        parent_message_id=task.root_message_id,
+                        text=(
+                            f"🧪 `{task_id}` 开始发布验收与合并（`{project.id}` · "
+                            f"`{rel_role.model}` / `{rel_role.effort}`{rel_pr_suffix}）..."
+                        ),
+                        dedup_key=f"release-stage-start-{release_entry_seq}-{(task.head_sha or '')[:8]}-{task.updated_at}",
+                        verbose_only=not first_release_entry,
+                    )
 
                     try:
                         verify_release_checkout(self.cfg, wt_path, task.head_sha, task_id, project.id)
@@ -4332,7 +4382,6 @@ class Orchestrator:
                                 verbose_only=True,
                             )
 
-                    rel_role, _, _ = self._resolve_role_for_tier(task, "release", project)
                     if rel_role.mode == "read_only":
                         self.store.log_event(
                             task_id,
@@ -4748,7 +4797,6 @@ class Orchestrator:
             parent_message_id=claimed.root_message_id,
             text=f"🚀 `{task_id}` 开始执行发布（方案：`{recipe_name}` · Commit `{merged_sha[:8]}`）...",
             dedup_key=f"release-start-{trigger_id or claimed.updated_at}",
-            verbose_only=True,
         )
         try:
             return self._execute_post_merge_release(
