@@ -2368,7 +2368,7 @@ def test_drawer_quick_actions_tier_resume_stage_reopen_policy_schedules_and_sync
         assert code == 200 and res["tier"] == "L"
 
         code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "set_tier", "tier": "L"})
-        assert code == 400  # terminal state cannot change tier
+        assert code == 409  # terminal state cannot change tier
 
         # 4. NEEDS_USER allowed_resume_stages & strict 400 rejection of illegal explicit resume_stage
         code, nu_detail, _ = _http_json(f"{base}/api/tasks/{t_nu.id}")
@@ -2391,13 +2391,17 @@ def test_drawer_quick_actions_tier_resume_stage_reopen_policy_schedules_and_sync
 
         # 5. Terminal reopen validation
         code, _, _ = _http_json(f"{base}/api/tasks/{t_rel_fail.id}/action", method="POST", body={"action": "reopen", "text": "重新做"})
-        assert code == 400  # RELEASE_FAILED excluded from reopen
+        assert code == 409  # RELEASE_FAILED excluded from reopen
 
         code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "reopen", "text": "好的"})
         assert code == 400  # trivial ack word rejected
 
         code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "reopen", "text": "   "})
         assert code == 400  # empty rejected
+
+        for ctrl_word in ("go", "retry", "cancel", "release", "跳过发布", "status"):
+            code, _, _ = _http_json(f"{base}/api/tasks/{t_done.id}/action", method="POST", body={"action": "reopen", "text": ctrl_word})
+            assert code == 400, f"expected 400 for reopen control word {ctrl_word}"
 
         # 6. Global POST /api/issues/sync isolates broken_proj error while rayctl succeeds
         code, sync_res, _ = _http_json(f"{base}/api/issues/sync", method="POST", body={"resync_terminated": False})
@@ -2408,4 +2412,99 @@ def test_drawer_quick_actions_tier_resume_stage_reopen_policy_schedules_and_sync
         assert "simulated gh error" in by_pid["broken_proj"]["error"]
     finally:
         syncer.stop()
+        handle.stop()
+
+
+def test_web_action_reopen_set_tier_reply_guards_and_concurrent_reopen_cas(tmp_path: Path):
+    import concurrent.futures
+    import threading
+
+    _, cfg = _write_temp_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    # Prevent background run_plan_stage from touching git mirrors during HTTP test
+    plan_started = threading.Event()
+    orch.run_plan_stage = lambda task_id: plan_started.set()  # type: ignore[method-assign]
+
+    def _mk(status: str, **extra):
+        t = store.create_task(
+            chat_id="oc_test",
+            root_message_id=f"om_guard_{status}_{len(store.list_tasks())}",
+            thread_id=f"om_guard_{status}_{len(store.list_tasks())}",
+            project_id="rayctl",
+            request_text=f"req {status}",
+            preset=None,
+        )
+        store.update_task(t.id, status=status, **extra)
+        return store.get_task(t.id)
+
+    t_done = _mk("DONE", plan_session_id="sess-plan-old-1", dev_session_id="sess-dev-old-1", finished_at="2026-12-25T00:00:00Z")
+    t_failed = _mk("FAILED", plan_session_id="sess-plan-old-2")
+    t_cancelled = _mk("CANCELLED", plan_session_id="sess-plan-old-3")
+    t_rel_fail = _mk("RELEASE_FAILED", merged_sha="abc12345")
+    t_planning = _mk("PLANNING")
+    t_developing = _mk("DEVELOPING")
+    t_queued = _mk("QUEUED")
+    t_await_rel = _mk("AWAITING_RELEASE", merged_sha="def67890")
+    t_await_go = _mk("AWAITING_GO", tier="M")
+    t_needs_user = _mk("NEEDS_USER", paused_stage="DEVELOPING", tier="M")
+
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+
+        # 1. set_tier: disallowed states -> 409; invalid tier name -> 400
+        for st_task in (t_done, t_failed, t_rel_fail, t_planning, t_developing, t_queued, t_await_rel):
+            code, _, _ = _http_json(f"{base}/api/tasks/{st_task.id}/action", method="POST", body={"action": "set_tier", "tier": "L"})
+            assert code == 409, f"set_tier on {st_task.status} expected 409, got {code}"
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_await_go.id}/action", method="POST", body={"action": "set_tier", "tier": "XL"})
+        assert code == 400
+
+        # 2. reply: disallowed states -> 409 and never reopen terminal tasks; empty reply on allowed state -> 400
+        for st_task in (t_done, t_failed, t_cancelled, t_rel_fail, t_planning, t_developing, t_queued, t_await_rel):
+            code, _, _ = _http_json(
+                f"{base}/api/tasks/{st_task.id}/action",
+                method="POST",
+                body={"action": "reply", "text": "请补充一个新功能"},
+            )
+            assert code == 409, f"reply on {st_task.status} expected 409, got {code}"
+        assert store.get_task(t_done.id).status == "DONE"
+        assert store.get_task(t_failed.id).status == "FAILED"
+        assert store.get_task(t_cancelled.id).status == "CANCELLED"
+
+        code, _, _ = _http_json(f"{base}/api/tasks/{t_await_go.id}/action", method="POST", body={"action": "reply", "text": "   "})
+        assert code == 400
+
+        # 3. reopen on non-reopenable states -> 409
+        for st_task in (t_rel_fail, t_planning, t_developing, t_queued, t_await_rel, t_await_go, t_needs_user):
+            code, _, _ = _http_json(
+                f"{base}/api/tasks/{st_task.id}/action",
+                method="POST",
+                body={"action": "reopen", "text": "请修改日志输出格式"},
+            )
+            assert code == 409, f"reopen on {st_task.status} expected 409, got {code}"
+
+        # 4. Concurrent reopen on DONE: exactly one 202 and others 409, and plan_session_id is cleared to None
+        barrier = threading.Barrier(4)
+
+        def _fire_reopen(idx: int) -> int:
+            barrier.wait()
+            c, _, _ = _http_json(
+                f"{base}/api/tasks/{t_done.id}/action",
+                method="POST",
+                body={"action": "reopen", "text": f"并发重开补充需求 #{idx}"},
+            )
+            return c
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            codes = list(ex.map(_fire_reopen, range(4)))
+        assert sorted(codes) == [202, 409, 409, 409]
+        plan_started.wait(timeout=3.0)
+        reopened = store.get_task(t_done.id)
+        assert reopened is not None
+        assert reopened.status == "PLANNING"
+        assert reopened.plan_session_id is None
+        assert reopened.dev_session_id is None
+        assert reopened.finished_at is None
+    finally:
         handle.stop()

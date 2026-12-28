@@ -283,19 +283,97 @@ def test_terminal_task_still_reopens_on_normal_feedback_text(tmp_path: Path):
         t.id,
         status="DONE",
         plan_json=json.dumps(_ok_plan()),
+        plan_session_id="old-plan-session-123",
+        dev_session_id="old-dev-session-456",
         pr_number=10,
         pr_url="https://github.com/example/rayctl/pull/10",
     )
 
+    seen_plan_session_at_plan_start: list[str | None] = []
+    orig_run_plan = orch.run_plan_stage
+
+    def _spy_run_plan(task_id: str) -> None:
+        cur_t = store.get_task(task_id)
+        seen_plan_session_at_plan_start.append(cur_t.plan_session_id if cur_t else "MISSING")
+        orig_run_plan(task_id)
+
+    orch.run_plan_stage = _spy_run_plan  # type: ignore[method-assign]
     with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
         orch.handle_incoming(
             _msg("m-followup", "请再把错误提示改成更友好的中文", root_id="r-reopen-normal")
         )
 
+    assert seen_plan_session_at_plan_start == [None]
     after = store.get_task(t.id)
     assert after is not None
     assert after.status == "AWAITING_GO"
+    assert after.plan_session_id != "old-plan-session-123"
+    assert after.dev_session_id is None
     assert after.project_id == "rayctl"
     assert after.project_locked == 1
     events = store.list_events(t.id)
     assert any(ev["kind"] == "reopened" for ev in events)
+
+
+def test_reply_with_allow_terminal_reopen_false_never_reopens_terminal_task(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    orch = Orchestrator(cfg, store, notifier, runner=ScriptedRunner([]))
+
+    t = store.create_task(
+        chat_id="oc_test",
+        root_message_id="r-no-reopen",
+        thread_id="r-no-reopen",
+        project_id="rayctl",
+        request_text="rayctl feature",
+        preset=None,
+    )
+    store.update_task(t.id, status="DONE", plan_session_id="sess-keep")
+
+    orch.handle_incoming(
+        IncomingMessage(
+            message_id="m-web-reply-race",
+            chat_id="oc_test",
+            root_id=t.root_message_id,
+            parent_id=t.root_message_id,
+            thread_id=t.thread_id,
+            sender_open_id="ou_owner",
+            text="请补充这个字段的校验逻辑",
+            mentioned_bot=False,
+            allow_terminal_reopen=False,
+        )
+    )
+
+    after = store.get_task(t.id)
+    assert after is not None
+    assert after.status == "DONE"
+    assert after.plan_session_id == "sess-keep"
+    assert not any(ev["kind"] == "reopened" for ev in store.list_events(t.id))
+
+
+def test_recover_interrupted_on_boot_preserves_reopened_issue_task_as_needs_user(tmp_path: Path):
+    cfg = _make_cfg(tmp_path)
+    store = TaskStore(cfg.db_path)
+    t = store.create_task(
+        chat_id="oc_test",
+        root_message_id="r-issue-reopen-boot",
+        thread_id="r-issue-reopen-boot",
+        project_id="rayctl",
+        request_text="issue task",
+        preset=None,
+    )
+    store.update_task(t.id, status="DONE", issue_number=43, plan_session_id="old-plan-sess")
+    claimed = store.claim_task_reopen(t.id, "请再补一条单测")
+    assert claimed is not None
+    reopened, _ = claimed
+    assert reopened.status == "PLANNING"
+    assert reopened.plan_session_id is None
+
+    # Simulate crash right after claim_task_reopen (before plan_started is logged)
+    recovered = store.recover_interrupted_on_boot()
+    assert any(item.id == t.id for item in recovered)
+    after = store.get_task(t.id)
+    assert after is not None
+    assert after.status == "NEEDS_USER"
+    assert after.paused_stage == "PLANNING"

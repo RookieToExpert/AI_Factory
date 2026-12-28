@@ -1437,5 +1437,22 @@ for (const [st, expectedCmds] of [
     assert.ok(detail.includes('data-copy-text="' + cmd + '"'), `missing ${cmd} for ${st}`);
   }
 }
+
+// Model health table includes 限流 (429) column between 满载 and 续跑, and defaults missing rate_limit_hits to 0
+const healthHtml = ro.renderModelHealth({
+  "model-new": { starts: 10, completions: 9, capacity_hits: 2, rate_limit_hits: 7, resumes: 1, failovers: 0 },
+  "model-legacy": { starts: 5, completions: 5, capacity_hits: 0, resumes: 0, failovers: 1 },
+});
+assert.ok(healthHtml.includes("<th>满载</th><th>限流 (429)</th><th>续跑</th>"));
+assert.ok(
+  healthHtml.includes(
+    '<tr><td class="mono">model-new</td><td class="mono">10</td><td class="mono">9</td><td class="mono">2</td><td class="mono">7</td><td class="mono">1</td><td class="mono">0</td></tr>'
+  )
+);
+assert.ok(
+  healthHtml.includes(
+    '<tr><td class="mono">model-legacy</td><td class="mono">5</td><td class="mono">5</td><td class="mono">0</td><td class="mono">0</td><td class="mono">0</td><td class="mono">1</td></tr>'
+  )
+);
 """
     subprocess.run(["node", "-e", node_test, str(READONLY_STATIC / "readonly.js")], check=True)
