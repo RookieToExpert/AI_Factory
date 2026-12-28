@@ -667,6 +667,28 @@
     const releaseSectionHtml = renderReleaseInfo(task, false);
     const quickCopyHtml = renderQuickCopySection(task);
     const reviewHtml = task.plan && task.plan._review ? renderPlanReview(task.plan._review) : "";
+    const userBrief = task.plan && typeof task.plan.user_brief === "string" ? task.plan.user_brief.trim() : "";
+    const planAndReviewHtml = userBrief
+      ? (
+        '<section class="ro-section">' +
+          '<h3 class="ro-section-title">方案说明</h3>' +
+          '<div class="ro-user-brief">' + renderMarkdown(userBrief) + "</div>" +
+          ((task.plan_md || reviewHtml)
+            ? '<details class="ro-details">' +
+                "<summary>" + (reviewHtml ? "查看底层技术方案与交叉复核" : "查看底层技术方案") + "</summary>" +
+                (task.plan_md ? '<div class="ro-tech-plan">' + renderMarkdown(task.plan_md) + "</div>" : "") +
+                reviewHtml +
+              "</details>"
+            : "") +
+        "</section>"
+      )
+      : (
+        '<section class="ro-section">' +
+          '<h3 class="ro-section-title">执行方案</h3>' +
+          planBodyHtml +
+        "</section>" +
+        reviewHtml
+      );
     const events = Array.isArray(task.events) ? task.events : [];
     const eventsHtml = events.length
       ? '<ul class="ro-timeline">' + events.map(function (ev) {
@@ -735,11 +757,7 @@
         '<h3 class="ro-section-title">原始需求</h3>' +
         '<pre class="ro-req-pre">' + esc(task.request_text || "") + "</pre>" +
       "</section>" +
-      '<section class="ro-section">' +
-        '<h3 class="ro-section-title">执行方案</h3>' +
-        planBodyHtml +
-      "</section>" +
-      reviewHtml +
+      planAndReviewHtml +
       '<section class="ro-section">' +
         '<h3 class="ro-section-title">事件时间线 (' + esc(events.length) + ")</h3>" +
         eventsHtml +

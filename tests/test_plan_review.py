@@ -212,7 +212,9 @@ def test_plan_review_revise_runs_supervisor_once_and_stores_revised_plan(tmp_pat
     assert "交叉复核" in plan_md
     assert "未列出对应单测文件" in plan_md
     assert "[采纳] #1 已补充 cmd/node_test.go 单测步骤" in plan_md
-    assert any("已补充 cmd/node_test.go" in post["text"] for post in notifier.posts)
+    assert any("已按独立复核意见完成修订（采纳 1 条 / 未采纳 0 条）" in post["text"] for post in notifier.posts)
+    assert not any("cmd/node_test.go" in post["text"] for post in notifier.posts)
+    assert "user_brief" in revise_call["prompt"]
 
 
 def test_plan_review_revise_non_agy_rebuilds_prompt_without_resume(tmp_path: Path):

@@ -1454,5 +1454,97 @@ assert.ok(
     '<tr><td class="mono">model-legacy</td><td class="mono">5</td><td class="mono">5</td><td class="mono">0</td><td class="mono">0</td><td class="mono">0</td><td class="mono">1</td></tr>'
   )
 );
+
+// user_brief shown first with XSS escaping and technical plan + review collapsed inside <details class="ro-details">
+const briefDetail = ro.renderTaskDetail({
+  id: "DF-RO-BRIEF",
+  project_id: "p1",
+  status: "AWAITING_GO",
+  title: "通俗方案测试",
+  request_text: "帮我加一个开关",
+  plan_md: "## 技术方案\n修改 `devflow/web.py`",
+  plan: {
+    title: "通俗方案测试",
+    summary: "技术摘要",
+    user_brief: "页面上会多出一个开关按钮。<img src=x onerror=alert(1)>",
+    _review: {
+      status: "approve",
+      model: "claude-opus-5-5-high",
+      summary: "复核无问题",
+      issues: [],
+    },
+  },
+  created_at: "2026-12-25T03:00:00Z",
+  updated_at: "2026-12-25T03:00:00Z",
+  events: [],
+}, { p1: "Proj 1" });
+assert.ok(briefDetail.includes("方案说明"));
+assert.ok(briefDetail.includes("页面上会多出一个开关按钮。"));
+assert.ok(!briefDetail.includes("<img src=x onerror=alert(1)>"));
+assert.ok(briefDetail.includes("&lt;img src=x onerror=alert(1)&gt;"));
+const roDetailsIdx = briefDetail.indexOf('<details class="ro-details">');
+assert.ok(roDetailsIdx > 0);
+assert.ok(!briefDetail.includes('<details class="ro-details" open'));
+assert.ok(briefDetail.indexOf("页面上会多出一个开关按钮。") < roDetailsIdx);
+assert.ok(briefDetail.indexOf("devflow/web.py") > roDetailsIdx);
+assert.ok(briefDetail.indexOf("复核无问题") > roDetailsIdx);
+
+// Legacy readonly task without user_brief falls back to standard 执行方案 section
+const legacyDetail = ro.renderTaskDetail({
+  id: "DF-RO-LEGACY",
+  project_id: "p1",
+  status: "AWAITING_GO",
+  title: "旧任务",
+  request_text: "旧需求",
+  plan_md: "## 旧技术方案内容",
+  plan: { title: "旧任务", summary: "旧摘要" },
+  created_at: "2026-12-25T03:00:00Z",
+  updated_at: "2026-12-25T03:00:00Z",
+  events: [],
+}, { p1: "Proj 1" });
+assert.ok(legacyDetail.includes("执行方案"));
+assert.ok(legacyDetail.includes("旧技术方案内容"));
+assert.ok(!legacyDetail.includes('class="ro-user-brief"'));
 """
     subprocess.run(["node", "-e", node_test, str(READONLY_STATIC / "readonly.js")], check=True)
+
+
+def test_export_plan_user_brief_sanitized_and_truncated(tmp_path: Path):
+    from devflow.export_static import build_snapshot
+
+    _, cfg = _make_config(tmp_path)
+    store = TaskStore(cfg.db_path)
+    task = store.create_task(
+        chat_id="c1",
+        root_message_id="m1",
+        thread_id="t1",
+        project_id="demo-app",
+        request_text="add button",
+        preset=None,
+    )
+    long_brief = (
+        "我们会给界面加上一个按钮，位置在 /Users/alice/secret/app.py，凭据 sk-proj1234567890abcdef9876。"
+        + "通俗说明内容。" * 400
+    )
+    store.update_task(
+        task.id,
+        status="AWAITING_GO",
+        plan_json=json.dumps(
+            {
+                "title": "Button Plan",
+                "summary": "Tech summary",
+                "user_brief": long_brief,
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    snap = build_snapshot(cfg, home_dir="/Users/alice")
+    assert len(snap["tasks"]) == 1
+    exported = snap["tasks"][0]
+    ub = exported["plan"]["user_brief"]
+    assert "sk-proj1234567890abcdef9876" not in ub
+    assert "[REDACTED]" in ub
+    assert "/Users/alice" not in ub
+    assert len(ub) <= 2000
+    assert ub.endswith("…")

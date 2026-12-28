@@ -1508,3 +1508,176 @@ def test_resume_stage_web_explicit_vs_feishu_role_fallback_and_no_circular_impor
         assert proc.returncode == 0, proc.stderr
 
 
+def test_user_brief_schema_prompts_isolation_and_notifications(tmp_path: Path):
+    from devflow.prompts import (
+        PLAN_SCHEMA,
+        build_audit_prompt,
+        build_dev_prompt,
+        build_plan_prompt,
+        build_plan_revision_prompt,
+        extract_engineering_plan,
+    )
+
+    # 1. PLAN_SCHEMA requires user_brief string
+    assert PLAN_SCHEMA["properties"]["user_brief"] == {"type": "string"}
+    assert "user_brief" in PLAN_SCHEMA["required"]
+
+    cfg = _make_cfg(tmp_path)
+    proj = cfg.projects["rayctl"]
+
+    # 2. Prompt constraints for user_brief
+    plan_prompt = build_plan_prompt(cfg, "rayctl 增加健康检查开关", "rayctl", [])
+    assert "user_brief" in plan_prompt
+    assert "大白话" in plan_prompt
+    assert "文件路径" in plan_prompt
+
+    revise_prompt = build_plan_revision_prompt(
+        review_data={"status": "revise", "summary": "缺单测", "issues": [{"severity": "major", "point": "补单测", "evidence": "cmd/node.go", "suggestion": "加测试"}]},
+    )
+    assert "user_brief" in revise_prompt
+    assert "大白话" in revise_prompt
+    assert "文件路径" in revise_prompt
+
+    # 3. Downstream dev/audit isolation strips user_brief & _review while keeping technical fields
+    rich_plan = {
+        **_ok_plan(),
+        "user_brief": "给系统加上一键体检开关，开启后页面直接显示健康状态，不用再手动排查。",
+        "_review": {
+            "status": "revise",
+            "model": "claude-opus-5-5-high",
+            "effort": "high",
+            "duration_sec": 1.2,
+            "summary": "补充了单测文件",
+            "revised": True,
+            "issues": [
+                {"severity": "major", "point": "缺少 cmd/node_test.go", "evidence": "cmd/node.go", "suggestion": "补充测试"},
+            ],
+            "responses": ["[采纳] #1 已补充 cmd/node_test.go", "[不采纳] #2 无需改动"],
+        },
+    }
+    eng = extract_engineering_plan(rich_plan)
+    assert "user_brief" not in eng
+    assert "_review" not in eng
+    for key in ("architecture_notes", "files_to_change", "implementation_steps", "acceptance_criteria", "risks"):
+        assert eng[key] == rich_plan[key]
+
+    dev_prompt = build_dev_prompt(proj, rich_plan, [])
+    assert "一键体检开关" not in dev_prompt
+    assert '"user_brief"' not in dev_prompt
+    assert '"_review"' not in dev_prompt
+    assert "cmd/node.go" in dev_prompt
+    assert "go test passes" in dev_prompt
+
+    conflict_prompt = build_dev_prompt(proj, rich_plan, [], merge_conflict_note="CONFLICT in cmd/node.go")
+    assert "一键体检开关" not in conflict_prompt
+    assert '"user_brief"' not in conflict_prompt
+    assert '"_review"' not in conflict_prompt
+    assert "cmd/node.go" in conflict_prompt
+
+    audit_prompt = build_audit_prompt(proj, rich_plan, {"status": "ok"}, "diff --git a/x b/x", "PASS", 1)
+    assert "一键体检开关" not in audit_prompt
+    assert '"user_brief"' not in audit_prompt
+    assert '"_review"' not in audit_prompt
+    assert "cmd/node.go" in audit_prompt
+    assert "go test passes" in audit_prompt
+
+    # 4. Feishu brief card & plan.md archive & legacy fallback
+    store = TaskStore(cfg.db_path)
+    notifier = FakeNotifier(cfg.feishu)
+    orch = Orchestrator(cfg, store, notifier, runner=ScriptedRunner([]))
+    task = store.create_task(
+        chat_id="c1", root_message_id="m_ub", thread_id="t_ub",
+        project_id="rayctl", request_text="增加健康检查开关", preset=None,
+    )
+
+    brief = orch._format_plan_card_brief(task, rich_plan, 3.2, "gemini-4-carbon-high", "high")
+    assert "方案说明" in brief
+    assert "给系统加上一键体检开关" in brief
+    assert "预计改动" not in brief
+    assert "已按独立复核意见完成修订（采纳 1 条 / 未采纳 1 条）" in brief
+    assert "cmd/node_test.go" not in brief
+    assert len(brief) < 2000
+
+    # Approve single-line review brief
+    approved_plan = {
+        **rich_plan,
+        "_review": {
+            "status": "approve",
+            "model": "claude-opus-5-5-high",
+            "issues": [{"severity": "minor", "point": "cmd/node.go 可加注释"}],
+        },
+    }
+    brief_approved = orch._format_plan_card_brief(task, approved_plan, 2.0, "gemini-4-carbon-high", "high")
+    assert "已通过独立复核" in brief_approved
+    assert "cmd/node.go" not in brief_approved
+
+    # Truncation guard on huge user_brief
+    huge_brief_plan = {**rich_plan, "user_brief": "通俗说明内容。" * 500}
+    brief_trunc = orch._format_plan_card_brief(task, huge_brief_plan, 2.0, "gemini-4-carbon-high", "high")
+    assert len(brief_trunc) < 2000
+    assert "…" in brief_trunc
+
+    # Legacy fallback when user_brief missing
+    legacy_plan = _ok_plan()
+    brief_legacy = orch._format_plan_card_brief(task, legacy_plan, 2.0, "gemini-4-carbon-high", "high")
+    assert "Add flag" in brief_legacy
+    assert "预计改动 1 个文件" in brief_legacy
+
+    # Full plan.md puts plain-language brief on top and preserves technical details + review below
+    full_md = orch._format_plan_card(task, rich_plan, 3.2, "gemini-4-carbon-high", "high")
+    assert "方案说明（通俗版）" in full_md
+    assert full_md.index("方案说明（通俗版）") < full_md.index("架构说明")
+    assert "cmd/node.go" in full_md
+    assert "cmd/node_test.go" in full_md
+
+    # 5. Resume session prompt enforces user_brief & GitHub Issue awaiting_go uses user_brief
+    captured_prompts: list[str] = []
+    issue_comments: list[str] = []
+
+    class _CaptureRunner:
+        def run_structured(self, *, prompt, **kwargs):
+            captured_prompts.append(prompt)
+            return RunResult(
+                data={**_ok_plan(), "user_brief": "新增健康检查开关，打开后能直接看到状态。"},
+                raw_output="{}",
+                duration_sec=0.5,
+                cli="agy",
+                model="gemini-4-carbon-high",
+                effort="high",
+                session_id="sess-resume-1",
+            )
+
+    from devflow.config import GitHubIssuesConfig, RoleConfig
+    from dataclasses import replace
+
+    roles = dict(cfg.roles)
+    roles["supervisor"] = RoleConfig("supervisor", "agy", "gemini-4-carbon-high", "high", 60)
+    proj_gh = replace(
+        proj,
+        github_issues=GitHubIssuesConfig(enabled=True, comment_on_issue=True, require_approval=True),
+    )
+    cfg2 = replace(cfg, roles=roles, projects={**cfg.projects, "rayctl": proj_gh})
+    store2 = TaskStore(cfg2.db_path)
+    orch2 = Orchestrator(
+        cfg2,
+        store2,
+        FakeNotifier(cfg2.feishu),
+        runner=_CaptureRunner(),
+        issue_commenter=lambda _c, _p, _num, body: issue_comments.append(body) or True,
+    )
+    t2 = store2.create_task(
+        chat_id="c1", root_message_id="m_res", thread_id="t_res",
+        project_id="rayctl", request_text="rayctl add health", preset=None,
+    )
+    store2.update_task(t2.id, plan_session_id="sess-resume-1", issue_number=99)
+    store2.append_user_note(t2.id, "PLANNING", "顺便加上超时提示")
+    with patch("devflow.pipeline.ensure_clean_mirror", return_value=tmp_path / "repos/rayctl"):
+        orch2.run_plan_stage(t2.id)
+
+    assert len(captured_prompts) == 1
+    assert "user_brief" in captured_prompts[0]
+    assert "大白话" in captured_prompts[0]
+    assert len(issue_comments) == 1
+    assert "新增健康检查开关，打开后能直接看到状态。" in issue_comments[0]
+
+
