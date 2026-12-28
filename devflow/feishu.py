@@ -291,6 +291,7 @@ class IncomingMessage:
     attachments: tuple[str, ...] = ()
     project_id: str | None = None
     project_locked: bool = False
+    resume_stage: str | None = None
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")
