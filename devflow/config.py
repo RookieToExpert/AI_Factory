@@ -231,6 +231,9 @@ class PipelineConfig:
     tiers: dict[str, TierOverrideConfig] = field(default_factory=dict)
     escalation: EscalationConfig = field(default_factory=EscalationConfig)
     issue_plan_concurrency: int = DEFAULT_ISSUE_PLAN_CONCURRENCY
+    pool_cooldown_default_sec: int = 900
+    pool_cooldown_buffer_sec: int = 60
+    pool_cooldown_max_sec: int = 86400
 
 
 @dataclass(frozen=True)
@@ -576,6 +579,15 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         escalated_effort_preset=escalated_effort_preset,
         test_path_globs=test_path_globs,
     )
+    def _parse_int_opt(val: Any, default: int, *, min_val: int = 1) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            parsed = int(val)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= min_val else default
+
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),
         max_rework=int(p_raw.get("max_rework", 2)),
@@ -588,6 +600,9 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         tiers=tiers_parsed,
         escalation=escalation,
         issue_plan_concurrency=issue_plan_concurrency,
+        pool_cooldown_default_sec=_parse_int_opt(p_raw.get("pool_cooldown_default_sec"), 900, min_val=1),
+        pool_cooldown_buffer_sec=_parse_int_opt(p_raw.get("pool_cooldown_buffer_sec"), 60, min_val=0),
+        pool_cooldown_max_sec=_parse_int_opt(p_raw.get("pool_cooldown_max_sec"), 86400, min_val=1),
     )
     projects = {
         pid: ProjectConfig(

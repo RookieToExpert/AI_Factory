@@ -3744,6 +3744,50 @@ async function renderModels(container) {
   }).join("");
 
   const diskFreeGb = overview.disk && overview.disk.free ? (overview.disk.free / 1e9).toFixed(1) + " GB" : "-";
+  const poolCooldowns = Array.isArray(overview.pool_cooldowns) ? overview.pool_cooldowns : [];
+  const cooldownSectionHtml = poolCooldowns.length
+    ? `
+      <section class="cooldown-section" aria-label="额度池熔断冷却">
+        <div class="cooldown-head">
+          <div class="toolbar-group">
+            <h3>额度池熔断冷却</h3>
+            <span class="badge" data-tone="warn">${poolCooldowns.length} 个冷却中</span>
+          </div>
+          <button type="button" id="btn-clear-all-cooldowns" class="btn btn-sm">一键全部解除</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>额度池</th><th>触发模型</th><th>熔断原因</th><th>预计恢复时间</th><th>操作</th></tr></thead>
+            <tbody>
+              ${poolCooldowns.map((item) => `
+                <tr data-cooldown-pool="${esc(item.pool_key)}">
+                  <td><code>${esc(item.pool_key)}</code></td>
+                  <td><code>${esc(item.source_model || "-")}</code></td>
+                  <td>
+                    <div class="cooldown-reason">${esc(item.reason || "-")}</div>
+                    ${item.hit_at ? `<div class="muted small mono">触发于 ${esc(fmtTime(item.hit_at))}</div>` : ""}
+                  </td>
+                  <td>
+                    <div class="mono">${esc(fmtTime(item.cooldown_until))}</div>
+                    <div class="muted small mono">剩余 ${esc(fmtDuration(item.remaining_sec))}</div>
+                  </td>
+                  <td><button type="button" class="btn btn-sm" data-clear-pool="${esc(item.pool_key)}">解除冷却</button></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `
+    : `
+      <section class="cooldown-section" aria-label="额度池熔断冷却">
+        <div class="cooldown-head">
+          <h3>额度池熔断冷却</h3>
+          <span class="badge" data-tone="ok">全部正常</span>
+        </div>
+        <div class="cooldown-healthy-bar small muted">当前所有额度池均处于健康可用状态，无熔断冷却记录。</div>
+      </section>
+    `;
   const rangeOpts = [["all", "全部"], ["1", "近 24h"], ["7", "近 7 天"], ["30", "近 30 天"]];
   const viewOpts = [["model", "按模型"], ["stage", "按环节"], ["project", "按项目"], ["tasks", "高消耗任务 Top 10"]];
 
@@ -3760,6 +3804,8 @@ async function renderModels(container) {
         </div>
       </div>
     </div>
+
+    ${cooldownSectionHtml}
 
     <div class="tok-panel-head">
       <h3>Token 消耗与多视角分析</h3>
@@ -3852,6 +3898,38 @@ async function renderModels(container) {
       }
     });
   };
+
+  $$("[data-clear-pool]").forEach((btn) => {
+    btn.onclick = async () => {
+      const poolKey = btn.dataset.clearPool;
+      if (!poolKey) return;
+      return withBusy(btn, async () => {
+        try {
+          await api(`/api/system/pool-cooldowns/${encodeURIComponent(poolKey)}`, { method: "DELETE" });
+          toast(`已解除额度池 ${poolKey} 的熔断冷却`);
+          render();
+        } catch (err) {
+          toast("解除失败：" + err.message, "error");
+        }
+      });
+    };
+  });
+
+  const btnClearAllCooldowns = $("#btn-clear-all-cooldowns");
+  if (btnClearAllCooldowns) {
+    btnClearAllCooldowns.onclick = async () => {
+      if (!(await confirmDialog("确定解除全部额度池的熔断冷却？"))) return;
+      return withBusy(btnClearAllCooldowns, async () => {
+        try {
+          await api("/api/system/pool-cooldowns", { method: "DELETE" });
+          toast("已解除全部额度池熔断冷却");
+          render();
+        } catch (err) {
+          toast("解除失败：" + err.message, "error");
+        }
+      });
+    };
+  }
 
   $$("[data-goto-bot]").forEach((btn) => {
     btn.onclick = async () => {

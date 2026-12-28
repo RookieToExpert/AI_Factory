@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -58,6 +58,394 @@ def quota_pool_key(cli: str, model: str) -> str:
             return "agy:claude_gpt"
         return f"agy:{model_str}"
     return cli_norm
+
+
+POOL_COOLDOWNS_META_KEY = "pool_cooldowns"
+_POOL_COOLDOWN_PREFIX_RE = re.compile(
+    r"^\[pool_cooldown\s+pool=([^\s\]]+)\s+until=([^\s\]]+)\]\s*(.*)$",
+    re.DOTALL,
+)
+_LOG_SUFFIX_RE = re.compile(
+    r"[。，,\s]*(?:已保留)?[（(]?(?:实时)?日志\s*[:：]\s*`[^`]*`[）)]?[。.]?",
+)
+_LIVE_LOG_PATH_RE = re.compile(r"(?:/[^\s`'\"()]+)+\.live\.log")
+
+_DURATION_PART_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![a-zA-Z])",
+    re.IGNORECASE,
+)
+_DURATION_SEQ = (
+    r"(\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![a-zA-Z])"
+    r"(?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![a-zA-Z]))*)"
+)
+_REL_EXPLICIT_RE = re.compile(
+    r"(?:resets?\s+in|try\s+again\s+in|retry\s+(?:again\s+)?(?:in|after)|available\s+(?:again\s+)?in|wait\s+(?:for\s+)?)\s*"
+    + _DURATION_SEQ,
+    re.IGNORECASE,
+)
+_REL_BARE_IN_RE = re.compile(r"\bin\s+" + _DURATION_SEQ, re.IGNORECASE)
+_ABS_TIME_RE = re.compile(
+    r"(?:try\s+again|resets?|available(?:\s+again)?|retry(?:\s+again)?)\s+at\s+"
+    r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?(?![a-zA-Z])",
+    re.IGNORECASE,
+)
+
+
+def _strip_log_paths(text: str) -> str:
+    cleaned = _LOG_SUFFIX_RE.sub("", str(text or ""))
+    cleaned = _LIVE_LOG_PATH_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def sanitize_rate_limit_reason(error_text: str, *, max_len: int = 240) -> str:
+    """Strip local log paths and collapse whitespace for safe display/API output."""
+    cleaned = _strip_log_paths(error_text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" 。.;；")
+    if max_len > 0 and len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _parse_duration_seconds(seq_text: str) -> int:
+    total = 0.0
+    for val_s, unit in _DURATION_PART_RE.findall(seq_text):
+        val = float(val_s)
+        u = unit.lower()
+        if u in ("d", "day", "days"):
+            total += val * 86400.0
+        elif u in ("h", "hr", "hrs", "hour", "hours"):
+            total += val * 3600.0
+        elif u in ("m", "min", "mins", "minute", "minutes"):
+            total += val * 60.0
+        elif u in ("s", "sec", "secs", "second", "seconds"):
+            total += val
+    return int(round(total))
+
+
+def _ensure_local_tz(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now().astimezone()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return now
+
+
+def parse_rate_limit_reset_time(
+    error_text: str,
+    *,
+    now: datetime | None = None,
+    default_sec: int = 900,
+    buffer_sec: int = 60,
+    max_sec: int = 86400,
+) -> tuple[datetime, bool]:
+    """Parse reset time from a rate-limit error message.
+
+    Returns `(cooldown_until_utc, parsed_from_message)`.
+    Supports relative durations (e.g. `Resets in 4h0m23s`, `try again in 15 minutes`,
+    `in 2h 30m`) and local-timezone absolute clock times (e.g. `try again at 3:49 PM`).
+    """
+    now_local = _ensure_local_tz(now)
+    buf = max(0, int(buffer_sec))
+    cap = max(1, int(max_sec))
+    fallback = min(cap, max(1, int(default_sec)))
+    clean_text = _strip_log_paths(error_text)
+
+    # 1. Relative duration (explicit trigger preferred, then bare `in <duration>`)
+    for rx in (_REL_EXPLICIT_RE, _REL_BARE_IN_RE):
+        m = rx.search(clean_text)
+        if m:
+            dur_sec = _parse_duration_seconds(m.group(1))
+            if dur_sec > 0:
+                eff_sec = min(cap, dur_sec + buf)
+                return (now_local + timedelta(seconds=eff_sec)).astimezone(timezone.utc), True
+
+    # 2. Absolute local time of day (e.g. `try again at 3:49 PM`, `try again at 15:49`)
+    m_abs = _ABS_TIME_RE.search(clean_text)
+    if m_abs:
+        hour = int(m_abs.group(1))
+        minute = int(m_abs.group(2))
+        second = int(m_abs.group(3) or 0)
+        ampm = (m_abs.group(4) or "").lower()
+        valid = False
+        if ampm in ("am", "pm"):
+            if 1 <= hour <= 12 and 0 <= minute <= 59 and 0 <= second <= 59:
+                if ampm == "am":
+                    hour = 0 if hour == 12 else hour
+                else:
+                    hour = 12 if hour == 12 else hour + 12
+                valid = True
+        else:
+            if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
+                valid = True
+        if valid:
+            target = now_local.replace(hour=hour, minute=minute, second=second, microsecond=0)
+            if target <= now_local:
+                target = target + timedelta(days=1)
+            target_with_buf = target + timedelta(seconds=buf)
+            delta_sec = (target_with_buf - now_local).total_seconds()
+            if delta_sec > cap:
+                target_with_buf = now_local + timedelta(seconds=cap)
+            return target_with_buf.astimezone(timezone.utc), True
+
+    # 3. Fallback default cooldown
+    return (now_local + timedelta(seconds=fallback)).astimezone(timezone.utc), False
+
+
+def format_pool_cooldown_reason(entry: dict[str, Any]) -> str:
+    pool_key = str(entry.get("pool_key") or "")
+    until = str(entry.get("cooldown_until") or "")
+    reason = str(entry.get("reason") or "")
+    return f"[pool_cooldown pool={pool_key} until={until}] {reason}".strip()
+
+
+def parse_pool_cooldown_reason(reason: str) -> dict[str, str] | None:
+    m = _POOL_COOLDOWN_PREFIX_RE.match(str(reason or "").strip())
+    if not m:
+        return None
+    return {
+        "pool_key": m.group(1),
+        "cooldown_until": m.group(2),
+        "reason": m.group(3).strip(),
+    }
+
+
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class PoolCooldownTracker:
+    """Thread-safe, SQLite-backed cross-task quota pool circuit breaker."""
+
+    def __init__(
+        self,
+        store: Any = None,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._store = store
+        self._clock = clock
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._probing_pools: set[str] = set()
+        if store is not None:
+            self._load_from_store()
+
+    def _now_local(self) -> datetime:
+        return _ensure_local_tz(self._clock() if self._clock is not None else None)
+
+    def _now_utc(self) -> datetime:
+        return self._now_local().astimezone(timezone.utc)
+
+    def attach_store(self, store: Any) -> None:
+        with self._lock:
+            self._store = store
+            if store is not None:
+                self._load_from_store()
+
+    def _load_from_store(self) -> None:
+        if self._store is None or not hasattr(self._store, "get_meta"):
+            return
+        raw = self._store.get_meta(POOL_COOLDOWNS_META_KEY)
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            log.warning("Ignoring corrupt kv_meta[%s] payload", POOL_COOLDOWNS_META_KEY)
+            return
+        if not isinstance(data, dict):
+            return
+        now_utc = self._now_utc()
+        loaded: dict[str, dict[str, Any]] = {}
+        pruned = False
+        for pool_key, item in data.items():
+            if not isinstance(pool_key, str) or not isinstance(item, dict):
+                pruned = True
+                continue
+            until_dt = _parse_iso_utc(item.get("cooldown_until"))
+            if until_dt is None or until_dt <= now_utc:
+                pruned = True
+                continue
+            loaded[pool_key] = {
+                "cooldown_until": _fmt_iso_utc(until_dt),
+                "reason": sanitize_rate_limit_reason(str(item.get("reason") or "")),
+                "hit_at": str(item.get("hit_at") or _fmt_iso_utc(now_utc)),
+                "source_model": str(item.get("source_model") or ""),
+            }
+        # Merge without clobbering newer in-memory entries
+        for pool_key, item in loaded.items():
+            if pool_key not in self._entries:
+                self._entries[pool_key] = item
+        if pruned:
+            self._persist_locked()
+
+    def _persist_locked(self) -> None:
+        if self._store is None:
+            return
+        if not self._entries:
+            if hasattr(self._store, "delete_meta"):
+                self._store.delete_meta(POOL_COOLDOWNS_META_KEY)
+            elif hasattr(self._store, "set_meta"):
+                self._store.set_meta(POOL_COOLDOWNS_META_KEY, "{}")
+            return
+        if hasattr(self._store, "set_meta"):
+            self._store.set_meta(
+                POOL_COOLDOWNS_META_KEY,
+                json.dumps(self._entries, ensure_ascii=False),
+            )
+
+    def record_rate_limit(
+        self,
+        cli: str,
+        model: str,
+        error_text: str,
+        pipeline_cfg: Any = None,
+    ) -> tuple[dict[str, Any], bool]:
+        pool_key = quota_pool_key(cli, model)
+        default_sec = int(getattr(pipeline_cfg, "pool_cooldown_default_sec", 900) or 900)
+        buffer_sec = int(getattr(pipeline_cfg, "pool_cooldown_buffer_sec", 60))
+        max_sec = int(getattr(pipeline_cfg, "pool_cooldown_max_sec", 86400) or 86400)
+        now_local = self._now_local()
+        now_utc = now_local.astimezone(timezone.utc)
+        until_utc, _parsed = parse_rate_limit_reset_time(
+            error_text,
+            now=now_local,
+            default_sec=default_sec,
+            buffer_sec=buffer_sec,
+            max_sec=max_sec,
+        )
+        clean_reason = sanitize_rate_limit_reason(error_text)
+        with self._lock:
+            entered_new_window = pool_key not in self._entries
+            record = {
+                "cooldown_until": _fmt_iso_utc(until_utc),
+                "reason": clean_reason,
+                "hit_at": _fmt_iso_utc(now_utc),
+                "source_model": str(model or ""),
+            }
+            self._entries[pool_key] = record
+            self._persist_locked()
+            return dict(record, pool_key=pool_key), entered_new_window
+
+    def record_success(self, pool_key: str) -> bool:
+        with self._lock:
+            existed = self._entries.pop(pool_key, None) is not None
+            if existed:
+                self._persist_locked()
+            return existed
+
+    def is_pool_available(self, pool_key: str) -> bool:
+        """Read-only check whether a pool is ready or available for a half-open probe."""
+        with self._lock:
+            entry = self._entries.get(pool_key)
+            if entry is None:
+                return True
+            until_dt = _parse_iso_utc(entry.get("cooldown_until"))
+            if until_dt is None:
+                return True
+            if self._now_utc() < until_dt:
+                return False
+            return pool_key not in self._probing_pools
+
+    def try_acquire_pool(self, pool_key: str) -> tuple[str, dict[str, Any] | None]:
+        """Check pool state before execution.
+
+        Returns `(state, entry)` where `state` is one of:
+        - `"ready"`: pool is healthy
+        - `"cooling"`: pool is actively cooling down (skip)
+        - `"probing"`: pool expired and another thread is already running the half-open probe (skip)
+        - `"half_open"`: pool expired and caller acquired the single half-open probe slot
+          (caller MUST call `release_probe(pool_key)` in a `finally` block)
+        """
+        with self._lock:
+            entry = self._entries.get(pool_key)
+            if entry is None:
+                return "ready", None
+            until_dt = _parse_iso_utc(entry.get("cooldown_until"))
+            if until_dt is None:
+                self._entries.pop(pool_key, None)
+                self._persist_locked()
+                return "ready", None
+            if self._now_utc() < until_dt:
+                return "cooling", dict(entry, pool_key=pool_key)
+            if pool_key in self._probing_pools:
+                return "probing", dict(entry, pool_key=pool_key)
+            self._probing_pools.add(pool_key)
+            return "half_open", dict(entry, pool_key=pool_key)
+
+    def release_probe(self, pool_key: str) -> None:
+        with self._lock:
+            self._probing_pools.discard(pool_key)
+
+    def earliest_cooling_candidate(self, candidates: list[RoleConfig]) -> RoleConfig | None:
+        if not candidates:
+            return None
+        with self._lock:
+            best_cand: RoleConfig | None = None
+            best_until: datetime | None = None
+            for cand in candidates:
+                pk = quota_pool_key(cand.cli, cand.model)
+                entry = self._entries.get(pk)
+                until_dt = _parse_iso_utc(entry.get("cooldown_until")) if entry else None
+                if until_dt is None:
+                    until_dt = datetime.min.replace(tzinfo=timezone.utc)
+                if best_until is None or until_dt < best_until:
+                    best_until = until_dt
+                    best_cand = cand
+            return best_cand
+
+    def list_active(self) -> list[dict[str, Any]]:
+        with self._lock:
+            now_utc = self._now_utc()
+            active: list[tuple[datetime, dict[str, Any]]] = []
+            for pool_key, entry in self._entries.items():
+                until_dt = _parse_iso_utc(entry.get("cooldown_until"))
+                if until_dt is None or until_dt <= now_utc:
+                    continue
+                remaining = max(0, int((until_dt - now_utc).total_seconds()))
+                active.append(
+                    (
+                        until_dt,
+                        {
+                            "pool_key": pool_key,
+                            "cooldown_until": entry["cooldown_until"],
+                            "remaining_sec": remaining,
+                            "reason": entry.get("reason", ""),
+                            "hit_at": entry.get("hit_at", ""),
+                            "source_model": entry.get("source_model", ""),
+                        },
+                    )
+                )
+            active.sort(key=lambda pair: pair[0])
+            return [item for _, item in active]
+
+    def clear_pool(self, pool_key: str) -> bool:
+        with self._lock:
+            existed = self._entries.pop(pool_key, None) is not None
+            self._probing_pools.discard(pool_key)
+            if existed:
+                self._persist_locked()
+            return existed
+
+    def clear_all(self) -> int:
+        with self._lock:
+            count = len(self._entries)
+            self._entries.clear()
+            self._probing_pools.clear()
+            self._persist_locked()
+            return count
 
 
 @dataclass
@@ -747,12 +1135,14 @@ class CLIRunner:
         *,
         codex_app_server: Any = None,
         usage_recorder: Callable[..., None] | None = None,
+        cooldowns: PoolCooldownTracker | None = None,
     ) -> None:
         self.cfg = cfg
         self.registry = registry
         self._app_server_lock = threading.Lock()
         self._codex_app_server = codex_app_server
         self.usage_recorder = usage_recorder
+        self.cooldowns = cooldowns if cooldowns is not None else PoolCooldownTracker()
         self._attempt_usage_tls = threading.local()
 
     def _resolve_codex_backend(self) -> str:
@@ -801,6 +1191,7 @@ class CLIRunner:
         last_cap_err: Exception | None = None
         last_rate_limit_err: ModelRateLimitError | None = None
         rate_limited_pools: set[str] = set()
+        pool_rate_limit_info: dict[str, tuple[dict[str, Any], bool]] = {}
         any_progress = False
         max_consec_no_progress = 2
         no_progress_backoffs = (15,)
@@ -821,6 +1212,7 @@ class CLIRunner:
             same_model_sid: str | None = initial_sid
             consec_no_progress = 0
             total_resumes = 0
+            cand_pool = quota_pool_key(candidate.cli, candidate.model)
             while True:
                 stage_label = stage_prefix if total_resumes == 0 else f"{stage_prefix}-r{total_resumes}"
                 run_prompt = (
@@ -829,7 +1221,7 @@ class CLIRunner:
                     else prompt
                 )
                 try:
-                    return self._run_once(
+                    res = self._run_once(
                         task_id=task_id,
                         stage=stage_label,
                         isolate_release=(stage == "release"),
@@ -844,16 +1236,25 @@ class CLIRunner:
                         on_heartbeat=on_heartbeat,
                         images=images if total_resumes == 0 else None,
                     )
+                    self.cooldowns.record_success(cand_pool)
+                    return res
                 except ModelRateLimitError as exc:
                     # Account/pool 429 or retry-limit exhaustion: stop immediately for this quota pool
                     # to avoid hammering the same provider/pool with retry storms.
                     last_rate_limit_err = exc
                     any_progress = any_progress or exc.had_progress
-                    pool_key = quota_pool_key(candidate.cli, candidate.model)
-                    rate_limited_pools.add(pool_key)
+                    rate_limited_pools.add(cand_pool)
+                    entry, entered_new = self.cooldowns.record_rate_limit(
+                        candidate.cli,
+                        candidate.model,
+                        str(exc),
+                        getattr(self.cfg, "pipeline", None),
+                    )
+                    pool_rate_limit_info[cand_pool] = (entry, entered_new)
                     log.warning(
-                        "Upstream rate limit hit on %s/%s (pool=%s, progress=%s); halting same-pool retries: %s",
-                        candidate.cli, candidate.model, pool_key, exc.had_progress, exc,
+                        "Upstream rate limit hit on %s/%s (pool=%s, progress=%s, cooldown_until=%s, new_window=%s); halting same-pool retries: %s",
+                        candidate.cli, candidate.model, cand_pool, exc.had_progress,
+                        entry.get("cooldown_until"), entered_new, exc,
                     )
                     return None
                 except ModelCapacityError as exc:
@@ -908,19 +1309,35 @@ class CLIRunner:
         prev_usage_sink = getattr(self._attempt_usage_tls, "sink", None)
         attempt_usages: list[TokenUsage] = []
         self._attempt_usage_tls.sink = attempt_usages
+        attempted_any = False
+        skipped_cooling_candidates: list[RoleConfig] = []
         try:
             for idx, candidate in enumerate(candidates):
                 cand_pool = quota_pool_key(candidate.cli, candidate.model)
                 if cand_pool in rate_limited_pools:
                     continue
+                pool_state, pool_entry = self.cooldowns.try_acquire_pool(cand_pool)
+                if pool_state in ("cooling", "probing"):
+                    skipped_cooling_candidates.append(candidate)
+                    log.info(
+                        "Skipping %s/%s (pool=%s, state=%s, cooldown_until=%s) for task=%s stage=%s",
+                        candidate.cli, candidate.model, cand_pool, pool_state,
+                        (pool_entry or {}).get("cooldown_until"), task_id, stage,
+                    )
+                    continue
+                attempted_any = True
                 stage_prefix = stage if idx == 0 else f"{stage}-fb{idx}"
-                res = _run_candidate(
-                    idx,
-                    candidate,
-                    stage_prefix=stage_prefix,
-                    initial_sid=resume_session_id if idx == 0 else None,
-                    record_session=(idx == 0),
-                )
+                try:
+                    res = _run_candidate(
+                        idx,
+                        candidate,
+                        stage_prefix=stage_prefix,
+                        initial_sid=resume_session_id if idx == 0 else None,
+                        record_session=(idx == 0),
+                    )
+                finally:
+                    if pool_state == "half_open":
+                        self.cooldowns.release_probe(cand_pool)
                 if res is not None:
                     if attempt_usages:
                         total_usage = TokenUsage()
@@ -931,27 +1348,78 @@ class CLIRunner:
                     return res
 
                 nxt = next(
-                    (c for c in candidates[idx + 1 :] if quota_pool_key(c.cli, c.model) not in rate_limited_pools),
+                    (
+                        c for c in candidates[idx + 1 :]
+                        if quota_pool_key(c.cli, c.model) not in rate_limited_pools
+                        and self.cooldowns.is_pool_available(quota_pool_key(c.cli, c.model))
+                    ),
                     None,
                 )
                 if nxt is not None:
-                    reason_err = last_rate_limit_err if cand_pool in rate_limited_pools else last_cap_err
-                    log.warning(
-                        "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
-                        candidate.cli, candidate.model, reason_err, nxt.cli, nxt.model, nxt.effort,
-                    )
-                    if on_failover is not None:
-                        try:
-                            on_failover(candidate, nxt, str(reason_err))
-                        except Exception:
-                            log.exception("on_failover callback failed")
+                    if cand_pool in rate_limited_pools:
+                        rl_entry, entered_new = pool_rate_limit_info.get(cand_pool, ({}, False))
+                        reason_text = format_pool_cooldown_reason(rl_entry) if rl_entry else str(last_rate_limit_err)
+                        log.warning(
+                            "Quota pool %s cooled on %s/%s (new_window=%s); failing over to %s/%s (%s)",
+                            cand_pool, candidate.cli, candidate.model, entered_new, nxt.cli, nxt.model, nxt.effort,
+                        )
+                        if entered_new and on_failover is not None:
+                            try:
+                                on_failover(candidate, nxt, reason_text)
+                            except Exception:
+                                log.exception("on_failover callback failed")
+                    else:
+                        log.warning(
+                            "Model capacity exhausted on %s/%s (%s); failing over to %s/%s (%s)",
+                            candidate.cli, candidate.model, last_cap_err, nxt.cli, nxt.model, nxt.effort,
+                        )
+                        if on_failover is not None:
+                            try:
+                                on_failover(candidate, nxt, str(last_cap_err))
+                            except Exception:
+                                log.exception("on_failover callback failed")
                     continue
+
+            # All candidate pools are currently cooling/probing: pick the pool with earliest
+            # cooldown_until and attempt once as a last-resort fallback.
+            if not attempted_any and skipped_cooling_candidates:
+                fallback_cand = self.cooldowns.earliest_cooling_candidate(candidates)
+                if fallback_cand is not None:
+                    fb_pool = quota_pool_key(fallback_cand.cli, fallback_cand.model)
+                    log.warning(
+                        "All candidate pools are in cooldown for task=%s stage=%s; attempting earliest-expiring pool %s (%s/%s)",
+                        task_id, stage, fb_pool, fallback_cand.cli, fallback_cand.model,
+                    )
+                    res = _run_candidate(
+                        0,
+                        fallback_cand,
+                        stage_prefix=f"{stage}-cooldown-fallback",
+                        initial_sid=None,
+                        record_session=(fallback_cand == candidates[0]),
+                    )
+                    if res is not None:
+                        if attempt_usages:
+                            total_usage = TokenUsage()
+                            for u in attempt_usages:
+                                total_usage = total_usage + u
+                            res.usage = total_usage
+                        final_result = res
+                        return res
+                    if last_rate_limit_err is not None:
+                        last_rate_limit_err.had_progress = any_progress
+                        raise last_rate_limit_err
+                    assert last_cap_err is not None
+                    if isinstance(last_cap_err, ModelCapacityError):
+                        last_cap_err.had_progress = any_progress
+                    raise last_cap_err
 
             # If all codex candidates hit single-model capacity (NOT 429 rate-limit),
             # cool down once and give the top preferred model one comeback pass.
+            primary_pool = quota_pool_key(role_cfg.cli, role_cfg.model)
             if (
                 role_cfg.cli == "codex"
-                and quota_pool_key(role_cfg.cli, role_cfg.model) not in rate_limited_pools
+                and primary_pool not in rate_limited_pools
+                and self.cooldowns.is_pool_available(primary_pool)
                 and last_cap_err is not None
                 and len(candidates) > 1
             ):
@@ -1244,6 +1712,9 @@ class CLIRunner:
             "resource_exhausted",
             "quota exceeded",
             "quota_exceeded",
+            "usagelimitexceeded",
+            "hit your usage limit",
+            "individual quota reached",
         )
         capacity_markers = (
             "selected model is at capacity",
@@ -1307,11 +1778,21 @@ class CLIRunner:
                         is_sse_err or any(m in lower for m in capacity_markers)
                     )
                     if is_rate_limit:
-                        rate_limit_msg_box.append((scan_text or line).strip()[:220])
+                        rate_limit_msg_box.append((scan_text or line).strip()[:600])
                         rate_limit_event.set()
+                        if on_line is not None:
+                            try:
+                                on_line(tag, line)
+                            except Exception:
+                                pass
                     elif is_cap:
-                        capacity_msg_box.append((scan_text or line).strip()[:220])
+                        capacity_msg_box.append((scan_text or line).strip()[:600])
                         capacity_event.set()
+                        if on_line is not None:
+                            try:
+                                on_line(tag, line)
+                            except Exception:
+                                pass
                     else:
                         made_progress = False
                         # Clear transient flags if the CLI recovered and produced a real turn/tool event
@@ -1551,26 +2032,60 @@ class CLIRunner:
             on_heartbeat=on_heartbeat,
         )
         combined = stdout + ("\n--- STDERR ---\n" + stderr if stderr else "")
+        rate_limit_words = (
+            "resource_exhausted",
+            "quota",
+            "429",
+            "too many requests",
+            "rate limit",
+            "rate_limit",
+            "usage limit",
+            "usage_limit",
+            "usagelimitexceeded",
+            "hit your usage limit",
+            "individual quota reached",
+        )
         cap_err_words = (
             "capacity",
-            "quota",
-            "resource_exhausted",
-            "rate limit",
             "overloaded",
-            "too many requests",
-            "429",
         )
         if rc != 0:
-            err_tail = (stderr or stdout)[-500:]
-            if any(w in err_tail.lower() for w in cap_err_words):
-                raise ModelCapacityError(f"agy 配额/容量不足（{role_cfg.model}）：{err_tail}")
+            err_tail = (stderr or stdout)[-800:]
+            err_lower = err_tail.lower()
+            if any(w in err_lower for w in rate_limit_words):
+                raise ModelRateLimitError(f"agy 配额/限流耗尽（{role_cfg.model}）：{err_tail}")
+            if any(w in err_lower for w in cap_err_words):
+                raise ModelCapacityError(f"agy 容量不足（{role_cfg.model}）：{err_tail}")
             raise RuntimeError(f"agy 退出码 {rc}（日志 `{live_log}`）: {err_tail}")
 
-        envelope = final_result_box[-1] if final_result_box else _extract_json_object(stdout)
+        envelope: dict[str, Any] | None = final_result_box[-1] if final_result_box else None
+        if envelope is None:
+            for raw_line in reversed(stdout.splitlines()):
+                s = raw_line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(ev, dict):
+                    if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                        envelope = ev["result"]
+                        break
+                    if "status" in ev or "structured_output" in ev or "response" in ev:
+                        envelope = ev
+                        break
+        if envelope is None:
+            envelope = _extract_json_object(stdout)
+        if isinstance(envelope, dict) and envelope.get("event") == "result" and isinstance(envelope.get("result"), dict):
+            envelope = envelope["result"]
         if envelope.get("status") == "ERROR":
-            err_msg = str(envelope.get("error") or combined[-500:])
-            if any(w in err_msg.lower() for w in cap_err_words):
-                raise ModelCapacityError(f"agy 配额/容量不足（{role_cfg.model}）：{err_msg}")
+            err_msg = str(envelope.get("error") or combined[-800:])
+            err_lower = err_msg.lower()
+            if any(w in err_lower for w in rate_limit_words):
+                raise ModelRateLimitError(f"agy 配额/限流耗尽（{role_cfg.model}）：{err_msg}")
+            if any(w in err_lower for w in cap_err_words):
+                raise ModelCapacityError(f"agy 容量不足（{role_cfg.model}）：{err_msg}")
             raise RuntimeError(f"agy 返回错误: {err_msg}")
         if isinstance(envelope.get("structured_output"), dict):
             data = envelope["structured_output"]

@@ -1856,3 +1856,117 @@ def test_web_bots_roles_full_serialization_invalid_rollback_schedules_and_tasks_
         assert captured_msgs[0].project_locked is True
     finally:
         handle.stop()
+
+
+def test_pool_cooldown_web_api_auth_csrf_and_clear(tmp_path: Path):
+    _, cfg = _write_temp_config(tmp_path, require_auth_local=True)
+    store = TaskStore(cfg.db_path)
+    orch = Orchestrator(cfg, store, Notifier(cfg.feishu, enabled=False), runner=_DummyRunner(), registry=ProcessRegistry())
+    orch.cooldowns.record_rate_limit(
+        "agy",
+        "gemini-4-carbon-high",
+        "RESOURCE_EXHAUSTED (code 429): Resets in 2h30m. 日志：`/Users/secret/logs/DF-1/120000-plan-agy.live.log`",
+        cfg.pipeline,
+    )
+    orch.cooldowns.record_rate_limit(
+        "codex",
+        "gpt-5.4",
+        "You've hit your usage limit. try again in 30 minutes.",
+        cfg.pipeline,
+    )
+    token = _token(cfg)
+    handle = start_web_server(orch, ScheduleRunner(orch), host="127.0.0.1", port=0)
+    try:
+        base = handle.url
+        auth_headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Unauthenticated requests -> 401
+        code, _, _ = _http_json(f"{base}/api/system/pool-cooldowns")
+        assert code == 401
+        code, _, _ = _http_json(f"{base}/api/system/pool-cooldowns/agy%3Agemini", method="DELETE")
+        assert code == 401
+        code, _, _ = _http_json(f"{base}/api/system/pool-cooldowns", method="DELETE")
+        assert code == 401
+        code, _, _ = _http_json(f"{base}/api/system/pool-cooldowns/clear", method="POST", body={"all": True})
+        assert code == 401
+
+        # 2. Bad Origin -> 403 CSRF rejection; non-JSON POST -> 415
+        code, _, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns/agy%3Agemini",
+            method="DELETE",
+            headers={**auth_headers, "Origin": "https://evil.example.com"},
+        )
+        assert code == 403
+        req = Request(
+            f"{base}/api/system/pool-cooldowns/clear",
+            data=b"all=true",
+            method="POST",
+            headers={**auth_headers, "Content-Type": "text/plain"},
+        )
+        try:
+            urlopen(req, timeout=5)
+            assert False, "expected 415"
+        except HTTPError as exc:
+            assert exc.code == 415
+
+        # 3. GET /api/overview & GET /api/system/pool-cooldowns return sanitized cooldowns
+        code, ov, _ = _http_json(f"{base}/api/overview", headers=auth_headers)
+        assert code == 200
+        assert len(ov["pool_cooldowns"]) == 2
+        raw_ov = json.dumps(ov, ensure_ascii=False)
+        assert "/Users/secret" not in raw_ov
+        assert ".live.log" not in raw_ov
+        assert "SUPER_SECRET" not in raw_ov
+
+        code, cd_resp, _ = _http_json(f"{base}/api/system/pool-cooldowns", headers=auth_headers)
+        assert code == 200
+        assert {item["pool_key"] for item in cd_resp["pool_cooldowns"]} == {"agy:gemini", "codex"}
+
+        # 4. DELETE /api/system/pool-cooldowns/<pool_key> with URL-encoded colon `agy%3Agemini`
+        code, del_resp, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns/agy%3Agemini",
+            method="DELETE",
+            headers=auth_headers,
+        )
+        assert code == 200 and del_resp["ok"] is True and del_resp["deleted"] is True
+        assert del_resp["pool_key"] == "agy:gemini"
+        assert [item["pool_key"] for item in del_resp["pool_cooldowns"]] == ["codex"]
+
+        # Invalid pool key -> 400
+        code, _, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns/bad%20pool%21",
+            method="DELETE",
+            headers=auth_headers,
+        )
+        assert code == 400
+
+        # 5. POST /api/system/pool-cooldowns/clear single & all, plus DELETE /api/system/pool-cooldowns
+        orch.cooldowns.record_rate_limit("agy", "claude-opus-5-5-high", "Resets in 1h", cfg.pipeline)
+        code, clr1, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns/clear",
+            method="POST",
+            body={"pool_key": "agy:claude_gpt"},
+            headers=auth_headers,
+        )
+        assert code == 200 and clr1["ok"] is True and clr1["cleared"] is True
+        assert [item["pool_key"] for item in clr1["pool_cooldowns"]] == ["codex"]
+
+        code, clr_all, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns",
+            method="DELETE",
+            headers=auth_headers,
+        )
+        assert code == 200 and clr_all["ok"] is True and clr_all["cleared"] == 1
+        assert clr_all["pool_cooldowns"] == []
+
+        orch.cooldowns.record_rate_limit("codex", "gpt-5.4", "Resets in 1h", cfg.pipeline)
+        code, clr_post_all, _ = _http_json(
+            f"{base}/api/system/pool-cooldowns/clear",
+            method="POST",
+            body={"all": True},
+            headers=auth_headers,
+        )
+        assert code == 200 and clr_post_all["ok"] is True and clr_post_all["cleared"] == 1
+        assert clr_post_all["pool_cooldowns"] == []
+    finally:
+        handle.stop()

@@ -2625,3 +2625,123 @@ function openModal(_title, html, onMount) {
 });
 '''
     subprocess.run(["node", "-e", script, str(js_path)], check=True)
+
+
+def test_models_tab_renders_pool_cooldowns_xss_safe_and_clears():
+    js_path = STATIC / "app.js"
+    script = r'''
+const fs = require("fs");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+
+function extractFn(name) {
+  const start = src.indexOf(`async function ${name}(`);
+  const altStart = start >= 0 ? start : src.indexOf(`function ${name}(`);
+  assert.ok(altStart >= 0, `missing ${name}`);
+  let depth = 0, i = src.indexOf("{", altStart);
+  for (; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (depth === 0) return src.slice(altStart, i + 1); }
+  }
+  throw new Error(`unclosed ${name}`);
+}
+
+const helpers = [
+  extractFn("esc"),
+  extractFn("fmtTime"),
+  extractFn("fmtDuration"),
+  extractFn("fmtTokens"),
+  extractFn("fmtPct"),
+  extractFn("renderModels"),
+].join("\n\n");
+
+eval(helpers);
+
+const state = { tokenDays: "all", tokenView: "model", tab: "models", bots: [] };
+const localStorage = { setItem() {} };
+const apiCalls = [];
+let confirmCalls = 0;
+let renderCalls = 0;
+let currentCooldowns = [];
+
+async function api(url, opts = {}) {
+  apiCalls.push({ url, method: opts.method || "GET" });
+  if (url === "/api/roles") return {};
+  if (url.startsWith("/api/metrics/tokens")) return { summary: {}, by_model: [], by_stage: [], by_project: [], top_tasks: [], has_estimated: false };
+  if (url === "/api/metrics/tiers") return {};
+  if (url === "/api/overview") return { feishu_enabled: true, proxy_configured: false, disk: { free: 1e10 }, worktree_count: 0, pool_cooldowns: currentCooldowns };
+  return { ok: true, pool_cooldowns: [] };
+}
+async function confirmDialog() { confirmCalls++; return true; }
+async function withBusy(_btn, fn) { return await fn(); }
+function toast() {}
+function render() { renderCalls++; }
+function setHash() {}
+function stopBoardPoll() {}
+function openTaskDrawer() {}
+function openBotModal() {}
+function statusBadge(s) { return esc(s); }
+function stageLabel(s) { return esc(s); }
+
+let clearButtons = [];
+let clearAllBtn = null;
+const cleanWtBtn = { onclick: null };
+
+function $(sel) {
+  if (sel === "#btn-clean-wt") return cleanWtBtn;
+  if (sel === "#btn-clear-all-cooldowns") return clearAllBtn;
+  return null;
+}
+function $$(sel) {
+  if (sel === "[data-clear-pool]") return clearButtons;
+  return [];
+}
+
+(async () => {
+  // 1. Healthy state (no active cooldowns)
+  const c1 = { innerHTML: "" };
+  currentCooldowns = [];
+  clearButtons = [];
+  clearAllBtn = null;
+  await renderModels(c1);
+  assert.ok(c1.innerHTML.includes("额度池熔断冷却"));
+  assert.ok(c1.innerHTML.includes("全部正常"));
+  assert.ok(!c1.innerHTML.includes("btn-clear-all-cooldowns"));
+
+  // 2. Active cooldowns with XSS payload and colon pool key `agy:gemini`
+  const c2 = { innerHTML: "" };
+  currentCooldowns = [
+    {
+      pool_key: "agy:gemini",
+      source_model: "gemini-4-carbon-high",
+      reason: '429 <img src=x onerror=alert(1)> Resets in 2h',
+      hit_at: "2026-04-15T06:00:00Z",
+      cooldown_until: "2026-04-15T08:01:00Z",
+      remaining_sec: 3660,
+    },
+  ];
+  clearButtons = [{ dataset: { clearPool: "agy:gemini" }, onclick: null }];
+  clearAllBtn = { onclick: null };
+  await renderModels(c2);
+  assert.ok(c2.innerHTML.includes("1 个冷却中"));
+  assert.ok(c2.innerHTML.includes('data-clear-pool="agy:gemini"'));
+  assert.ok(c2.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;"));
+  assert.ok(!c2.innerHTML.includes("<img src=x"));
+
+  // Click single clear -> DELETE /api/system/pool-cooldowns/agy%3Agemini
+  apiCalls.length = 0;
+  await clearButtons[0].onclick();
+  assert.deepEqual(apiCalls, [{ url: "/api/system/pool-cooldowns/agy%3Agemini", method: "DELETE" }]);
+
+  // Click clear all -> confirms and DELETE /api/system/pool-cooldowns
+  apiCalls.length = 0;
+  await clearAllBtn.onclick();
+  assert.equal(confirmCalls, 1);
+  assert.deepEqual(apiCalls, [{ url: "/api/system/pool-cooldowns", method: "DELETE" }]);
+  assert.ok(renderCalls >= 2);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    subprocess.run(["node", "-e", script, str(js_path)], check=True)

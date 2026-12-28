@@ -831,6 +831,7 @@ def test_rate_limit_429_halts_same_cli_storm_and_allows_cross_cli_failover(tmp_p
     assert seen_same == ["codex/gpt-6.2-astra"]
     mock_sleep.assert_not_called()
 
+    runner.cooldowns.clear_all()
     # Cross-CLI fallback (codex -> agy) IS allowed after codex hits 429
     cross_cli_role = RoleConfig(
         "dev", "codex", "gpt-6.2-astra", "high", 60, 30, 30,
@@ -924,6 +925,7 @@ def test_quota_pool_level_failover_across_and_within_agy_pools(tmp_path: Path):
     assert failover_pairs == [("agy/gemini-4-carbon-high", "agy/claude-opus-5-5-high")]
     mock_sleep.assert_not_called()
 
+    runner.cooldowns.clear_all()
     # 2. agy/gemini rate-limited -> same-pool agy/gemini-4-neon-high MUST be skipped
     same_pool_only_role = RoleConfig(
         "supervisor", "agy", "gemini-4-carbon-high", "high", 60, 30, 30,
@@ -950,6 +952,7 @@ def test_quota_pool_level_failover_across_and_within_agy_pools(tmp_path: Path):
     assert seen_same_pool == ["agy/gemini-4-carbon-high"]
     mock_sleep2.assert_not_called()
 
+    runner.cooldowns.clear_all()
     # 3. agy/gemini rate-limited -> skips agy/gemini-4-neon-high and jumps directly to agy/claude-opus-5-5-high;
     #    then if claude also hits rate-limit -> skips agy/gpt (same claude_gpt pool) and hits codex
     full_chain_role = RoleConfig(
