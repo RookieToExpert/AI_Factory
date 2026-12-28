@@ -599,15 +599,17 @@ def build_dev_prompt(
     last_test_output: str = "",
     attachments: list[str] | None = None,
     merge_conflict_note: str = "",
+    merge_method: str = "squash",
 ) -> str:
     notes_block = ""
     if user_notes:
         notes_block = "\n\n## 用户最新补充\n" + "\n".join(
             f"- [{n['stage']}] {n['text']}" for n in user_notes
         )
+    conflict_sources = {"merge_conflict", "rebase_conflict"}
     review_source = str(review_feedback.get("source") or "").strip() if isinstance(review_feedback, dict) else ""
     review_status = str(review_feedback.get("status") or "").strip() if isinstance(review_feedback, dict) else ""
-    if not merge_conflict_note and isinstance(review_feedback, dict) and review_source == "rebase_conflict" and review_status != "approved":
+    if not merge_conflict_note and isinstance(review_feedback, dict) and review_source in conflict_sources and review_status != "approved":
         raw_note = str(review_feedback.get("merge_conflict_note") or "").strip()
         if not raw_note:
             issues_list = review_feedback.get("blocking_issues") or []
@@ -627,7 +629,7 @@ def build_dev_prompt(
     if (
         isinstance(review_feedback, dict)
         and review_status != "approved"
-        and not (merge_conflict_note and review_source == "rebase_conflict")
+        and not (merge_conflict_note and review_source in conflict_sources)
     ):
         issues = "\n".join(f"- {i}" for i in review_feedback.get("blocking_issues", []))
         rework_block = f"""
@@ -653,6 +655,11 @@ Blocking Issues：
 ```
 """
     if merge_conflict_note:
+        sync_cmd = (
+            f"git rebase origin/{project.default_branch}"
+            if str(merge_method or "squash").strip().lower() == "rebase"
+            else f"git merge --no-edit origin/{project.default_branch}"
+        )
         return f"""你是开发工程师（{bot_name or 'dev'}），正在 `{project.id}` ({project.stack}) 的既有任务分支 Worktree 中**专门解决合并冲突**。
 {custom_system_prompt}
 
@@ -669,7 +676,7 @@ Blocking Issues：
 {notes_block}{rework_block}{test_feedback}{memory_block}
 
 ## 冲突解决与验证要求
-1. 先运行 `git status` 检查当前工作区，再合入最新 `origin/{project.default_branch}` 并逐一解决所有冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`），**完整保留主干最新改动与本分支功能**。
+1. 先运行 `git status` 检查当前工作区，再执行 `{sync_cmd}` 合入最新 `origin/{project.default_branch}` 并逐一解决所有冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`），**完整保留主干最新改动与本分支功能**。
 2. 解决冲突并完成本地提交后，在当前目录运行全量项目测试命令验证：
    {json.dumps([list(c) for c in project.test_commands], ensure_ascii=False)}
 3. **禁止越权外部动作**：**不要**执行 `git push`、`gh pr create/merge` 或远端部署。你只需把解完冲突并测通的代码留在当前工作区即可。

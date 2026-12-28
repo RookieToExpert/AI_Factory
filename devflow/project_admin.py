@@ -89,6 +89,23 @@ def _validate_pos_int(value: Any, field: str) -> int:
     return num
 
 
+def _validate_non_neg_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str):
+        s = value.strip()
+        if not _DIGITS.fullmatch(s):
+            raise ValueError(f"invalid {field}")
+        num = int(s)
+    else:
+        raise ValueError(f"invalid {field}")
+    if num < 0:
+        raise ValueError(f"invalid {field}")
+    return num
+
+
 def _validate_argv_commands(value: Any, field: str) -> list[list[str]]:
     if not isinstance(value, list):
         raise ValueError(f"invalid {field}")
@@ -261,6 +278,14 @@ def _build_project_item(existing: dict[str, Any], project_id: str, payload: dict
         item["github_issues"] = _validate_github_issues(payload["github_issues"])
     elif "github_issues" in existing:
         item["github_issues"] = copy.deepcopy(existing["github_issues"])
+    if "max_dev_concurrency" in payload:
+        raw_conc = payload["max_dev_concurrency"]
+        if raw_conc is None or (isinstance(raw_conc, str) and not raw_conc.strip()):
+            item["max_dev_concurrency"] = 0
+        else:
+            item["max_dev_concurrency"] = _validate_non_neg_int(raw_conc, "max_dev_concurrency")
+    elif "max_dev_concurrency" in existing:
+        item["max_dev_concurrency"] = _validate_non_neg_int(existing["max_dev_concurrency"], "max_dev_concurrency")
     return item
 
 
@@ -279,6 +304,7 @@ def _format_project_response(project_id: str, item: dict[str, Any]) -> dict[str,
         "shared_links": item.get("shared_links", []),
         "sensitive_paths": item.get("sensitive_paths", []),
         "github_issues": item.get("github_issues", GitHubIssuesConfig().to_dict()),
+        "max_dev_concurrency": int(item.get("max_dev_concurrency", 0) or 0),
     }
 
 
@@ -331,7 +357,7 @@ def save_project_release(cfg_path: Path, project_id: str, release_dict: dict[str
             "default_workflow": existing.get("default_workflow", "standard_delivery"),
             "release": validated_release,
         }
-        for opt_key in ("setup_commands", "shared_links", "sensitive_paths", "github_issues"):
+        for opt_key in ("setup_commands", "shared_links", "sensitive_paths", "github_issues", "max_dev_concurrency"):
             if opt_key in existing:
                 payload[opt_key] = existing[opt_key]
         item = _build_project_item(existing, project_id, payload)
@@ -586,6 +612,8 @@ def reload_config_into(orch, cfg_path: Path) -> AppConfig:
     if hasattr(orch, "memory"):
         from .memory import MemoryStore
         orch.memory = MemoryStore(new_cfg.memory_dir, new_cfg.repos_dir)
+    if hasattr(orch, "drain_dev_queue"):
+        orch.drain_dev_queue()
     return new_cfg
 
 
@@ -654,5 +682,6 @@ def probe_github_repo(cfg: AppConfig, repo_input: str) -> dict[str, Any]:
         "setup_commands": setup_commands,
         "shared_links": [],
         "sensitive_paths": [],
+        "max_dev_concurrency": 0,
         "deploy": {"type": "none"},
     }

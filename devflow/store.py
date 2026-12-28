@@ -209,6 +209,15 @@ class Task:
     release_status: str | None = None
     release_result_json: str | None = None
     project_locked: int = 0
+    conflict_rework_count: int = 0
+
+    @property
+    def is_dev_queued(self) -> bool:
+        """Return True when this task is queued waiting for a project dev concurrency slot."""
+        return self.status == "QUEUED" and (
+            str(self.paused_stage or "").strip().upper() == "DEVELOPING"
+            or bool((self.plan_json or "").strip())
+        )
 
     @property
     def release_result(self) -> dict[str, Any] | None:
@@ -488,6 +497,8 @@ class TaskStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN issue_number INTEGER")
             if "project_locked" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN project_locked INTEGER NOT NULL DEFAULT 0")
+            if "conflict_rework_count" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN conflict_rework_count INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_finished_at ON tasks(finished_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_issue ON tasks(project_id, issue_number)")
 
@@ -1177,10 +1188,275 @@ class TaskStore:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(row)
 
-    def claim_awaiting_go(self, task_id: str) -> Task | None:
-        """Atomically transition AWAITING_GO -> DEVELOPING so concurrent approvals run delivery at most once."""
-        now = _utc_now()
+    @staticmethod
+    def _count_project_dev_slots_in_conn(
+        conn: sqlite3.Connection,
+        project_id: str,
+        *,
+        exclude_task_id: str | None = None,
+    ) -> int:
+        """Count tasks currently occupying a project's dev concurrency slot.
+
+        Unmerged tasks in DEVELOPING/AUDITING/RELEASING, or paused at NEEDS_USER in
+        those delivery stages, hold a slot to prevent concurrent edits on hot files.
+        """
+        sql = """
+            SELECT COUNT(*) FROM tasks
+            WHERE project_id = ?
+              AND (merged_sha IS NULL OR trim(merged_sha) = '')
+              AND (
+                  status IN ('DEVELOPING', 'AUDITING', 'RELEASING')
+                  OR (status = 'NEEDS_USER' AND paused_stage IN ('DEVELOPING', 'AUDITING', 'RELEASING'))
+              )
+        """
+        params: list[Any] = [project_id]
+        if exclude_task_id:
+            sql += " AND id != ?"
+            params.append(exclude_task_id)
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _count_queued_dev_tasks_in_conn(
+        conn: sqlite3.Connection,
+        project_id: str,
+        *,
+        exclude_task_id: str | None = None,
+    ) -> int:
+        sql = """
+            SELECT COUNT(*) FROM tasks
+            WHERE project_id = ?
+              AND status = 'QUEUED'
+              AND paused_stage = 'DEVELOPING'
+              AND plan_json IS NOT NULL
+              AND trim(plan_json) != ''
+        """
+        params: list[Any] = [project_id]
+        if exclude_task_id:
+            sql += " AND id != ?"
+            params.append(exclude_task_id)
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def count_project_dev_slots(self, project_id: str) -> int:
+        """Return the number of tasks currently occupying a project's dev concurrency slot."""
         with self._lock, self._connect() as conn:
+            return self._count_project_dev_slots_in_conn(conn, project_id)
+
+    def list_queued_dev_tasks(self, project_id: str | None = None) -> list[Task]:
+        """Return tasks waiting in the project dev concurrency queue in strict FIFO order."""
+        with self._lock, self._connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE project_id = ?
+                      AND status = 'QUEUED'
+                      AND paused_stage = 'DEVELOPING'
+                      AND plan_json IS NOT NULL
+                      AND trim(plan_json) != ''
+                    ORDER BY updated_at ASC, id ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'QUEUED'
+                      AND paused_stage = 'DEVELOPING'
+                      AND plan_json IS NOT NULL
+                      AND trim(plan_json) != ''
+                    ORDER BY updated_at ASC, id ASC
+                    """
+                ).fetchall()
+            return [Task(**dict(r)) for r in rows]
+
+    def get_dev_queue_ahead_count(self, task_id: str) -> int:
+        """Return the number of queued dev tasks ahead of `task_id` in the same project."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT project_id, status, paused_stage, updated_at FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row or row["status"] != "QUEUED" or row["paused_stage"] != "DEVELOPING" or not row["project_id"]:
+                return 0
+            ahead = conn.execute(
+                """
+                SELECT COUNT(*) FROM tasks
+                WHERE project_id = ?
+                  AND status = 'QUEUED'
+                  AND paused_stage = 'DEVELOPING'
+                  AND plan_json IS NOT NULL
+                  AND trim(plan_json) != ''
+                  AND (updated_at < ? OR (updated_at = ? AND id < ?))
+                """,
+                (row["project_id"], row["updated_at"], row["updated_at"], task_id),
+            ).fetchone()
+            return int(ahead[0]) if ahead else 0
+
+    def claim_awaiting_go(self, task_id: str, *, max_dev_concurrency: int = 0) -> Task | None:
+        """Atomically transition AWAITING_GO -> DEVELOPING, or QUEUED(DEVELOPING) when dev slots are full."""
+        now = _utc_now()
+        limit = max(0, int(max_dev_concurrency or 0))
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND status = 'AWAITING_GO'",
+                (task_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            project_id = str(existing["project_id"] or "").strip()
+            should_queue = False
+            occupied = 0
+            queued_ahead = 0
+            if limit > 0 and project_id:
+                occupied = self._count_project_dev_slots_in_conn(conn, project_id, exclude_task_id=task_id)
+                queued_ahead = self._count_queued_dev_tasks_in_conn(conn, project_id, exclude_task_id=task_id)
+                should_queue = occupied >= limit or queued_ahead > 0
+            if should_queue:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'QUEUED',
+                        paused_stage = 'DEVELOPING',
+                        error_message = NULL,
+                        finished_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'AWAITING_GO'
+                    """,
+                    (now, task_id),
+                )
+                if cur.rowcount != 1:
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                    VALUES (?, 'QUEUED', 'dev_queued', ?, ?, ?)
+                    """,
+                    (
+                        task_id,
+                        f"项目 {project_id} 开发并发已满（占用 {occupied}/{limit}，前方 {queued_ahead} 个排队），进入开发队列",
+                        json.dumps(
+                            {
+                                "project_id": project_id,
+                                "occupied": occupied,
+                                "max_dev_concurrency": limit,
+                                "queued_ahead": queued_ahead,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'DEVELOPING',
+                        paused_stage = NULL,
+                        error_message = NULL,
+                        finished_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'AWAITING_GO'
+                    """,
+                    (now, task_id),
+                )
+                if cur.rowcount != 1:
+                    return None
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row)
+
+    def complete_plan_and_claim_dev(
+        self,
+        task_id: str,
+        *,
+        project_id: str,
+        plan_json: str,
+        title: str | None = None,
+        max_dev_concurrency: int = 0,
+    ) -> Task:
+        """Atomically persist plan for an auto-approved task and either claim a dev slot or enqueue in QUEUED(DEVELOPING)."""
+        now = _utc_now()
+        limit = max(0, int(max_dev_concurrency or 0))
+        with self._lock, self._connect() as conn:
+            occupied = 0
+            queued_ahead = 0
+            should_queue = False
+            if limit > 0 and project_id:
+                occupied = self._count_project_dev_slots_in_conn(conn, project_id, exclude_task_id=task_id)
+                queued_ahead = self._count_queued_dev_tasks_in_conn(conn, project_id, exclude_task_id=task_id)
+                should_queue = occupied >= limit or queued_ahead > 0
+
+            fields: dict[str, Any] = {
+                "project_id": project_id,
+                "plan_json": plan_json,
+                "status": "QUEUED" if should_queue else "DEVELOPING",
+                "paused_stage": "DEVELOPING" if should_queue else None,
+                "last_question": None,
+                "finished_at": None,
+                "updated_at": now,
+            }
+            if title is not None:
+                fields["title"] = title
+            cols = ", ".join(f"{k} = ?" for k in fields)
+            conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", [*fields.values(), task_id])
+            if project_id:
+                conn.execute(
+                    "UPDATE token_usage SET project_id = ? WHERE task_id = ? AND (project_id IS NULL OR project_id = '')",
+                    (project_id, task_id),
+                )
+            if should_queue:
+                conn.execute(
+                    """
+                    INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                    VALUES (?, 'QUEUED', 'dev_queued', ?, ?, ?)
+                    """,
+                    (
+                        task_id,
+                        f"项目 {project_id} 开发并发已满（占用 {occupied}/{limit}，前方 {queued_ahead} 个排队），进入开发队列",
+                        json.dumps(
+                            {
+                                "project_id": project_id,
+                                "occupied": occupied,
+                                "max_dev_concurrency": limit,
+                                "queued_ahead": queued_ahead,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = self._row_to_task(row)
+            assert task is not None
+            return task
+
+    def claim_next_queued_dev_task(self, project_id: str, max_dev_concurrency: int) -> Task | None:
+        """Atomically claim the earliest FIFO dev-queued task for `project_id` if a dev slot is free."""
+        now = _utc_now()
+        limit = max(0, int(max_dev_concurrency or 0))
+        with self._lock, self._connect() as conn:
+            if limit > 0:
+                occupied = self._count_project_dev_slots_in_conn(conn, project_id)
+                if occupied >= limit:
+                    return None
+            candidate = conn.execute(
+                """
+                SELECT id FROM tasks
+                WHERE project_id = ?
+                  AND status = 'QUEUED'
+                  AND paused_stage = 'DEVELOPING'
+                  AND plan_json IS NOT NULL
+                  AND trim(plan_json) != ''
+                ORDER BY updated_at ASC, id ASC
+                LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+            if candidate is None:
+                return None
+            cand_id = str(candidate["id"])
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -1189,13 +1465,29 @@ class TaskStore:
                     error_message = NULL,
                     finished_at = NULL,
                     updated_at = ?
-                WHERE id = ? AND status = 'AWAITING_GO'
+                WHERE id = ?
+                  AND status = 'QUEUED'
+                  AND paused_stage = 'DEVELOPING'
+                  AND plan_json IS NOT NULL
+                  AND trim(plan_json) != ''
                 """,
-                (now, task_id),
+                (now, cand_id),
             )
             if cur.rowcount != 1:
                 return None
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                VALUES (?, 'DEVELOPING', 'dev_queue_claimed', ?, ?, ?)
+                """,
+                (
+                    cand_id,
+                    f"已获取项目 {project_id} 开发并发槽位，准备基于最新主干创建工作区开始开发",
+                    json.dumps({"project_id": project_id, "max_dev_concurrency": limit}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cand_id,)).fetchone()
             return self._row_to_task(row)
 
     def claim_needs_user_resume(self, task_id: str, to_status: str) -> Task | None:
@@ -1283,11 +1575,11 @@ class TaskStore:
             return [Task(**dict(r)) for r in rows]
 
     def claim_queued_task(self, task_id: str) -> Task | None:
-        """Atomically transition a `QUEUED` task to `PLANNING` and record `plan_started`.
+        """Atomically transition a plan-queued `QUEUED` task (without `plan_json`) to `PLANNING` and record `plan_started`.
 
-        Uses a conditional SQLite UPDATE (`WHERE id = ? AND status = 'QUEUED'`) in a single
-        transaction so concurrent workers (including multiple instances sharing the same
-        `state.db`) can claim a queued task at most once and never resurrect a cancelled task.
+        Uses a conditional SQLite UPDATE (`WHERE id = ? AND status = 'QUEUED' AND (plan_json IS NULL OR trim(plan_json) = '')`)
+        in a single transaction so concurrent workers can claim a queued planning task at most once,
+        never resurrect a cancelled task, and never hijack a dev-queued task.
         """
         now = _utc_now()
         with self._lock, self._connect() as conn:
@@ -1299,7 +1591,9 @@ class TaskStore:
                     error_message = NULL,
                     finished_at = NULL,
                     updated_at = ?
-                WHERE id = ? AND status = 'QUEUED'
+                WHERE id = ?
+                  AND status = 'QUEUED'
+                  AND (plan_json IS NULL OR trim(plan_json) = '')
                 """,
                 (now, task_id),
             )

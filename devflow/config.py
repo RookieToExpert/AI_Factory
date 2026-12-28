@@ -148,6 +148,7 @@ class ProjectConfig:
     github_issues: GitHubIssuesConfig = field(default_factory=GitHubIssuesConfig)
     release: dict[str, Any] = field(default_factory=dict)
     has_explicit_release: bool = False
+    max_dev_concurrency: int = 0
 
     def __post_init__(self) -> None:
         from .release import normalize_project_release_and_deploy
@@ -222,6 +223,7 @@ class EscalationConfig:
 class PipelineConfig:
     require_plan_approval: bool = True
     max_rework: int = 2
+    max_conflict_rework: int = 4
     merge_method: str = "squash"
     abort_on_empty_diff: bool = True
     abort_on_identical_diff: bool = True
@@ -588,9 +590,20 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             return default
         return parsed if parsed >= min_val else default
 
+    raw_max_conflict = p_raw.get("max_conflict_rework")
+    if raw_max_conflict is None:
+        max_conflict_rework = 4
+    elif isinstance(raw_max_conflict, bool) or not isinstance(raw_max_conflict, int) or raw_max_conflict < 0:
+        raise ValueError(
+            f"pipeline.max_conflict_rework must be a non-negative integer (>= 0), got: {raw_max_conflict!r}"
+        )
+    else:
+        max_conflict_rework = raw_max_conflict
+
     pipeline = PipelineConfig(
         require_plan_approval=bool(p_raw.get("require_plan_approval", True)),
         max_rework=int(p_raw.get("max_rework", 2)),
+        max_conflict_rework=max_conflict_rework,
         merge_method=str(p_raw.get("merge_method", "squash")),
         abort_on_empty_diff=bool(p_raw.get("abort_on_empty_diff", True)),
         abort_on_identical_diff=bool(p_raw.get("abort_on_identical_diff", True)),
@@ -604,6 +617,15 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
         pool_cooldown_buffer_sec=_parse_int_opt(p_raw.get("pool_cooldown_buffer_sec"), 60, min_val=0),
         pool_cooldown_max_sec=_parse_int_opt(p_raw.get("pool_cooldown_max_sec"), 86400, min_val=1),
     )
+    def _parse_project_dev_concurrency(pid_key: str, raw_val: Any) -> int:
+        if raw_val is None:
+            return 0
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+            raise ValueError(
+                f"projects.{pid_key}.max_dev_concurrency must be a non-negative integer (>= 0), got: {raw_val!r}"
+            )
+        return raw_val
+
     projects = {
         pid: ProjectConfig(
             id=pid,
@@ -638,6 +660,7 @@ def load_config(path: str | Path = "~/dev/devflow/config.yaml") -> AppConfig:
             has_explicit_release=bool(isinstance(p.get("release"), dict) and p["release"].get("recipes")),
             default_workflow=str(p.get("default_workflow", "standard_delivery")),
             github_issues=_parse_github_issues_config(pid, p.get("github_issues")),
+            max_dev_concurrency=_parse_project_dev_concurrency(pid, p.get("max_dev_concurrency")),
         )
         for pid, p in raw["projects"].items()
     }

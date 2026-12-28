@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import shutil
@@ -16,11 +17,16 @@ import uuid
 from .config import AppConfig, ProjectConfig
 from .runners import build_subprocess_env
 
+log = logging.getLogger("devflow.git_ops")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class MergeShaUnverifiedError(RuntimeError):
     """Raised when a merged PR's exact merge commit SHA cannot be verified in GitHub or local mirror."""
+
+
+class MergeConflictError(RuntimeError):
+    """Raised when syncing a worktree with origin/<default_branch> hits a merge/rebase conflict."""
 
 
 @dataclass
@@ -233,13 +239,102 @@ def prune_worktrees(cfg: AppConfig, project: ProjectConfig) -> None:
         _run(["git", "worktree", "prune"], cwd=repo_dir, env=build_subprocess_env(cfg), timeout=30, check=False)
 
 
+def resolve_merge_base(
+    cfg: AppConfig,
+    wt_path: Path | None,
+    base_sha: str | None = None,
+    head_sha: str = "HEAD",
+    *,
+    default_branch: str | None = None,
+) -> str | None:
+    """Resolve the effective merge-base for computing this task's net diff against the target branch."""
+    if not wt_path or not (wt_path / ".git").exists():
+        return base_sha
+    env = build_subprocess_env(cfg)
+
+    def _ref_exists(ref: str) -> bool:
+        proc = _run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=wt_path,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
+    def _merge_base(ref_a: str, ref_b: str) -> str | None:
+        proc = _run(
+            ["git", "merge-base", ref_a, ref_b],
+            cwd=wt_path,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        out = proc.stdout.strip()
+        return out if proc.returncode == 0 and out else None
+
+    if default_branch:
+        origin_ref = f"refs/remotes/origin/{default_branch}"
+        if _ref_exists(origin_ref):
+            mb = _merge_base(origin_ref, head_sha)
+            if mb:
+                return mb
+    else:
+        for origin_ref in (
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+        ):
+            if not _ref_exists(origin_ref):
+                continue
+            if base_sha:
+                anc = _run(
+                    ["git", "merge-base", "--is-ancestor", base_sha, origin_ref],
+                    cwd=wt_path,
+                    env=env,
+                    timeout=30,
+                    check=False,
+                )
+                if anc.returncode != 0:
+                    continue
+            mb = _merge_base(origin_ref, head_sha)
+            if mb:
+                return mb
+
+    if base_sha:
+        mb = _merge_base(base_sha, head_sha)
+        if mb:
+            return mb
+        return base_sha
+    return None
+
+
+def get_merge_conflict_diff(cfg: AppConfig, wt_path: Path | None, head_sha: str | None) -> str:
+    """Return combined conflict-resolution hunks (`git show --cc`) for a merge commit, or empty string."""
+    if not wt_path or not (wt_path / ".git").exists() or not head_sha:
+        return ""
+    try:
+        proc = _run(
+            ["git", "show", "--cc", "--format=", head_sha],
+            cwd=wt_path,
+            env=build_subprocess_env(cfg),
+            timeout=60,
+            check=False,
+        )
+    except Exception:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
 def commit_worktree_changes(
     cfg: AppConfig,
     wt_path: Path,
     base_sha: str,
     commit_message: str,
+    *,
+    default_branch: str | None = None,
 ) -> tuple[str, str, str]:
-    """Stage all changes, commit if dirty, and return (head_sha, diff_text, diff_hash)."""
+    """Stage all changes, commit if dirty, and return (head_sha, diff_text, diff_hash) using 3-dot merge-base net diff."""
     env = build_subprocess_env(cfg)
     _run(["git", "add", "-A"], cwd=wt_path, env=env, timeout=30)
     status = _run(["git", "status", "--porcelain"], cwd=wt_path, env=env, timeout=30).stdout.strip()
@@ -251,7 +346,10 @@ def commit_worktree_changes(
             timeout=60,
         )
     head_sha = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
-    diff_text = _run(["git", "diff", f"{base_sha}..{head_sha}"], cwd=wt_path, env=env, timeout=60).stdout
+    effective_base = resolve_merge_base(
+        cfg, wt_path, base_sha, head_sha, default_branch=default_branch
+    ) or base_sha
+    diff_text = _run(["git", "diff", f"{effective_base}..{head_sha}"], cwd=wt_path, env=env, timeout=60).stdout
     diff_hash = hashlib.sha256(diff_text.encode("utf-8")).hexdigest() if diff_text.strip() else ""
     return head_sha, diff_text, diff_hash
 
@@ -327,44 +425,51 @@ def get_diff_numstat(
     head_sha: str | None,
     *,
     fallback_diff_text: str = "",
+    default_branch: str | None = None,
 ) -> DiffStats:
-    """Compute changed files and added/deleted lines via `git diff --numstat base_sha..head_sha`."""
-    if wt_path and (wt_path / ".git").exists() and base_sha and head_sha and base_sha != head_sha:
+    """Compute changed files and added/deleted lines via `git diff --numstat <merge-base>..head_sha`."""
+    if wt_path and (wt_path / ".git").exists() and head_sha:
         try:
-            proc = _run(
-                ["git", "diff", "--numstat", f"{base_sha}..{head_sha}"],
-                cwd=wt_path,
-                env=build_subprocess_env(cfg),
-                timeout=60,
-                check=False,
+            effective_base = resolve_merge_base(
+                cfg, wt_path, base_sha, head_sha, default_branch=default_branch
             )
-            if proc.returncode == 0:
-                files: list[str] = []
-                file_stats_list: list[tuple[str, int, int]] = []
-                added_total = 0
-                deleted_total = 0
-                for raw_line in proc.stdout.splitlines():
-                    if not raw_line.strip():
-                        continue
-                    parts = raw_line.split("\t", 2)
-                    if len(parts) != 3:
-                        continue
-                    add_s, del_s, path_s = parts
-                    norm_path = _normalize_numstat_path(path_s)
-                    add_n = int(add_s) if add_s.isdigit() else 0
-                    del_n = int(del_s) if del_s.isdigit() else 0
-                    added_total += add_n
-                    deleted_total += del_n
-                    if norm_path:
-                        files.append(norm_path)
-                        file_stats_list.append((norm_path, add_n, del_n))
-                return DiffStats(
-                    files=tuple(files),
-                    file_count=len(files),
-                    lines_added=added_total,
-                    lines_deleted=deleted_total,
-                    file_stats=tuple(file_stats_list),
+            if effective_base:
+                if effective_base == head_sha:
+                    return DiffStats(files=(), file_count=0, lines_added=0, lines_deleted=0, file_stats=())
+                proc = _run(
+                    ["git", "diff", "--numstat", f"{effective_base}..{head_sha}"],
+                    cwd=wt_path,
+                    env=build_subprocess_env(cfg),
+                    timeout=60,
+                    check=False,
                 )
+                if proc.returncode == 0:
+                    files: list[str] = []
+                    file_stats_list: list[tuple[str, int, int]] = []
+                    added_total = 0
+                    deleted_total = 0
+                    for raw_line in proc.stdout.splitlines():
+                        if not raw_line.strip():
+                            continue
+                        parts = raw_line.split("\t", 2)
+                        if len(parts) != 3:
+                            continue
+                        add_s, del_s, path_s = parts
+                        norm_path = _normalize_numstat_path(path_s)
+                        add_n = int(add_s) if add_s.isdigit() else 0
+                        del_n = int(del_s) if del_s.isdigit() else 0
+                        added_total += add_n
+                        deleted_total += del_n
+                        if norm_path:
+                            files.append(norm_path)
+                            file_stats_list.append((norm_path, add_n, del_n))
+                    return DiffStats(
+                        files=tuple(files),
+                        file_count=len(files),
+                        lines_added=added_total,
+                        lines_deleted=deleted_total,
+                        file_stats=tuple(file_stats_list),
+                    )
         except Exception:
             pass
     return parse_diff_text_stats(fallback_diff_text)
@@ -511,15 +616,27 @@ def push_and_upsert_pr(
     return int(pr_info["number"]), str(pr_info["url"])
 
 
-def rebase_worktree_onto_default(
+def push_worktree_branch(cfg: AppConfig, wt_path: Path | None, branch: str) -> bool:
+    """Push current worktree HEAD to origin/<branch> safely; no-op for non-git mock directories."""
+    if not wt_path or not branch or not (wt_path / ".git").exists():
+        return False
+    env = build_subprocess_env(cfg)
+    _push_branch_force_with_lease(wt_path, branch, env)
+    return True
+
+
+def merge_default_into_worktree(
     cfg: AppConfig,
     project: ProjectConfig,
     wt_path: Path,
     branch: str,
+    *,
+    push: bool = True,
 ) -> tuple[bool, str, str]:
-    """If origin/<default_branch> moved ahead while other PRs merged, rebase cleanly and push.
+    """Sync worktree with latest origin/<default_branch> via 3-way merge (or rebase when merge_method='rebase').
 
-    Returns (did_rebase, head_sha, origin_base_sha). Raises RuntimeError on conflict after aborting.
+    Returns (did_sync, head_sha, origin_base_sha).
+    Raises MergeConflictError on conflict (after aborting), or RuntimeError on non-conflict sync failures.
     """
     if not wt_path or not (wt_path / ".git").exists():
         return False, "", ""
@@ -539,33 +656,68 @@ def rebase_worktree_onto_default(
     if anc.returncode == 0:
         return False, head_sha, origin_sha
 
-    reb = _run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "rebase", origin_sha],
-        cwd=wt_path,
-        env=env,
-        timeout=120,
-        check=False,
-    )
-    if reb.returncode != 0:
+    merge_method = str(getattr(getattr(cfg, "pipeline", None), "merge_method", "squash") or "squash").strip().lower()
+    use_rebase = merge_method == "rebase"
+    if use_rebase:
+        log.warning(
+            "Project %s uses pipeline.merge_method='rebase'; syncing worktree via git rebase. "
+            "Recommend 'squash' or 'merge' so merge queue uses incremental 3-way git merge without replaying historical conflicts.",
+            project.id,
+        )
+        sync_proc = _run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "rebase", origin_sha],
+            cwd=wt_path,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+    else:
+        sync_proc = _run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "merge", "--no-edit", origin_sha],
+            cwd=wt_path,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+
+    if sync_proc.returncode != 0:
         status_raw = _run(["git", "status", "--short"], cwd=wt_path, env=env, timeout=30, check=False).stdout
         status_out = status_raw.strip()
-        raw_err = (reb.stderr or reb.stdout or "").strip()[-800:]
+        raw_err = (sync_proc.stderr or sync_proc.stdout or "").strip()[-800:]
         detail = ((status_out + "\n") if status_out else "") + raw_err
         conflict_codes = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
         has_conflict_status = any(
             len(line) >= 2 and line[:2] in conflict_codes
             for line in status_raw.splitlines()
         )
-        combined_err = "\n".join(part for part in (reb.stderr or "", reb.stdout or "") if part)
+        combined_err = "\n".join(part for part in (sync_proc.stderr or "", sync_proc.stdout or "") if part)
         has_conflict = has_conflict_status or ("CONFLICT" in combined_err)
-        _run(["git", "rebase", "--abort"], cwd=wt_path, env=env, timeout=30, check=False)
+        if use_rebase:
+            _run(["git", "rebase", "--abort"], cwd=wt_path, env=env, timeout=30, check=False)
+            if has_conflict:
+                raise MergeConflictError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
+            raise RuntimeError(f"rebase 失败（目标 `{project.default_branch}`），已自动中止 rebase：\n{detail.strip()}")
+        _run(["git", "merge", "--abort"], cwd=wt_path, env=env, timeout=30, check=False)
         if has_conflict:
-            raise RuntimeError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止 rebase：\n{detail.strip()}")
-        raise RuntimeError(f"rebase 失败（目标 `{project.default_branch}`），已自动中止 rebase：\n{detail.strip()}")
+            raise MergeConflictError(f"与最新 `{project.default_branch}` 存在合并冲突，已自动中止合并：\n{detail.strip()}")
+        raise RuntimeError(f"合并失败（目标 `{project.default_branch}`），已自动中止合并：\n{detail.strip()}")
 
     new_head = _run(["git", "rev-parse", "HEAD"], cwd=wt_path, env=env, timeout=30).stdout.strip()
-    _push_branch_force_with_lease(wt_path, branch, env)
+    if push:
+        _push_branch_force_with_lease(wt_path, branch, env)
     return True, new_head, origin_sha
+
+
+def rebase_worktree_onto_default(
+    cfg: AppConfig,
+    project: ProjectConfig,
+    wt_path: Path,
+    branch: str,
+    *,
+    push: bool = True,
+) -> tuple[bool, str, str]:
+    """Compatibility wrapper delegating to `merge_default_into_worktree`."""
+    return merge_default_into_worktree(cfg, project, wt_path, branch, push=push)
 
 
 def resolve_pr_merge_commit(

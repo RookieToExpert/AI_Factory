@@ -336,6 +336,7 @@ function taskDisplayTitle(t) {
 
 const STAGE_LABELS = {
   queued: "排队待规划",
+  dev_queued: "排队待开发",
   triage: "需求分诊",
   plan: "方案规划",
   plan_review: "方案复核",
@@ -1224,13 +1225,22 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
     return `<span class="badge release-pill mono" title="发布方案">${esc(recipe)}</span>${verifyTag}`;
   };
 
+  const isDevQueuedTask = (t) => Boolean(
+    t && t.status === "QUEUED" && (
+      t.queue_kind === "dev"
+      || String(t.paused_stage || "").toUpperCase() === "DEVELOPING"
+      || Boolean(t.plan || t.plan_json || t.has_plan_md)
+    )
+  );
+
   const renderAgentCard = (t, isAttention) => {
     const title = titleOf(t);
-    const stageText = stgLabel(t.current_stage);
+    const devQ = isDevQueuedTask(t);
+    const stageText = stgLabel(t.current_stage || (t.status === "QUEUED" ? (devQ ? "dev_queued" : "queued") : ""));
     const stepHint = t.current_step_label && t.current_step_label !== t.current_stage ? `步骤：${t.current_step_label}` : "";
-    const modelText = t.current_model || (t.status === "QUEUED" ? "等待槽位" : "待分配");
+    const modelText = t.current_model || (t.status === "QUEUED" ? (devQ ? "等待开发槽位" : "等待槽位") : "待分配");
     const modelHint = [t.current_cli, t.current_model, t.current_effort].filter(Boolean).join(" / ");
-    const activityText = t.current_activity || (t.status === "QUEUED" ? "排队等待规划并发槽位" : (isAttention ? (t.last_question || "等待人工处理") : "等待执行更新"));
+    const activityText = t.current_activity || (t.status === "QUEUED" ? (devQ ? "排队等待项目开发并发槽位" : "排队等待规划并发槽位") : (isAttention ? (t.last_question || "等待人工处理") : "等待执行更新"));
     const actTime = t.last_activity_at || t.updated_at;
     const elapsedText = fmtDur(t.elapsed_sec);
     const tokTotal = Number(t.total_tokens || 0);
@@ -1249,7 +1259,9 @@ function boardTasksHtml(activeItems, recentTerminal, terminalTotal) {
             <span class="badge">${esc(t.project_id || "未识别")}</span>
             ${releasePillOf(t)}
             ${issueBadgeOf(t)}
+            ${t.holds_dev_slot ? `<span class="badge badge-warn" title="暂停中仍占用项目开发并发槽位，回复继续或 cancel 可释放">占开发槽</span>` : ""}
             ${t.rework_count ? `<span class="muted">返工 ${Number(t.rework_count)}</span>` : ""}
+            ${t.conflict_rework_count ? `<span class="muted">冲突返工 ${Number(t.conflict_rework_count)}</span>` : ""}
           </div>
         </div>
         <div class="agent-badges">${statusBadge(t.status)}</div>
@@ -1832,7 +1844,7 @@ async function openTaskDrawer(taskId, sub = "plan", { syncHash = true } = {}) {
 }
 
 function drawerTaskSignature(task) {
-  return [task.status, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity, task.merged_sha, task.release_status].map((v) => String(v ?? "")).join("|");
+  return [task.status, task.paused_stage, task.queue_kind, task.holds_dev_slot, task.display_title, task.title, task.updated_at, task.finished_at, task.rework_count, task.conflict_rework_count, task.pr_number, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message, task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens, task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model, task.current_activity, task.merged_sha, task.release_status].map((v) => String(v ?? "")).join("|");
 }
 
 function syncLogFileOptions(task) {
@@ -1936,10 +1948,11 @@ async function refreshDrawer({ silent = false } = {}) {
   const projectLockHtml = task.project_locked
     ? ` <span class="badge project-lock-badge" title="该项目由提交来源锁定，规划与修订不会切换到其他项目"><span class="icon project-lock-icon" aria-hidden="true">${icon("lock")}</span>已锁定项目</span>`
     : "";
+  const conflictReworkHtml = Number(task.conflict_rework_count || 0) > 0 ? ` · 冲突返工：${Number(task.conflict_rework_count)}` : "";
   $("#drawer-title").innerHTML = `${esc(drawerHeading)}${task.tier ? ` <span class="badge tier-badge" data-tier="${esc(task.tier)}" title="${esc(drawerTierTitle)}">${esc(task.tier)}</span>` : ""} ${statusBadge(task.status)}`;
-  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${projectLockHtml}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
+  $("#drawer-meta").innerHTML = `<span class="drawer-id-code">${esc(task.id)}</span> · 项目：${esc(task.project_id || "-")}${projectLockHtml}${drawerStageModel ? ` · ${esc(drawerStageModel)}` : ""} · 返工：${task.rework_count ?? 0}${conflictReworkHtml} · 更新：${esc(fmtTime(task.updated_at))}${drawerIssueHtml}${task.pr_url ? ` · <a href="${esc(task.pr_url)}" target="_blank" rel="noopener">PR #${task.pr_number}</a>` : ""}${tokMetaHtml}`;
 
-  const actionSignature = `${taskId}|${task.status}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
+  const actionSignature = `${taskId}|${task.status}|${task.paused_stage || ""}|${task.queue_kind || ""}|${task.holds_dev_slot ? 1 : 0}|${task.last_question || ""}|${task.error_message || ""}|${task.can_resync_issue ? 1 : 0}|${task.issue_number || ""}|${task.release_status || ""}|${task.merged_sha || ""}`;
   if (!silent || $("#drawer-actions").dataset.signature !== actionSignature) {
     const actions = $("#drawer-actions");
     actions.dataset.taskId = taskId;
@@ -2070,6 +2083,7 @@ function renderDrawerActions(task) {
   } else if (task.status === "NEEDS_USER") {
     box.innerHTML = `
       ${task.last_question ? `<div class="drawer-action-note small" style="color:var(--signal)">暂停：${esc(task.last_question)}</div>` : ""}
+      ${task.holds_dev_slot ? `<div class="drawer-action-note small" style="color:var(--signal)">提示：暂停中仍占用项目开发并发槽位以防止并发冲突；回复继续或取消任务（cancel）释放槽位。</div>` : ""}
       <div class="drawer-action-row">
         <div class="drawer-action-primary">
           <button id="act-retry" class="btn btn-ok">继续 (retry)</button>
@@ -2087,10 +2101,12 @@ function renderDrawerActions(task) {
     $("#act-cancel").onclick = async () => { if (await confirmDialog("确定取消这个任务？", { danger: true })) withBusy($("#act-cancel"), () => sendTaskAction(task.id, "cancel", "cancel")); };
     bindReplyInput();
   } else if (task.status === "QUEUED") {
+    const isDevQ = task.queue_kind === "dev" || String(task.paused_stage || "").toUpperCase() === "DEVELOPING" || Boolean(task.plan || task.plan_json || task.has_plan_md);
+    const queueLabel = isDevQ ? "排队中：等待项目开发并发槽位（前序合入主干后自动拉起）" : "排队中：等待规划并发槽位";
     box.innerHTML = `
       <div class="drawer-action-row">
         <div class="drawer-action-primary">
-          <span class="badge" data-tone="idle">排队中：等待规划并发槽位</span>
+          <span class="badge" data-tone="idle">${esc(queueLabel)}</span>
         </div>
         <div class="drawer-action-secondary">
           <button id="act-cancel" class="btn btn-danger">取消排队 (cancel)</button>
@@ -2196,6 +2212,7 @@ async function renderDrawerBody(task) {
   };
   const stageMapLocal = {
     queued: "排队待规划",
+    dev_queued: "排队待开发",
     triage: "需求分诊",
     plan: "方案规划",
     plan_review: "方案复核",
@@ -2285,9 +2302,16 @@ async function renderDrawerBody(task) {
       ${rr && rr.failed_log_tail ? `<div class="release-row"><div class="small muted">失败日志末尾：</div><pre class="plan-box release-log-tail">${esc(rr.failed_log_tail)}</pre></div>` : ""}
     </div>`;
   };
+  const isDevQueued = task.status === "QUEUED" && (
+    task.queue_kind === "dev"
+    || String(task.paused_stage || "").toUpperCase() === "DEVELOPING"
+    || Boolean(task.plan || task.plan_json || task.has_plan_md)
+  );
   if (state.drawerSub === "plan") {
     const defaultPlanText = task.status === "QUEUED"
-      ? "任务正在排队等待规划并发槽位，获取槽位后将自动开始分诊与方案规划。"
+      ? (isDevQueued
+        ? "方案已确认，任务正在排队等待项目开发并发槽位，前序任务合入主干后将自动基于最新主干拉起开发。"
+        : "任务正在排队等待规划并发槽位，获取槽位后将自动开始分诊与方案规划。")
       : "尚未生成方案。";
     const planText = task.plan_md || (task.plan ? JSON.stringify(task.plan, null, 2) : defaultPlanText);
     const stageStrip = renderStageBarHtml(task.token_usage, true);
@@ -2383,7 +2407,7 @@ async function renderDrawerBody(task) {
             <label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input type="checkbox" id="chk-scroll" style="width:auto" ${state.autoScroll ? "checked" : ""}>自动滚动</label>
           </div>
         </div>
-        <div id="log-terminal" class="terminal">${task.status === "QUEUED" && !files.length ? "任务正在排队等待规划并发槽位，获取槽位开始规划后将自动输出实时日志。" : "加载日志中…"}</div>
+        <div id="log-terminal" class="terminal">${task.status === "QUEUED" && !files.length ? (isDevQueued ? "任务正在排队等待项目开发并发槽位，前序任务合入主干获取槽位后将自动输出开发实时日志。" : "任务正在排队等待规划并发槽位，获取槽位开始规划后将自动输出实时日志。") : "加载日志中…"}</div>
       </div>
     `;
     const startLogSource = () => {
@@ -2624,6 +2648,7 @@ async function renderProjects(container) {
             ${(p.setup_commands || []).length ? `<div class="small"><strong>初始化：</strong><code>${esc(p.setup_commands.map((c) => c.join(" ")).join(" · "))}</code></div>` : ""}
             ${(p.shared_links || []).length ? `<div class="small"><strong>共享软链：</strong><code>${esc(p.shared_links.map((x) => `${x.source} → ${x.target}`).join(" · "))}</code></div>` : ""}
             ${(p.sensitive_paths || []).length ? `<div class="small"><strong>敏感路径：</strong><code>${esc(p.sensitive_paths.join(" · "))}</code></div>` : ""}
+            ${Number(p.max_dev_concurrency || 0) > 0 ? `<div class="small"><strong>开发并发上限：</strong><code>${Number(p.max_dev_concurrency)}</code></div>` : ""}
             <div class="small"><strong>默认工作流：</strong>${esc(p.default_workflow || "standard_delivery")} ${workflowExecBadge(p.workflow_execution_status || ((p.default_workflow || "standard_delivery") === "standard_delivery" ? "executable" : "restricted"), p.workflow_execution_label)}</div>
             ${(() => {
               const rel = p.release && typeof p.release === "object" ? p.release : null;
@@ -2951,7 +2976,7 @@ async function applyReleaseDraftToForm({ draftState, textarea, serverRelease, ha
 
 function openProjectModal(proj) {
   const isEdit = Boolean(proj);
-  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], deploy: { type: "none" } };
+  const p = proj || { id: "", label: "", repository: "", default_branch: "main", default_workflow: "standard_delivery", aliases: [], stack: "", description: "", test_commands: [], setup_commands: [], shared_links: [], sensitive_paths: [], max_dev_concurrency: 0, deploy: { type: "none" } };
   const curWf = String(p.default_workflow || "standard_delivery").trim() || "standard_delivery";
   const knownWorkflows = (typeof state !== "undefined" && state && Array.isArray(state.workflows) && state.workflows.length)
     ? state.workflows
@@ -3009,6 +3034,7 @@ function openProjectModal(proj) {
       <div class="field"><label>初始化命令（setup_commands，每行一条：空格分隔或单行 JSON 数组）</label><textarea name="setup_commands" rows="3" class="mono">${esc(formatArgvLines(p.setup_commands || []))}</textarea></div>
       <div class="field"><label>共享软链（shared_links，JSON 数组）</label><textarea name="shared_links" rows="3">${esc(JSON.stringify(p.shared_links || [], null, 2))}</textarea></div>
       <div class="field"><label>敏感路径（sensitive_paths，每行一条 glob，命中自动升 L）</label><textarea name="sensitive_paths" rows="3" placeholder="例如：auth/*">${esc((p.sensitive_paths || []).join("\n"))}</textarea></div>
+      <div class="field"><label>同项目开发并发上限（max_dev_concurrency，0 表示不限制，设为 1 可串行开发防热点文件冲突）</label><input type="number" min="0" step="1" name="max_dev_concurrency" value="${Number(p.max_dev_concurrency || 0)}"></div>
       <div class="field">
         <div class="rd-field-head">
           <label>发布方案配置（release JSON，优先于下方旧 deploy；留空则沿用旧 deploy 或保留既有 recipes）</label>
@@ -3226,6 +3252,7 @@ function openProjectModal(proj) {
         if (res.setup_commands) form.setup_commands.value = formatArgvLines(res.setup_commands);
         if (res.shared_links) form.shared_links.value = JSON.stringify(res.shared_links, null, 2);
         if (res.sensitive_paths) form.sensitive_paths.value = res.sensitive_paths.join("\n");
+        if (res.max_dev_concurrency != null && form.max_dev_concurrency) form.max_dev_concurrency.value = String(res.max_dev_concurrency);
         toast("探测完成，请核对后保存");
       } catch (err) {
         toast("探测失败：" + err.message, "error");
@@ -3244,6 +3271,14 @@ function openProjectModal(proj) {
           const setupCommands = parseArgvLines(form.setup_commands.value, "初始化命令");
           const sharedLinks = JSON.parse(form.shared_links.value || '[]');
           const sensitivePaths = form.sensitive_paths.value.split("\n").map((l) => l.trim()).filter(Boolean);
+          const rawDevConc = form.max_dev_concurrency?.value;
+          const maxDevConcurrency = rawDevConc === undefined || String(rawDevConc).trim() === ""
+            ? Number(p.max_dev_concurrency || 0)
+            : Number.parseInt(String(rawDevConc).trim(), 10);
+          if (!Number.isInteger(maxDevConcurrency) || maxDevConcurrency < 0) {
+            toast("同项目开发并发上限必须为大于等于 0 的整数", "error");
+            return;
+          }
           const rawReleaseText = (form.release?.value || "").trim();
           const parsedRelease = rawReleaseText ? JSON.parse(rawReleaseText) : null;
           if (parsedRelease !== null) {
@@ -3286,6 +3321,7 @@ function openProjectModal(proj) {
             setup_commands: setupCommands,
             shared_links: sharedLinks,
             sensitive_paths: sensitivePaths,
+            max_dev_concurrency: maxDevConcurrency,
             ...releaseDeployPart,
             github_issues: {
               enabled: giEnabled,

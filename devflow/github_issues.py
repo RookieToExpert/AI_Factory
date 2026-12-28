@@ -214,6 +214,13 @@ def format_issue_lifecycle_comment(
         safe_pr = ""
 
     task_status = str(getattr(task, "status", "") or "").strip().upper()
+    is_dev_queued = bool(getattr(task, "is_dev_queued", False)) or (
+        task_status == "QUEUED"
+        and (
+            str(getattr(task, "paused_stage", "") or "").strip().upper() == "DEVELOPING"
+            or bool(str(getattr(task, "plan_json", "") or "").strip())
+        )
+    )
     lines: list[str] = []
     if event == "created":
         lines.append(f"🤖 **DevFlow 已接单处理此 Issue**（任务 `{task_id}`）")
@@ -222,7 +229,10 @@ def format_issue_lifecycle_comment(
         if matched_by:
             lines.append(f"- 触发规则：`{matched_by}`")
         if task_status == "QUEUED":
-            lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
+            if is_dev_queued:
+                lines.append("- 当前状态：`QUEUED`（已进入项目开发排队队列，等待开发并发槽位）")
+            else:
+                lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
         else:
             lines.append("- 当前状态：`PLANNING`（正在制定实施方案）")
     elif event == "resynced":
@@ -234,9 +244,19 @@ def format_issue_lifecycle_comment(
         if matched_by:
             lines.append(f"- 触发规则：`{matched_by}`")
         if task_status == "QUEUED":
-            lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
+            if is_dev_queued:
+                lines.append("- 当前状态：`QUEUED`（已进入项目开发排队队列，等待开发并发槽位）")
+            else:
+                lines.append("- 当前状态：`QUEUED`（已进入规划队列，等待并发槽位）")
         else:
             lines.append("- 当前状态：`PLANNING`（已拉取最新 Issue 内容重新规划）")
+    elif event == "dev_queued":
+        lines.append(f"⏳ **方案已确认，已进入项目开发排队队列**（任务 `{task_id}` · `QUEUED`）")
+        if title:
+            lines.append(f"- 方案：{title}")
+        if safe_detail:
+            lines.append(f"- 排队说明：{safe_detail}")
+        lines.append("- 下一步：前序任务合入主干或取消释放槽位后，将自动基于最新主干创建工作区开始开发。")
     elif event == "awaiting_go":
         lines.append(f"📋 **实施方案已就绪，等待人工确认**（任务 `{task_id}` · `AWAITING_GO`）")
         if title:
@@ -250,6 +270,13 @@ def format_issue_lifecycle_comment(
         lines.append(f"⏸️ **任务已暂停，等待人工介入**（任务 `{task_id}` · `NEEDS_USER`{stage_part}）")
         if safe_detail:
             lines.append(f"- 原因：{safe_detail}")
+        holds_slot = (
+            stage.upper() in {"DEVELOPING", "AUDITING", "RELEASING"}
+            and not str(getattr(task, "merged_sha", None) or "").strip()
+            and int(getattr(project, "max_dev_concurrency", 0) or 0) > 0
+        )
+        if holds_slot:
+            lines.append("- 槽位提示：暂停中仍占用该项目开发并发槽位以防止并发冲突，恢复继续或取消后释放。")
         lines.append("- 下一步：请在 DevFlow 控制台或飞书话题回复处理意见继续执行，或取消后重新同步。")
     elif event == "failed":
         lines.append(f"❌ **任务执行失败**（任务 `{task_id}` · `FAILED`）")
@@ -526,6 +553,11 @@ class IssueSyncRunner:
             self.recover_queued_tasks()
         except Exception:
             log.exception("Failed to recover queued GitHub Issue tasks on start")
+        if hasattr(self.orch, "recover_queued_dev_tasks"):
+            try:
+                self.orch.recover_queued_dev_tasks()
+            except Exception:
+                log.exception("Failed to recover queued dev tasks on start")
         self._thread = threading.Thread(target=self._loop, name="devflow-issue-sync", daemon=True)
         self._thread.start()
         return self

@@ -193,6 +193,9 @@ pipeline:
       - "**/*.spec.ts"
       - "**/*.spec.js"
   max_rework: 2
+  # 主干合并冲突专用返工上限（与代码质量返工 max_rework 独立计数，默认 4）
+  max_conflict_rework: 4
+  # 合并方式：squash | merge | rebase（推荐使用 squash 或 merge，合并队列自动采用 git merge --no-edit 避免重演历史冲突；仅显式配置 rebase 时保留线性 git rebase）
   merge_method: squash
   abort_on_empty_diff: true
   abort_on_identical_diff: true
@@ -210,6 +213,8 @@ projects:
     description: DevFlow 多 CLI 自动化研发编排器与局域网 Web 总控台
     test_commands:
       - [.venv/bin/pytest, -v]
+    # 同项目开发并发上限（默认 0 不限制；设为 1 可严格串行开发，等前序任务合入主干后再基于最新主干拉起下一任务，消除热点文件并发冲突）
+    # max_dev_concurrency: 0
     # Optional commands run in every new worktree before tests, in order.
     # setup_commands:
     #   - [python3, -m, venv, .venv]

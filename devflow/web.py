@@ -267,6 +267,24 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
     d["release_plan"] = (t.plan or {}).get("release_plan") if isinstance(t.plan, dict) else None
     d["tier_source"] = t.tier_source
     d["display_title"] = t.display_title
+    d["conflict_rework_count"] = int(getattr(t, "conflict_rework_count", 0) or 0)
+    is_dev_queued = bool(getattr(t, "is_dev_queued", False)) or (
+        t.status == "QUEUED"
+        and (
+            str(t.paused_stage or "").strip().upper() == "DEVELOPING"
+            or bool((t.plan_json or "").strip())
+        )
+    )
+    d["queue_kind"] = "dev" if is_dev_queued else ("plan" if t.status == "QUEUED" else None)
+    proj_cfg = cfg.projects.get(t.project_id or "") if t.project_id else None
+    holds_dev_slot = bool(
+        proj_cfg is not None
+        and int(getattr(proj_cfg, "max_dev_concurrency", 0) or 0) > 0
+        and not (t.merged_sha and str(t.merged_sha).strip())
+        and t.status == "NEEDS_USER"
+        and str(t.paused_stage or "").strip().upper() in {"DEVELOPING", "AUDITING", "RELEASING"}
+    )
+    d["holds_dev_slot"] = holds_dev_slot
     task_log_dir = cfg.logs_dir / t.id
     try:
         d["has_plan_md"] = resolve_safe_file(
@@ -294,8 +312,8 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
         current_stage = live["stage"]
         current_step_label = live.get("step_label") or current_stage
     elif t.status == "QUEUED":
-        current_stage = "queued"
-        current_step_label = "queued"
+        current_stage = "dev_queued" if is_dev_queued else "queued"
+        current_step_label = current_stage
     elif t.status == "AWAITING_GO":
         current_stage = "plan"
         current_step_label = "plan"
@@ -335,7 +353,7 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
         current_activity = str(live["activity"])
         last_activity_at = live.get("updated_at") or live.get("started_at") or t.updated_at
     elif t.status == "QUEUED":
-        current_activity = "排队等待规划并发槽位"
+        current_activity = "排队等待项目开发并发槽位" if is_dev_queued else "排队等待规划并发槽位"
         last_activity_at = hint.get("last_event_at") or t.updated_at
     elif t.status == "AWAITING_GO":
         current_activity = "方案已就绪，等待确认开工"
@@ -347,7 +365,12 @@ def _task_dict(t, cfg, *, token_totals=None, runtime_hint=None, live_activity=No
         current_activity = _first_line(t.error_message) or "代码已合并，发布失败（可重试）"
         last_activity_at = t.finished_at or hint.get("last_event_at") or t.updated_at
     elif t.status == "NEEDS_USER":
-        current_activity = _first_line(t.last_question) or "等待人工指示"
+        base_act = _first_line(t.last_question) or "等待人工指示"
+        current_activity = (
+            f"{base_act}（暂停中仍占用项目开发槽位，回复继续或 cancel 释放）"
+            if holds_dev_slot
+            else base_act
+        )
         last_activity_at = hint.get("last_event_at") or t.updated_at
     elif t.status in {"FAILED", "CANCELLED"}:
         current_activity = _first_line(t.error_message) or hint.get("last_event_summary") or None
@@ -485,7 +508,7 @@ _BOARD_TASK_KEYS = (
     "created_at", "updated_at", "finished_at", "request_text", "pr_number",
     "pr_url", "issue_number", "issue_url", "can_resync_issue", "has_plan_md", "latest_log_file", "last_question", "error_message",
     "release_text", "merged_sha", "release_status", "release_plan", "release_result",
-    "rework_count", "tier", "tier_reason", "tier_source",
+    "rework_count", "conflict_rework_count", "queue_kind", "holds_dev_slot", "tier", "tier_reason", "tier_source",
     "total_tokens", "non_cached_tokens", "token_summary",
     "current_stage", "current_step_label", "current_model", "current_cli", "current_effort",
     "current_activity", "last_activity_at", "base_elapsed_sec", "elapsed_sec", "live_started_at",
@@ -1322,7 +1345,7 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         except (OSError, subprocess.SubprocessError):
                             pass
                     wf_status = workflow_execution_status(p.default_workflow, orch.cfg.workflows)
-                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"workflow_execution_status":wf_status,"workflow_execution_label":workflow_execution_label(wf_status),"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
+                    result.append({"id":p.id,"label":p.label,"repository":p.repository,"default_branch":p.default_branch,"default_workflow":p.default_workflow,"workflow_execution_status":wf_status,"workflow_execution_label":workflow_execution_label(wf_status),"aliases":list(p.aliases),"stack":p.stack,"description":p.description,"test_commands":[list(x) for x in p.test_commands],"setup_commands":[list(x) for x in p.setup_commands],"shared_links":[dict(x) for x in p.shared_links],"sensitive_paths":list(p.sensitive_paths),"max_dev_concurrency":int(getattr(p,"max_dev_concurrency",0) or 0),"github_issues":p.github_issues.to_dict(),"synced_issue_count":int(synced_counts.get(p.id, 0)),"resyncable_issue_count":int(resyncable_counts.get(p.id, 0)),"last_issue_sync":sync_statuses.get(p.id),"deploy":p.deploy,"release":p.release,"has_explicit_release":p.has_explicit_release,"mirror_status":"ready" if (mirror/".git").exists() else "missing","last_commit_at":last_commit,"worktree_count":sum(1 for t in orch.store.list_tasks(1000) if t.project_id==p.id and t.worktree_path)})
                 return self._send(200, result)
             if path == "/api/memory":
                 try:
