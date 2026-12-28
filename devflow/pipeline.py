@@ -155,6 +155,44 @@ _STRUCTURED_NON_CONFLICT_REVIEW_SOURCES = frozenset(
 )
 
 
+_CODE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_])"
+)
+_BACKTICK_CODE_RE = re.compile(r"`[^`]*`")
+_EMPTY_PARENS_RE = re.compile(r"(?:\(\s*\)|（\s*）)")
+
+
+def _clean_plain_brief_fragment(text: str) -> str:
+    cleaned = _BACKTICK_CODE_RE.sub("", str(text or ""))
+    cleaned = _CODE_PATH_RE.sub("", cleaned)
+    cleaned = _EMPTY_PARENS_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"^[，,、；;：:\-—\s]+|[，,、；;：:\-—\s]+$", "", cleaned).strip()
+    return cleaned
+
+
+def _ensure_plan_user_brief(plan: dict[str, Any]) -> dict[str, Any]:
+    """Ensure ok plans always carry a non-empty plain-language user_brief without overwriting valid model output."""
+    if not isinstance(plan, dict):
+        return plan
+    out = dict(plan)
+    if str(out.get("status") or "").strip().lower() != "ok":
+        return out
+    existing = str(out.get("user_brief") or "").strip()
+    if existing:
+        return out
+    title = _clean_plain_brief_fragment(str(out.get("title") or ""))
+    summary = _clean_plain_brief_fragment(str(out.get("summary") or ""))
+    if title and summary:
+        fallback = summary if title in summary else f"{title}：{summary}"
+    else:
+        fallback = summary or title
+    if not fallback:
+        fallback = "本次改动将按既定方案完成功能优化，并确保现有能力正常运行。"
+    out["user_brief"] = fallback
+    return out
+
+
 def _build_merge_conflict_note(
     default_branch: str,
     detail: str,
@@ -3415,7 +3453,7 @@ class Orchestrator:
                 self._pause_for_user(task_id, "PLANNING", "supervisor", f"{validation.question}{ro_suffix}")
                 return self.store.get_task(task_id)  # type: ignore[return-value]
 
-            stored_plan = dict(plan)
+            stored_plan = _ensure_plan_user_brief(dict(plan))
             stored_plan["release_plan"] = validation.release_plan
             stored_plan.pop("review_responses", None)
             if review_record is not None:
@@ -4571,6 +4609,13 @@ class Orchestrator:
 
         return self.store.get_task(task_id)  # type: ignore[return-value]
 
+    def _format_acceptance_checks_line(self, checks: list[str]) -> str:
+        if not checks:
+            return ""
+        if getattr(self.cfg.feishu, "notify_mode", "concise") != "verbose":
+            return f"\n- 实测验收：已通过 {len(checks)} 项独立实测验收"
+        return f"\n- 实测验收：{'；'.join(checks[:3])}"
+
     def _handle_post_merge_transition(
         self,
         task_id: str,
@@ -4585,7 +4630,7 @@ class Orchestrator:
         trigger = str(release_plan.get("trigger") or "after_merge").strip().lower()
         recipe_name = str(release_plan.get("recipe") or "").strip()
         checks = list(acceptance_checks or [])
-        checks_line = f"\n- 实测验收：{'；'.join(checks[:3])}" if checks else ""
+        checks_line = self._format_acceptance_checks_line(checks)
         rel_note = str(rel_res.data.get("release_note") or "") if rel_res is not None else ""
 
         if trigger == "none":
@@ -4839,7 +4884,7 @@ class Orchestrator:
         recipe_name = str(release_plan.get("recipe") or "").strip()
         params = dict(release_plan.get("params") or {})
         checks = list(acceptance_checks or [])
-        checks_line = f"\n- 实测验收：{'；'.join(checks[:3])}" if checks else ""
+        checks_line = self._format_acceptance_checks_line(checks)
         rel_note = str(rel_res.data.get("release_note") or "") if rel_res is not None else ""
 
         with self._release_lock(project.id):

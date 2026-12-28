@@ -3201,6 +3201,126 @@ eval(source.slice(source.indexOf("async function renderModels"), source.indexOf(
   assert.ok(!body.innerHTML.includes('<details class="tech-plan-details">'));
   assert.ok(body.innerHTML.includes("旧方案正文"));
 
+  // DONE task with user_brief + full engineering cards: user_brief first, plain progress card visible without CLI details,
+  // both tech-plan-details and tech-exec-details collapsed by default
+  await renderDrawerBody({
+    id: "DF-DONE-LAYERED",
+    status: "DONE",
+    request_text: "把方案页改成大白话置顶",
+    plan_md: "## 技术方案\n修改 `devflow/static/app.js`",
+    merged_sha: "abcdef1234567890",
+    release_status: "succeeded",
+    release_plan: { recipe: "legacy", trigger: "after_merge", params: {} },
+    release_result: { ok: true, summary: "git -C /opt/app pull --ff-only origin main" },
+    token_usage: {
+      totals: { total_tokens: 12000, non_cached_tokens: 4000, cache_hit_rate: 0.6 },
+      by_stage: [{ stage: "dev", total_tokens: 12000, non_cached_tokens: 4000, share_pct: 100 }],
+    },
+    audit_review: {
+      stage: "AUDITING",
+      final_verdict: "approved",
+      summary: "PLAN_SCHEMA 与 build_plan_prompt 改动审计通过",
+    },
+    release_review: {
+      stage: "RELEASING",
+      final_verdict: "ok",
+      summary: "实测验收通过",
+      release_note: "打开方案页即可直接看到大白话说明。<img src=x onerror=alert(9)>",
+      acceptance_checks: ["pytest -v (rc=0)"],
+    },
+    test_runs: [
+      { round: 1, stage: "AUDITING", passed: true, exit_code: 0, summary: "all green", commands: [{ command: "pytest -v", exit_code: 0, passed: true }] },
+    ],
+    plan: {
+      title: "方案页通俗化",
+      summary: "技术摘要",
+      user_brief: "打开任务后，最上方会直接展示通俗易懂的方案说明和进展。",
+      _review: { status: "approve", summary: "交叉复核通过", issues: [] },
+    },
+  });
+  const doneHtml = body.innerHTML;
+  const ubFieldIdx = doneHtml.indexOf('class="field user-brief-field"');
+  const progressIdx = doneHtml.indexOf('class="plain-progress-card"');
+  const reqIdx = doneHtml.indexOf("<label>原始需求</label>");
+  const techPlanIdx = doneHtml.indexOf('<details class="tech-plan-details">');
+  const techExecIdx = doneHtml.indexOf('<details class="tech-exec-details">');
+  assert.ok(ubFieldIdx >= 0 && ubFieldIdx < progressIdx && progressIdx < reqIdx && reqIdx < techPlanIdx && techPlanIdx < techExecIdx);
+  assert.ok(!doneHtml.includes('<details class="tech-plan-details" open'));
+  assert.ok(!doneHtml.includes('<details class="tech-exec-details" open'));
+  assert.ok(doneHtml.includes("自动测试已通过"));
+  assert.ok(doneHtml.includes("代码审查已通过"));
+  assert.ok(doneHtml.includes("上线验收已通过"));
+  assert.ok(doneHtml.includes("已自动发布上线"));
+  assert.ok(doneHtml.includes("&lt;img src=x onerror=alert(9)&gt;"));
+  assert.ok(!doneHtml.includes("<img src=x onerror=alert(9)>"));
+  // Above-the-fold plain progress card must not leak raw CLI commands or rc=0
+  const aboveFoldHtml = doneHtml.slice(0, techPlanIdx);
+  assert.ok(!aboveFoldHtml.includes("pytest -v"));
+  assert.ok(!aboveFoldHtml.includes("git -C"));
+  assert.ok(!aboveFoldHtml.includes("rc=0"));
+  // All engineering cards are inside tech-exec-details
+  const execSectionHtml = doneHtml.slice(techExecIdx);
+  assert.ok(execSectionHtml.includes("各环节 Token 占比"));
+  assert.ok(execSectionHtml.includes("发布计划与执行结果"));
+  assert.ok(execSectionHtml.includes("代码审计结论"));
+  assert.ok(execSectionHtml.includes("发布前实测验收结论"));
+  assert.ok(execSectionHtml.includes("编排器独立测试证据"));
+
+  // AWAITING_RELEASE with passing checks keeps tech-exec-details collapsed
+  await renderDrawerBody({
+    id: "DF-AWAIT-REL-1",
+    status: "AWAITING_RELEASE",
+    request_text: "等待发布",
+    merged_sha: "112233445566",
+    release_status: "awaiting",
+    audit_review: { stage: "AUDITING", final_verdict: "approved", summary: "ok" },
+    release_review: { stage: "RELEASING", final_verdict: "ok", summary: "ok" },
+    test_runs: [{ round: 1, stage: "AUDITING", passed: true, exit_code: 0, summary: "ok", commands: [] }],
+    plan: { title: "待发布", summary: "s", user_brief: "代码已准备好，等你确认后上线。" },
+  });
+  assert.ok(body.innerHTML.includes("代码已合并，等待确认发布"));
+  assert.ok(body.innerHTML.includes('<details class="tech-exec-details">'));
+  assert.ok(!body.innerHTML.includes('<details class="tech-exec-details" open'));
+
+  // Non-DONE task with failure/blocking auto-expands <details class="tech-exec-details" open>
+  for (const failedCase of [
+    {
+      id: "DF-FAIL-TEST",
+      status: "DEVELOPING",
+      request_text: "test fail",
+      plan: { title: "t", summary: "s", user_brief: "通俗说明" },
+      test_runs: [{ round: 1, stage: "AUDITING", passed: false, exit_code: 1, summary: "failed", commands: [] }],
+    },
+    {
+      id: "DF-FAIL-AUDIT",
+      status: "NEEDS_USER",
+      request_text: "audit reject",
+      plan: { title: "t", summary: "s", user_brief: "通俗说明" },
+      audit_review: { stage: "AUDITING", final_verdict: "changes_requested", summary: "需要修复" },
+    },
+    {
+      id: "DF-FAIL-REL",
+      status: "RELEASE_FAILED",
+      request_text: "rel fail",
+      release_status: "failed",
+      release_result: { ok: false, error: "deploy failed" },
+      plan: { title: "t", summary: "s", user_brief: "通俗说明" },
+    },
+    {
+      id: "DF-FAIL-CONFLICT",
+      status: "DEVELOPING",
+      request_text: "merge conflict",
+      last_review: { source: "merge_conflict", status: "changes_requested", summary: "冲突需解决" },
+      plan: { title: "t", summary: "s", user_brief: "通俗说明" },
+    },
+  ]) {
+    await renderDrawerBody(failedCase);
+    assert.ok(
+      body.innerHTML.includes('<details class="tech-exec-details" open>'),
+      `expected tech-exec-details open for ${failedCase.id}`,
+    );
+  }
+
   // Pool cooldown badge uses data-tone="signal" instead of undefined data-tone="warn"
   overviewResp = {
     feishu_enabled: true,

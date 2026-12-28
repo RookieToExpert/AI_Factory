@@ -271,8 +271,22 @@
     if (!s) return "idle";
     if (s === "succeeded" || s === "passed" || s === "done" || s === "ok" || s === "deployed") return "ok";
     if (s === "failed" || s === "error") return "danger";
-    if (s === "pending" || s === "awaiting" || s === "running" || s === "awaiting_release") return "signal";
+    if (s === "pending" || s === "awaiting" || s === "running" || s === "legacy_running" || s === "awaiting_release") return "signal";
     return "idle";
+  }
+
+  function releaseStatusLabel(status) {
+    const raw = String(status ?? "").trim();
+    const s = raw.toLowerCase();
+    const map = {
+      succeeded: "已发布",
+      awaiting: "待确认发布",
+      running: "发布中",
+      legacy_running: "发布中",
+      failed: "发布失败",
+      skipped: "已跳过发布",
+    };
+    return Object.prototype.hasOwnProperty.call(map, s) ? map[s] : raw;
   }
 
   function formatTokenCount(value) {
@@ -421,9 +435,10 @@
 
     const bits = [];
     if (hasStatus) {
+      const statusText = compact ? ("发布 " + task.release_status) : releaseStatusLabel(task.release_status);
       bits.push(
-        '<span class="ro-badge" data-tone="' + esc(releaseStatusTone(task.release_status)) + '">发布 ' +
-          esc(task.release_status) +
+        '<span class="ro-badge" data-tone="' + esc(releaseStatusTone(task.release_status)) + '">' +
+          esc(statusText) +
         "</span>"
       );
     }
@@ -668,6 +683,18 @@
     const quickCopyHtml = renderQuickCopySection(task);
     const reviewHtml = task.plan && task.plan._review ? renderPlanReview(task.plan._review) : "";
     const userBrief = task.plan && typeof task.plan.user_brief === "string" ? task.plan.user_brief.trim() : "";
+    const taskStatusUpper = String(task.status || "").trim().toUpperCase();
+    const releaseStatusLower = String(task.release_status || "").trim().toLowerCase();
+    const shouldCollapseRelease = Boolean(
+      releaseSectionHtml
+      && userBrief
+      && taskStatusUpper !== "AWAITING_RELEASE"
+      && taskStatusUpper !== "RELEASE_FAILED"
+      && releaseStatusLower !== "failed"
+    );
+    const detailReleaseHtml = shouldCollapseRelease
+      ? '<details class="ro-details ro-release-details"><summary>查看底层发布摘要（供开发/运维参考）</summary>' + releaseSectionHtml + "</details>"
+      : releaseSectionHtml;
     const planAndReviewHtml = userBrief
       ? (
         '<section class="ro-section">' +
@@ -752,12 +779,12 @@
             : "") +
         "</div>" +
       "</section>" +
-      releaseSectionHtml +
+      planAndReviewHtml +
       '<section class="ro-section">' +
         '<h3 class="ro-section-title">原始需求</h3>' +
         '<pre class="ro-req-pre">' + esc(task.request_text || "") + "</pre>" +
       "</section>" +
-      planAndReviewHtml +
+      detailReleaseHtml +
       '<section class="ro-section">' +
         '<h3 class="ro-section-title">事件时间线 (' + esc(events.length) + ")</h3>" +
         eventsHtml +
@@ -1152,6 +1179,7 @@
     quickReplyCommands: quickReplyCommands,
     formatTokenCount: formatTokenCount,
     renderTruncationBanner: renderTruncationBanner,
+    releaseStatusLabel: releaseStatusLabel,
     renderReleaseInfo: renderReleaseInfo,
     groupTasks: groupTasks,
     filterTasks: filterTasks,
