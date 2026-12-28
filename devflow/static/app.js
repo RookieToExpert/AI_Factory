@@ -18,6 +18,7 @@ const state = {
   auth: { authenticated: false, auth_required: false, is_local: true, lan_urls: [] },
   projects: [],
   bots: [],
+  pendingEditBotId: null,
   workflows: [],
   drawerTaskId: null,
   drawerSub: "plan",
@@ -830,6 +831,12 @@ async function renderBots(container) {
   $("#btn-add-bot").onclick = () => openBotModal();
   $$('[data-edit-bot]').forEach((el) => { el.onclick = () => openBotModal(bots.find((b) => b.id === el.dataset.editBot)); });
   $$('[data-delete-bot]').forEach((el) => { el.onclick = async () => { if (!(await confirmDialog("确定删除这个 Bot？", { danger: true }))) return; return withBusy(el, async () => { try { await api(`/api/bots/${encodeURIComponent(el.dataset.deleteBot)}`, { method: "DELETE" }); toast("Bot 已删除"); render(); } catch (e) { toast(e.message, "error"); } }); }; });
+  if (state.pendingEditBotId) {
+    const targetId = state.pendingEditBotId;
+    state.pendingEditBotId = null;
+    const targetBot = bots.find((b) => b.id === targetId);
+    if (targetBot) openBotModal(targetBot);
+  }
 }
 
 function openBotModal(bot = {}) {
@@ -1847,6 +1854,7 @@ function drawerTaskSignature(task) {
   const allowedStages = Array.isArray(task.allowed_resume_stages) ? task.allowed_resume_stages.join(",") : "";
   const auditSig = task.audit_review ? `${task.audit_review.status || ""}:${task.audit_review.round || ""}:${task.audit_review.overridden_by_tests ? 1 : 0}` : "";
   const relRevSig = task.release_review ? `${task.release_review.status || ""}:${task.release_review.round || ""}` : "";
+  const lastRevSig = task.last_review ? `${task.last_review.source || ""}:${task.last_review.status || ""}:${task.last_review.round || ""}` : "";
   const testRuns = Array.isArray(task.test_runs) ? task.test_runs : [];
   const testSig = `${testRuns.length}:${testRuns.length ? (testRuns[testRuns.length - 1].at || "") : ""}`;
   return [
@@ -1855,7 +1863,7 @@ function drawerTaskSignature(task) {
     task.pr_url, task.head_sha, task.has_plan_md, task.latest_log_file, task.last_question, task.error_message,
     task.latest_event_id, task.tier, task.tier_reason, task.tier_source, task.total_tokens,
     task.non_cached_tokens, task.token_usage?.totals?.calls, task.current_stage, task.current_model,
-    task.current_activity, task.merged_sha, task.release_status, allowedStages, auditSig, relRevSig, testSig,
+    task.current_activity, task.merged_sha, task.release_status, allowedStages, auditSig, relRevSig, lastRevSig, testSig,
   ].map((v) => String(v ?? "")).join("|");
 }
 
@@ -2400,6 +2408,7 @@ async function renderDrawerBody(task) {
     const rev = planObj && typeof planObj === "object" && planObj._review && typeof planObj._review === "object" ? planObj._review : null;
     if (!rev) return "";
     const statusMap = {
+      approve: ["复核通过", "ok"],
       pass: ["复核通过", "ok"],
       approved: ["复核通过", "ok"],
       revise: ["建议修订", "signal"],
@@ -2414,7 +2423,7 @@ async function renderDrawerBody(task) {
       typeof rev.duration_sec === "number" ? `${rev.duration_sec.toFixed(1)}s` : "",
     ].filter(Boolean);
     const issues = Array.isArray(rev.issues) ? rev.issues : [];
-    const sevMap = { major: ["重要", "danger"], minor: ["建议", "signal"], info: ["提示", "idle"] };
+    const sevMap = { blocker: ["阻断", "danger"], major: ["重要", "danger"], minor: ["建议", "signal"], info: ["提示", "idle"] };
     const issuesHtml = issues.length ? `
       <div class="review-subsection">
         <div class="review-sub-title">问题清单（${issues.length}）</div>
@@ -2464,7 +2473,8 @@ async function renderDrawerBody(task) {
     const finalVerdict = String(review.final_verdict || review.status || "unknown");
     const modelVerdict = review.model_verdict ? String(review.model_verdict) : "";
     const [vLbl, vTone] = verdictMap[finalVerdict] || [finalVerdict, "idle"];
-    const overridden = Boolean(review.overridden_by_tests) || Boolean(modelVerdict && modelVerdict !== finalVerdict);
+    const overriddenByTests = review.overridden_by_tests === true;
+    const overridden = overriddenByTests || Boolean(modelVerdict && modelVerdict !== finalVerdict);
     const metaParts = [
       review.round ? `第 ${review.round} 轮` : "",
       review.model ? `${review.model}` : "",
@@ -2477,8 +2487,20 @@ async function renderDrawerBody(task) {
     const testBadge = typeof review.test_passed === "boolean"
       ? `<span class="badge" data-tone="${review.test_passed ? "ok" : "danger"}">${review.test_passed ? "独立测试通过" : "独立测试未通过"}</span>`
       : "";
+    let overrideReason = "";
+    if (overridden) {
+      if (overriddenByTests) {
+        overrideReason = "编排器独立测试未通过，已强制否决";
+      } else if (review.override_reason) {
+        overrideReason = String(review.override_reason);
+      } else if (String(review.source || "") === "release_acceptance" && !checks.length) {
+        overrideReason = "未提供实测验收执行证据，编排器护栏已拦截";
+      } else {
+        overrideReason = "编排器护栏规则不满足，已改写裁决";
+      }
+    }
     const overrideCallout = overridden
-      ? `<div class="review-override-banner small">模型原意见：<code>${esc(modelVerdict || "approved")}</code> -&gt; 最终裁决：<code>${esc(finalVerdict)}</code>（编排器独立测试未通过，已强制否决）</div>`
+      ? `<div class="review-override-banner small">模型原意见：<code>${esc(modelVerdict || "approved")}</code> -&gt; 最终裁决：<code>${esc(finalVerdict)}</code>（${esc(overrideReason)}）</div>`
       : "";
     return `<div class="review-card" data-review-kind="${esc(review.source || review.stage || "review")}">
       <div class="review-card-head">
@@ -2546,7 +2568,26 @@ async function renderDrawerBody(task) {
     const planReviewCard = renderPlanCrossReviewCard(task.plan);
     const auditCard = task.audit_review ? renderStageReviewCard(task.audit_review, "代码审计结论") : "";
     const releaseReviewCard = task.release_review ? renderStageReviewCard(task.release_review, "发布前实测验收结论") : "";
-    const legacyReviewCard = (!auditCard && !releaseReviewCard && task.last_review)
+    const lastRevSrc = String(task.last_review?.source || "").trim();
+    const isPendingMergeQueueReview = Boolean(
+      task.last_review
+      && ["rebase_conflict", "merge_conflict", "rebase_test_failed", "merge_test_failed"].includes(lastRevSrc)
+      && String(task.last_review.status || "").trim() !== "approved"
+      && !task.merged_sha
+      && task.status !== "DONE"
+      && (
+        task.status === "DEVELOPING"
+        || (task.status === "NEEDS_USER" && String(task.paused_stage || "").toUpperCase() === "DEVELOPING")
+        || !task.release_review
+      )
+    );
+    const mergeQueueCard = isPendingMergeQueueReview
+      ? renderStageReviewCard(
+          task.last_review,
+          (lastRevSrc === "rebase_conflict" || lastRevSrc === "merge_conflict") ? "合并队列冲突拦截" : "Rebase 后测试拦截",
+        )
+      : "";
+    const legacyReviewCard = (!auditCard && !releaseReviewCard && !mergeQueueCard && task.last_review)
       ? renderStageReviewCard(
           task.last_review,
           task.last_review?.source === "release_acceptance" ? "发布前实测验收结论" : "最近一次审查结论",
@@ -2558,6 +2599,7 @@ async function renderDrawerBody(task) {
       ${releaseCard}
       ${planReviewCard}
       ${auditCard}
+      ${mergeQueueCard}
       ${releaseReviewCard}
       ${legacyReviewCard}
       ${testRunsCard}
@@ -4138,7 +4180,7 @@ async function renderModels(container) {
         <div class="cooldown-head">
           <div class="toolbar-group">
             <h3>额度池熔断冷却</h3>
-            <span class="badge" data-tone="warn">${poolCooldowns.length} 个冷却中</span>
+            <span class="badge" data-tone="signal">${poolCooldowns.length} 个冷却中</span>
           </div>
           <button type="button" id="btn-clear-all-cooldowns" class="btn btn-sm">一键全部解除</button>
         </div>
@@ -4369,15 +4411,9 @@ async function renderModels(container) {
   }
 
   $$("[data-goto-bot]").forEach((btn) => {
-    btn.onclick = async () => {
-      const targetId = btn.dataset.gotoBot;
-      if (state.tab !== "bots") stopBoardPoll();
-      state.tab = "bots";
-      localStorage.setItem("devflow-tab", "bots");
-      setHash("bots");
-      await render();
-      const targetBot = (state.bots || []).find((b) => b.id === targetId);
-      if (targetBot) openBotModal(targetBot);
+    btn.onclick = () => {
+      state.pendingEditBotId = btn.dataset.gotoBot || null;
+      navigateToTab("bots");
     };
   });
 }

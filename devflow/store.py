@@ -13,8 +13,13 @@ from typing import Any, Collection, Iterator, Mapping
 
 
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "RELEASE_FAILED"})
+REOPENABLE_TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED"})
 ACTIVE_STATES = frozenset({"PLANNING", "DEVELOPING", "AUDITING", "RELEASING"})
 RESYNCABLE_TERMINAL_STATES = frozenset({"CANCELLED", "FAILED"})
+
+
+class TaskStateConflictError(ValueError):
+    """Raised when a state-mutating task operation conflicts with the task's current lifecycle state."""
 TRIVIAL_ACK_WORDS = frozenset({
     "ok", "好的", "好", "收到", "谢谢", "感谢", "多谢", "棒", "赞", "nice", "thanks", "thx", "ty", "lgtm", "great", "cool", "👌", "👍",
 })
@@ -1195,6 +1200,89 @@ class TaskStore:
             notes.append({"stage": stage, "text": text, "at": _utc_now()})
             return self.update_task(task_id, user_notes_json=json.dumps(notes, ensure_ascii=False))
 
+    def claim_task_reopen(
+        self,
+        task_id: str,
+        feedback: str,
+        *,
+        event_summary: str | None = None,
+    ) -> tuple[Task, str | None] | None:
+        """Atomically reopen a task from DONE/FAILED/CANCELLED back to PLANNING.
+
+        Appends the FOLLOWUP note, resets per-run artifacts & sessions (including `plan_session_id`),
+        logs the `reopened` event in the same transaction, and returns `(updated_task, prev_worktree_path)`.
+        Returns `None` if the task does not exist or is not in a reopenable terminal state.
+        """
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND status IN ('DONE', 'FAILED', 'CANCELLED')",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            prev_status = str(row["status"])
+            prev_pr = f"（上次 PR：{row['pr_url']}）" if row["pr_url"] else ""
+            prev_worktree_path = str(row["worktree_path"]) if row["worktree_path"] else None
+            try:
+                notes = json.loads(row["user_notes_json"] or "[]")
+                if not isinstance(notes, list):
+                    notes = []
+            except (TypeError, ValueError, json.JSONDecodeError):
+                notes = []
+            notes.append({
+                "stage": "FOLLOWUP",
+                "text": f"[基于已结束状态 {prev_status}{prev_pr} 的后续反馈] {feedback}",
+                "at": now,
+            })
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'PLANNING',
+                    paused_stage = NULL,
+                    branch_name = NULL,
+                    worktree_path = NULL,
+                    base_sha = NULL,
+                    head_sha = NULL,
+                    merged_sha = NULL,
+                    release_status = NULL,
+                    release_result_json = NULL,
+                    pr_number = NULL,
+                    pr_url = NULL,
+                    rework_count = 0,
+                    conflict_rework_count = 0,
+                    last_diff_hash = NULL,
+                    last_review_json = NULL,
+                    audit_review_json = NULL,
+                    release_review_json = NULL,
+                    test_runs_json = NULL,
+                    plan_session_id = NULL,
+                    dev_session_id = NULL,
+                    dev_session_model = NULL,
+                    dev_session_at = NULL,
+                    last_question = NULL,
+                    error_message = NULL,
+                    finished_at = NULL,
+                    user_notes_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND status IN ('DONE', 'FAILED', 'CANCELLED')
+                """,
+                (json.dumps(notes, ensure_ascii=False), now, task_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            summary_text = event_summary if event_summary is not None else f"同话题继续反馈: {feedback[:120]}"
+            conn.execute(
+                """
+                INSERT INTO events (task_id, stage, kind, summary, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, "PLANNING", "reopened", summary_text, None, now),
+            )
+            updated_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            assert updated_row is not None
+            return Task(**dict(updated_row)), prev_worktree_path
+
     def log_event(self, task_id: str, stage: str, kind: str, summary: str, payload: Any = None) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -1781,7 +1869,7 @@ class TaskStore:
                     and not (task.tier or "").strip()
                 ):
                     started = conn.execute(
-                        "SELECT 1 FROM events WHERE task_id = ? AND kind IN ('plan_started', 'triaged', 'triage_skipped') LIMIT 1",
+                        "SELECT 1 FROM events WHERE task_id = ? AND kind IN ('plan_started', 'triaged', 'triage_skipped', 'reopened') LIMIT 1",
                         (task.id,),
                     ).fetchone()
                     if started is None:

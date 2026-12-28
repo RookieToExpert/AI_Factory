@@ -292,6 +292,7 @@ class IncomingMessage:
     project_id: str | None = None
     project_locked: bool = False
     resume_stage: str | None = None
+    allow_terminal_reopen: bool = True
 
 
 _AT_PLACEHOLDER = re.compile(r"@_user_\d+\s*")

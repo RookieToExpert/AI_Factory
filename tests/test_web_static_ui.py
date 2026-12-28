@@ -1310,10 +1310,21 @@ async function api(url, opts = {}) {
     return { days: "all", summary: {}, by_model: [], by_stage: [], by_project: [], top_tasks: [], has_estimated: false };
   }
   if (url === "/api/metrics/tiers") return {};
+  if (url === "/api/bots") {
+    return [
+      { id: "dev", name: "Dev Bot", cli: "codex", model: "gpt-5", effort: "high", mode: "workspace_write", fallback: [] },
+    ];
+  }
   if (url === "/api/overview") return { active_processes: 0, worktree_count: 0 };
   return { ok: true };
 }
 
+const KNOWN_TABS = new Set(["tasks", "history", "projects", "bots", "workflows", "memory", "schedules", "models"]);
+const window = { location: { hash: "#/models" } };
+const overlayStack = [];
+const formatAccessLabel = (m) => m;
+eval(source.slice(source.indexOf("async function renderBots("), source.indexOf("function openBotModal(")));
+eval(source.slice(source.indexOf("function navigateToTab("), source.indexOf("function navigateToHistory(")));
 eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf("function bindGlobalEvents(")));
 
 (async () => {
@@ -1340,16 +1351,28 @@ eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf(
   assert.ok(schedPost, "Expected POST /api/schedules");
   assert.equal(schedPost.body.preset, "heavy");
 
-  // 2. renderModels renders read-only summary cards with data-goto-bot and never binds .role-form or sends PUT /api/roles
+  // 2. renderModels renders read-only summary cards with data-goto-bot, single-path navigates to bots,
+  // fetches /api/bots exactly once even when state.bots was cold, and opens target bot modal.
   const cleanBtn = {};
+  const addBotBtn = {};
   const gotoBtn = { dataset: { gotoBot: "dev" }, onclick: null };
   let openedBot = null;
   let hashTarget = null;
-  state.bots = [{ id: "dev", cli: "codex", model: "gpt-5", effort: "high", fallback: [] }];
+  const botsContainer = { innerHTML: "" };
+  let hashChangePromise = null;
+  state.bots = [];
+  state.pendingEditBotId = null;
   globalThis.stopBoardPoll = () => {};
-  globalThis.setHash = (h) => { hashTarget = h; };
+  globalThis.stopLiveTicker = () => {};
+  globalThis.setHash = (h) => {
+    hashTarget = h;
+    window.location.hash = `#/${h}`;
+    // Simulate real browser hashchange -> handleHashChange -> render -> renderBots
+    rendered += 1;
+    hashChangePromise = renderBots(botsContainer);
+  };
   globalThis.openBotModal = (b) => { openedBot = b; };
-  globalThis.$ = (sel) => (sel === "#btn-clean-wt" ? cleanBtn : null);
+  globalThis.$ = (sel) => (sel === "#btn-clean-wt" ? cleanBtn : sel === "#btn-add-bot" ? addBotBtn : null);
   globalThis.$$ = (sel) => (sel === "[data-goto-bot]" ? [gotoBtn] : []);
   const container = { innerHTML: "" };
   await renderModels(container);
@@ -1359,10 +1382,14 @@ eval(source.slice(source.indexOf("function openScheduleModal("), source.indexOf(
   assert.ok(container.innerHTML.includes("前往 Bot 中心编辑"));
   assert.ok(!apiCalls.some((c) => c.url.startsWith("/api/roles/") && c.method === "PUT"));
   assert.equal(typeof gotoBtn.onclick, "function");
-  await gotoBtn.onclick();
+  gotoBtn.onclick();
+  assert.ok(hashChangePromise, "Expected hashchange renderBots");
+  await hashChangePromise;
   assert.equal(state.tab, "bots");
   assert.equal(hashTarget, "bots");
+  assert.equal(state.pendingEditBotId, null);
   assert.equal(openedBot && openedBot.id, "dev");
+  assert.equal(apiCalls.filter((c) => c.url === "/api/bots").length, 1);
   assert.equal(rendered, 2);
 })().catch((err) => {
   console.error(err);
@@ -2902,6 +2929,7 @@ const nodes = { "#drawer-body": body, "#content": content, "#btn-clean-wt": {}, 
 const $ = (sel) => nodes[sel] || null;
 const $$ = () => [];
 const fmtTime = (v) => String(v || "-");
+const fmtDuration = (s) => `${Number(s || 0)}s`;
 const fmtTokens = (v) => String(v || 0);
 const fmtPct = (v) => ((Number(v || 0) * 100).toFixed(1) + "%");
 const stageLabel = (s) => String(s || "");
@@ -3050,6 +3078,99 @@ eval(source.slice(source.indexOf("async function renderModels"), source.indexOf(
   assert.ok(content.innerHTML.includes("每日巡检"));
   assert.ok(content.innerHTML.includes('data-sched-task-id="DF-9"'));
   assert.ok(content.innerHTML.includes('data-sched-summary-idx="0"'));
+
+  // 6. Issue #43 frontend contracts: approve/blocker badges, cooldown data-tone=signal,
+  // non-test override banner accuracy, and pending rebase_conflict/rebase_test_failed cards with audit_review present
+  state.drawerSub = "plan";
+  await renderDrawerBody({
+    id: "DF-43-1",
+    status: "NEEDS_USER",
+    paused_stage: "DEVELOPING",
+    request_text: "req",
+    plan: {
+      title: "Plan",
+      _review: {
+        status: "approve",
+        summary: "ok",
+        issues: [
+          { severity: "blocker", point: "Critical blocker" },
+          { severity: "major", point: "Major issue" },
+          { severity: "minor", point: "Minor issue" },
+          { severity: "info", point: "Info note" },
+        ],
+      },
+    },
+    audit_review: {
+      status: "approved",
+      final_verdict: "approved",
+      model_verdict: "approved",
+      round: 1,
+      summary: "audit ok",
+    },
+    release_review: {
+      status: "blocked",
+      final_verdict: "blocked",
+      model_verdict: "ok",
+      source: "release_acceptance",
+      acceptance_checks: [],
+      summary: "blocked by empty checks",
+    },
+    last_review: {
+      source: "rebase_conflict",
+      status: "changes_requested",
+      summary: "合并队列检测到与最新 main 存在冲突",
+      blocking_issues: ["CONFLICT in app.js"],
+    },
+  });
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="ok">复核通过</span>'));
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="danger">阻断</span>'));
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="danger">重要</span>'));
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="signal">建议</span>'));
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="idle">提示</span>'));
+  assert.ok(body.innerHTML.includes("未提供实测验收执行证据，编排器护栏已拦截"));
+  assert.ok(!body.innerHTML.includes("编排器独立测试未通过，已强制否决"));
+  assert.ok(body.innerHTML.includes("代码审计结论"));
+  assert.ok(body.innerHTML.includes("合并队列冲突拦截"));
+  assert.ok(body.innerHTML.includes("CONFLICT in app.js"));
+
+  // Also test explicit override_reason + rebase_test_failed card + pass/approved backward compat
+  await renderDrawerBody({
+    id: "DF-43-2",
+    status: "DEVELOPING",
+    request_text: "req2",
+    plan: { _review: { status: "pass", summary: "legacy pass" } },
+    audit_review: { status: "approved", final_verdict: "approved", round: 1, summary: "ok" },
+    release_review: {
+      status: "blocked",
+      final_verdict: "blocked",
+      model_verdict: "ok",
+      source: "release_acceptance",
+      override_reason: "未提供实测验收执行证据（acceptance_checks 为空），编排器护栏已拦截",
+      acceptance_checks: [],
+    },
+    last_review: {
+      source: "rebase_test_failed",
+      status: "changes_requested",
+      summary: "自动 rebase 后测试失败",
+    },
+  });
+  assert.ok(body.innerHTML.includes('<span class="badge" data-tone="ok">复核通过</span>'));
+  assert.ok(body.innerHTML.includes("未提供实测验收执行证据（acceptance_checks 为空），编排器护栏已拦截"));
+  assert.ok(body.innerHTML.includes("Rebase 后测试拦截"));
+
+  // Pool cooldown badge uses data-tone="signal" instead of undefined data-tone="warn"
+  overviewResp = {
+    feishu_enabled: true,
+    proxy_configured: false,
+    disk: { free: 10e9 },
+    worktree_count: 0,
+    pool_cooldowns: [
+      { pool_key: "pool-a", source_model: "gpt-5", reason: "429", cooldown_until: "2026-12-28T06:00:00Z", remaining_sec: 120 },
+    ],
+  };
+  await renderModels(content);
+  assert.ok(content.innerHTML.includes('<span class="badge" data-tone="signal">1 个冷却中</span>'));
+  assert.ok(!content.innerHTML.includes('data-tone="warn"'));
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -759,6 +759,7 @@
           '<td class="mono">' + esc(m.starts || 0) + "</td>" +
           '<td class="mono">' + esc(m.completions || 0) + "</td>" +
           '<td class="mono">' + esc(m.capacity_hits || 0) + "</td>" +
+          '<td class="mono">' + esc(Number(m.rate_limit_hits) || 0) + "</td>" +
           '<td class="mono">' + esc(m.resumes || 0) + "</td>" +
           '<td class="mono">' + esc(m.failovers || 0) + "</td>" +
         "</tr>"
@@ -769,7 +770,7 @@
         "<summary>模型健康计数 (" + esc(names.length) + ")</summary>" +
         '<div class="ro-model-table-wrap">' +
           '<table class="ro-model-table">' +
-            "<thead><tr><th>模型</th><th>启动</th><th>完成</th><th>满载</th><th>续跑</th><th>切换</th></tr></thead>" +
+            "<thead><tr><th>模型</th><th>启动</th><th>完成</th><th>满载</th><th>限流 (429)</th><th>续跑</th><th>切换</th></tr></thead>" +
             "<tbody>" + rows + "</tbody>" +
           "</table>" +
         "</div>" +

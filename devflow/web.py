@@ -44,6 +44,7 @@ from .store import (
     ACTIVE_STATES,
     TERMINAL_STATES,
     TRIVIAL_ACK_WORDS,
+    TaskStateConflictError,
     allowed_resume_stages_for_task,
     canonical_stage,
 )
@@ -1523,6 +1524,8 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         updated, changed, notice = orch.change_task_tier(m.group(1), target_tier)
                     except KeyError as exc:
                         return self._send(404, {"error": str(exc)})
+                    except TaskStateConflictError as exc:
+                        return self._send(409, {"error": str(exc)})
                     except ValueError as exc:
                         return self._send(400, {"error": str(exc)})
                     return self._send(200, {
@@ -1533,31 +1536,30 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         "notice": notice,
                     })
                 if action == "reopen":
-                    t = orch.store.get_task(m.group(1))
-                    if not t:
-                        return self._send(404, {"error": "not found"})
-                    if t.status not in {"DONE", "FAILED", "CANCELLED"}:
-                        return self._send(400, {"error": f"当前状态 {t.status} 不支持同单重开"})
-                    feedback = str(body.get("text", "") or "").strip()
-                    norm_fb = feedback.lower().strip("。！!., ")
-                    if not feedback or norm_fb in TRIVIAL_ACK_WORDS:
-                        return self._send(400, {"error": "请输入有效的后续反馈内容（不能仅为简单确认词）"})
-                    msg = IncomingMessage(
-                        f"web-{uuid.uuid4().hex[:12]}",
-                        t.chat_id,
-                        t.root_message_id,
-                        t.root_message_id,
-                        t.thread_id or t.root_message_id,
-                        cfg.feishu.owner_open_id,
-                        feedback,
-                        False,
+                    res = orch.prepare_control_action(
+                        m.group(1),
+                        "reopen",
+                        text=str(body.get("text", "") or ""),
+                        trigger_id=f"web-{uuid.uuid4().hex[:12]}",
                     )
-                    threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
-                    return self._send(202, {"ok": True, "status": t.status})
+                    if not res.ok:
+                        return self._send(res.http_status, {"error": res.message, "status": res.current_status})
+                    if res.background is not None:
+                        threading.Thread(target=res.background, daemon=True).start()
+                        return self._send(202, {"ok": True, "status": res.current_status, "message": res.message})
+                    return self._send(200, {"ok": True, "status": res.current_status, "message": res.message})
                 if action == "reply":
                     t = orch.store.get_task(m.group(1))
                     if not t:
                         return self._send(404, {"error": "not found"})
+                    if t.status not in {"AWAITING_GO", "NEEDS_USER"}:
+                        return self._send(
+                            409,
+                            {"error": f"当前任务状态为 {t.status}，不支持回复（仅待确认方案或待人工介入状态可回复）。", "status": t.status},
+                        )
+                    reply_text = str(body.get("text", "") or "").strip()
+                    if not reply_text:
+                        return self._send(400, {"error": "回复内容不能为空"})
                     explicit_resume_stage: str | None = None
                     raw_rs = body.get("resume_stage")
                     if raw_rs is not None and str(raw_rs).strip() != "":
@@ -1576,9 +1578,10 @@ def make_handler(orch, scheduler, issue_syncer=None):
                         t.root_message_id,
                         t.thread_id or t.root_message_id,
                         cfg.feishu.owner_open_id,
-                        text,
+                        reply_text,
                         False,
                         resume_stage=explicit_resume_stage,
+                        allow_terminal_reopen=False,
                     )
                     threading.Thread(target=orch.handle_incoming, args=(msg,), daemon=True).start()
                     return self._send(202, {"ok": True, "status": t.status})

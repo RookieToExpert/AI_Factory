@@ -106,11 +106,13 @@ from .runners import (
 )
 from .store import (
     ACTIVE_STATES,
+    REOPENABLE_TERMINAL_STATES,
     TERMINAL_STATES,
     TIER_SOURCE_LABELS,
     TRIVIAL_ACK_WORDS,
     ReleaseDraftSession,
     Task,
+    TaskStateConflictError,
     TaskStore,
     _utc_now,
     allowed_resume_stages_for_task,
@@ -133,6 +135,7 @@ _RELEASE_DESIGN_LINE_RE = re.compile(r"^\s*发布方案\s*[:：]\s*(\S+)(.*)$")
 _STATUS_WORDS = frozenset({"status", "状态", "进度", "list"})
 _HELP_WORDS = frozenset({"help", "帮助", "?"})
 _TRIVIAL_ACK_WORDS = TRIVIAL_ACK_WORDS
+REOPEN_CONTROL_WORDS = _CONTROL_WORDS | _CANCEL_WORDS | _STATUS_WORDS | _HELP_WORDS
 
 
 @dataclass
@@ -1431,10 +1434,12 @@ class Orchestrator:
             return
 
         if task.status in TERMINAL_STATES:
+            if not msg.allow_terminal_reopen:
+                return
             feedback = msg.text.strip()
             if not feedback or normalized in _TRIVIAL_ACK_WORDS:
                 return
-            if normalized in _CONTROL_WORDS:
+            if normalized in REOPEN_CONTROL_WORDS:
                 self.notifier.post(
                     role="supervisor",
                     parent_message_id=task.root_message_id,
@@ -1445,74 +1450,24 @@ class Orchestrator:
                     dedup_key=f"terminal-ctrl-ignored-{msg.message_id}",
                 )
                 return
-            if task.worktree_path:
-                wt_candidate = Path(task.worktree_path)
-                if task.project_id and task.project_id in self.cfg.projects:
-                    try:
-                        with self._mirror_lock(task.project_id):
-                            remove_worktree(self.cfg, self.cfg.projects[task.project_id], wt_candidate)
-                    except Exception:
-                        log.warning(
-                            "Failed to clean residual worktree %s during reopen of %s",
-                            wt_candidate,
-                            task.id,
-                            exc_info=True,
-                        )
-                else:
-                    try:
-                        resolved_wt = wt_candidate.resolve()
-                        allowed_root = self.cfg.worktrees_dir.resolve()
-                        if resolved_wt != allowed_root and allowed_root in resolved_wt.parents and resolved_wt.exists():
-                            shutil.rmtree(resolved_wt, ignore_errors=True)
-                    except Exception:
-                        pass
-            prev_status = task.status
-            prev_pr = f"（上次 PR：{task.pr_url}）" if task.pr_url else ""
-            self.store.append_user_note(
-                task.id,
-                "FOLLOWUP",
-                f"[基于已结束状态 {prev_status}{prev_pr} 的后续反馈] {feedback}",
-            )
-            self.registry.clear_cancel(task.id)
-            self.store.update_task(
-                task.id,
-                status="PLANNING",
-                paused_stage=None,
-                branch_name=None,
-                worktree_path=None,
-                base_sha=None,
-                head_sha=None,
-                merged_sha=None,
-                release_status=None,
-                release_result_json=None,
-                pr_number=None,
-                pr_url=None,
-                rework_count=0,
-                conflict_rework_count=0,
-                last_diff_hash=None,
-                last_review_json=None,
-                audit_review_json=None,
-                release_review_json=None,
-                test_runs_json=None,
-                dev_session_id=None,
-                dev_session_model=None,
-                dev_session_at=None,
-                last_question=None,
-                error_message=None,
-            )
-            self.store.log_event(task.id, "PLANNING", "reopened", f"同话题继续反馈: {feedback[:120]}")
+            claimed = self.store.claim_task_reopen(task.id, feedback)
+            if claimed is None:
+                return
+            reopened_task, prev_worktree_path = claimed
+            self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
+            self.registry.clear_cancel(reopened_task.id)
             self._post_notification(
                 role="supervisor",
-                parent_message_id=task.root_message_id,
+                parent_message_id=reopened_task.root_message_id,
                 text=(
-                    f"🔄 已在同一话题重新打开 `{task.id}`"
-                    + (f"（项目：`{task.project_id}`）" if task.project_id else "")
+                    f"🔄 已在同一话题重新打开 `{reopened_task.id}`"
+                    + (f"（项目：`{reopened_task.project_id}`）" if reopened_task.project_id else "")
                     + "，总指挥正在基于最新主干代码与你的反馈修订方案..."
                 ),
                 dedup_key=f"reopen-{msg.message_id}",
-                fallback_url=task_web_url(self.cfg, task.id, "plan"),
+                fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
             )
-            self.run_plan_stage(task.id)
+            self.run_plan_stage(reopened_task.id)
             return
 
         if task.status == "QUEUED":
@@ -1797,6 +1752,30 @@ class Orchestrator:
         runner()
         return True
 
+    def _cleanup_residual_worktree(self, task: Task, worktree_path: str | None) -> None:
+        if not worktree_path:
+            return
+        wt_candidate = Path(worktree_path)
+        if task.project_id and task.project_id in self.cfg.projects:
+            try:
+                with self._mirror_lock(task.project_id):
+                    remove_worktree(self.cfg, self.cfg.projects[task.project_id], wt_candidate)
+            except Exception:
+                log.warning(
+                    "Failed to clean residual worktree %s during reopen of %s",
+                    wt_candidate,
+                    task.id,
+                    exc_info=True,
+                )
+        else:
+            try:
+                resolved_wt = wt_candidate.resolve()
+                allowed_root = self.cfg.worktrees_dir.resolve()
+                if resolved_wt != allowed_root and allowed_root in resolved_wt.parents and resolved_wt.exists():
+                    shutil.rmtree(resolved_wt, ignore_errors=True)
+            except Exception:
+                pass
+
     def prepare_control_action(
         self,
         task_id: str,
@@ -1957,6 +1936,60 @@ class Orchestrator:
                 409,
                 f"当前任务状态为 {task.status}，不支持重试（仅暂停待介入或发布失败状态可重试）。",
                 task.status,
+            )
+
+        if act == "reopen":
+            if task.status not in REOPENABLE_TERMINAL_STATES:
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"当前状态 {task.status} 不支持同单重开（仅已完成/失败/已取消任务可重开）。",
+                    task.status,
+                )
+            feedback = str(text or "").strip()
+            norm_fb = feedback.lower().strip("。！!., ")
+            if not feedback or norm_fb in _TRIVIAL_ACK_WORDS or norm_fb in REOPEN_CONTROL_WORDS:
+                return ControlActionResult(
+                    False,
+                    400,
+                    "请输入有效的后续反馈内容（不能留空、仅为简单确认词或控制指令）。",
+                    task.status,
+                )
+            claimed = self.store.claim_task_reopen(task_id, feedback)
+            if claimed is None:
+                latest = self.store.get_task(task_id)
+                cur = latest.status if latest else task.status
+                return ControlActionResult(
+                    False,
+                    409,
+                    f"当前任务状态为 {cur}，无法重开。",
+                    cur,
+                )
+            reopened_task, prev_worktree_path = claimed
+            self.registry.clear_cancel(reopened_task.id)
+            trig = trigger_id or f"web-reopen-{uuid.uuid4().hex[:12]}"
+
+            def _run_reopen_bg() -> None:
+                self._cleanup_residual_worktree(reopened_task, prev_worktree_path)
+                self._post_notification(
+                    role="supervisor",
+                    parent_message_id=reopened_task.root_message_id,
+                    text=(
+                        f"🔄 已在同一话题重新打开 `{reopened_task.id}`"
+                        + (f"（项目：`{reopened_task.project_id}`）" if reopened_task.project_id else "")
+                        + "，总指挥正在基于最新主干代码与你的反馈修订方案..."
+                    ),
+                    dedup_key=f"reopen-{trig}",
+                    fallback_url=task_web_url(self.cfg, reopened_task.id, "plan"),
+                )
+                self.run_plan_stage(reopened_task.id)
+
+            return ControlActionResult(
+                True,
+                202,
+                "已重新打开任务，正在修订方案。",
+                reopened_task.status,
+                _run_reopen_bg,
             )
 
         return ControlActionResult(False, 400, f"不支持的控制动作：{act}", task.status)
@@ -2237,7 +2270,7 @@ class Orchestrator:
         elif task.status == "NEEDS_USER" and not (task.merged_sha and str(task.merged_sha).strip()):
             allow_downgrade = str(task.paused_stage or "PLANNING").strip().upper() == "PLANNING"
         else:
-            raise ValueError(f"当前状态 `{task.status}` 不允许调整任务档位")
+            raise TaskStateConflictError(f"当前状态 `{task.status}` 不允许调整任务档位")
 
         target = str(target_tier or "").strip().upper()
         if target not in _TIER_RANK:
@@ -4227,7 +4260,17 @@ class Orchestrator:
                                         f"🛑 自动{sync_verb}主干并复测通过，但推送更新 PR 分支失败{rollback_note}：{exc}",
                                     )
                                     return self.store.get_task(task_id)  # type: ignore[return-value]
-                                task = self.store.update_task(task_id, head_sha=new_sha, base_sha=base_sha or task.base_sha)
+                                sync_update_kwargs: dict[str, Any] = {
+                                    "head_sha": new_sha,
+                                    "base_sha": base_sha or task.base_sha,
+                                }
+                                if (
+                                    isinstance(task.last_review, dict)
+                                    and str(task.last_review.get("source") or "").strip()
+                                    in (_CONFLICT_REVIEW_SOURCES | _MERGE_TEST_FAILED_SOURCES)
+                                ):
+                                    sync_update_kwargs["last_review_json"] = None
+                                task = self.store.update_task(task_id, **sync_update_kwargs)
                                 synced_persisted = True
                             except BaseException:
                                 if not synced_persisted and not rollback_done:
@@ -4357,13 +4400,22 @@ class Orchestrator:
                     if rel_status == "ok" and "acceptance_checks" in rel_res.data and not acceptance_checks:
                         rel_review_record["status"] = "blocked"
                         rel_review_record["final_verdict"] = "blocked"
+                        rel_review_record["override_reason"] = (
+                            "未提供实测验收执行证据（acceptance_checks 为空），编排器护栏已拦截"
+                        )
                         rel_review_record["summary"] = (
                             "发布前实测验收未提供任何执行证据（acceptance_checks 为空），已阻止盲目合并。"
                         )
-                        self.store.update_task(
-                            task_id,
-                            release_review_json=json.dumps(rel_review_record, ensure_ascii=False),
-                        )
+                        rel_update_kwargs: dict[str, Any] = {
+                            "release_review_json": json.dumps(rel_review_record, ensure_ascii=False),
+                        }
+                        if (
+                            isinstance(task.last_review, dict)
+                            and str(task.last_review.get("source") or "").strip()
+                            in (_CONFLICT_REVIEW_SOURCES | _MERGE_TEST_FAILED_SOURCES)
+                        ):
+                            rel_update_kwargs["last_review_json"] = None
+                        self.store.update_task(task_id, **rel_update_kwargs)
                         self._pause_for_user(
                             task_id,
                             "RELEASING",
@@ -4426,10 +4478,16 @@ class Orchestrator:
                         bounce_to_dev = True
                         continue
 
-                    self.store.update_task(
-                        task_id,
-                        release_review_json=json.dumps(rel_review_record, ensure_ascii=False),
-                    )
+                    rel_done_kwargs: dict[str, Any] = {
+                        "release_review_json": json.dumps(rel_review_record, ensure_ascii=False),
+                    }
+                    if (
+                        isinstance(task.last_review, dict)
+                        and str(task.last_review.get("source") or "").strip()
+                        in (_CONFLICT_REVIEW_SOURCES | _MERGE_TEST_FAILED_SOURCES)
+                    ):
+                        rel_done_kwargs["last_review_json"] = None
+                    self.store.update_task(task_id, **rel_done_kwargs)
                     if rel_status != "ok":
                         q = rel_res.data.get("question") or rel_res.data.get("risk_check") or "发布核验未通过。"
                         self._pause_for_user(task_id, "RELEASING", "release", q)
